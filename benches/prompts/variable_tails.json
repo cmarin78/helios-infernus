@@ -1,0 +1,18 @@
+[
+  {
+    "id": "tail_1",
+    "text": "In two sentences, state why a fixed seed and temperature zero still do not guarantee bit-identical output across different hardware."
+  },
+  {
+    "id": "tail_2",
+    "text": "Name three metrics a local inference server baseline should always record, and one mistake that makes them incomparable."
+  },
+  {
+    "id": "tail_3",
+    "text": "Explain briefly how prefix caching changes time to first token when many requests share a long system prompt."
+  },
+  {
+    "id": "tail_4",
+    "text": "List two operational risks of benchmarking on a shared workstation and how to avoid each without stopping other services."
+  }
+]

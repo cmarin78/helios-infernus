@@ -1,5 +1,5 @@
-//! Quantized weight formats (`Q8_0`, `Q4_K`, plus `F32`/`F16` vectors) and
-//! dot-product / matvec kernels.
+//! Quantized weight formats (`Q8_0`, `Q4_K`, `Q6_K`, plus `F32`/`F16` vectors)
+//! and dot-product / matvec kernels.
 //!
 //! Weights stay quantized in the `mmap`; each block is dequantized into
 //! registers inside the dot product. Activations are `f32`; no `f64` is used
@@ -15,6 +15,8 @@ pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q8_0: u32 = 8;
 /// GGML type id for `Q4_K`.
 pub const GGML_TYPE_Q4_K: u32 = 12;
+/// GGML type id for `Q6_K`.
+pub const GGML_TYPE_Q6_K: u32 = 14;
 
 /// Number of elements in a `Q8_0` block.
 pub const Q8_0_BLOCK_SIZE: usize = 32;
@@ -24,6 +26,10 @@ pub const Q8_0_TYPE_SIZE: usize = 34;
 pub const Q4_K_BLOCK_SIZE: usize = 256;
 /// Bytes in a `Q4_K` super-block (`f16 d`, `f16 dmin`, 12 scale bytes, 128 qs).
 pub const Q4_K_TYPE_SIZE: usize = 144;
+/// Number of elements in a `Q6_K` super-block.
+pub const Q6_K_BLOCK_SIZE: usize = 256;
+/// Bytes in a `Q6_K` super-block (`ql[128]`, `qh[64]`, 16 scales, `f16 d`).
+pub const Q6_K_TYPE_SIZE: usize = 210;
 
 /// A `Q8_0` block: one `f16` scale and 32 signed 8-bit quants.
 #[repr(C, packed)]
@@ -50,6 +56,21 @@ pub struct BlockQ4K {
     pub qs: [u8; 128],
 }
 
+/// A `Q6_K` super-block: 128 low-4-bit bytes, 64 high-2-bit bytes, 16 signed
+/// 8-bit scales and one `f16` super-block scale (256 values).
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct BlockQ6K {
+    /// Low 4 bits of the 6-bit quants.
+    pub ql: [u8; 128],
+    /// High 2 bits of the 6-bit quants.
+    pub qh: [u8; 64],
+    /// Signed 8-bit scales, one per 16-element group.
+    pub scales: [i8; 16],
+    /// Super-block scale stored as IEEE-754 binary16 bits.
+    pub d: u16,
+}
+
 /// Supported tensor weight types.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuantType {
@@ -61,6 +82,8 @@ pub enum QuantType {
     Q8_0,
     /// 4-bit K-quant (256 elements per 144-byte super-block).
     Q4K,
+    /// 6-bit K-quant (256 elements per 210-byte super-block).
+    Q6K,
 }
 
 impl QuantType {
@@ -71,6 +94,7 @@ impl QuantType {
             GGML_TYPE_F16 => Some(Self::F16),
             GGML_TYPE_Q8_0 => Some(Self::Q8_0),
             GGML_TYPE_Q4_K => Some(Self::Q4K),
+            GGML_TYPE_Q6_K => Some(Self::Q6K),
             _ => None,
         }
     }
@@ -82,6 +106,7 @@ impl QuantType {
             Self::F16 => GGML_TYPE_F16,
             Self::Q8_0 => GGML_TYPE_Q8_0,
             Self::Q4K => GGML_TYPE_Q4_K,
+            Self::Q6K => GGML_TYPE_Q6_K,
         }
     }
 
@@ -92,6 +117,7 @@ impl QuantType {
             Self::F16 => "F16",
             Self::Q8_0 => "Q8_0",
             Self::Q4K => "Q4_K",
+            Self::Q6K => "Q6_K",
         }
     }
 
@@ -101,6 +127,7 @@ impl QuantType {
             Self::F32 | Self::F16 => 1,
             Self::Q8_0 => Q8_0_BLOCK_SIZE,
             Self::Q4K => Q4_K_BLOCK_SIZE,
+            Self::Q6K => Q6_K_BLOCK_SIZE,
         }
     }
 
@@ -111,6 +138,7 @@ impl QuantType {
             Self::F16 => 2,
             Self::Q8_0 => Q8_0_TYPE_SIZE,
             Self::Q4K => Q4_K_TYPE_SIZE,
+            Self::Q6K => Q6_K_TYPE_SIZE,
         }
     }
 
@@ -255,6 +283,50 @@ pub fn dequantize_row(ty: QuantType, row: &[u8], out: &mut [f32]) -> Result<(), 
                 }
             }
         }
+        QuantType::Q6K => {
+            if !out.len().is_multiple_of(Q6_K_BLOCK_SIZE) {
+                return Err(InferError::InvalidTensor(
+                    "Q6_K output length is not a multiple of 256".to_string(),
+                ));
+            }
+            let blocks = out.len() / Q6_K_BLOCK_SIZE;
+            if row.len() != blocks * Q6_K_TYPE_SIZE {
+                return Err(InferError::InvalidTensor(
+                    "Q6_K row length does not match output".to_string(),
+                ));
+            }
+            for b in 0..blocks {
+                let p = &row[b * Q6_K_TYPE_SIZE..(b + 1) * Q6_K_TYPE_SIZE];
+                let d = f16_to_f32(u16::from_le_bytes([p[208], p[209]]));
+                let ql = &p[0..128];
+                let qh = &p[128..192];
+                let scales = &p[192..208];
+                let base = b * Q6_K_BLOCK_SIZE;
+                for half in 0..2 {
+                    let ql_half = &ql[half * 64..half * 64 + 64];
+                    let qh_half = &qh[half * 32..half * 32 + 32];
+                    let sc_half = &scales[half * 8..half * 8 + 8];
+                    let out_half = base + half * 128;
+                    for l in 0..32 {
+                        let is = l / 16;
+                        let q1 = ((ql_half[l] & 0x0f) | ((qh_half[l] & 3) << 4)) as i32 - 32;
+                        let q2 =
+                            ((ql_half[l + 32] & 0x0f) | (((qh_half[l] >> 2) & 3) << 4)) as i32 - 32;
+                        let q3 = ((ql_half[l] >> 4) | (((qh_half[l] >> 4) & 3) << 4)) as i32 - 32;
+                        let q4 =
+                            ((ql_half[l + 32] >> 4) | (((qh_half[l] >> 6) & 3) << 4)) as i32 - 32;
+                        let s1 = sc_half[is] as i8 as f32;
+                        let s2 = sc_half[is + 2] as i8 as f32;
+                        let s3 = sc_half[is + 4] as i8 as f32;
+                        let s4 = sc_half[is + 6] as i8 as f32;
+                        out[out_half + l] = d * s1 * q1 as f32;
+                        out[out_half + l + 32] = d * s2 * q2 as f32;
+                        out[out_half + l + 64] = d * s3 * q3 as f32;
+                        out[out_half + l + 96] = d * s4 * q4 as f32;
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -315,6 +387,44 @@ pub fn dot_q4_k_scalar(x: &[f32], w: &[u8]) -> f32 {
             block_sum += d1 * s1 - m1f * sx1 + d2 * s2 - m2f * sx2;
         }
         total += block_sum;
+    }
+    total
+}
+
+/// Scalar `Q6_K` dot product: `sum_i x[i] * dequant(w)[i]`.
+pub fn dot_q6_k_scalar(x: &[f32], w: &[u8]) -> f32 {
+    let blocks = x.len() / Q6_K_BLOCK_SIZE;
+    let mut total = 0.0_f32;
+    for b in 0..blocks {
+        let xb = &x[b * Q6_K_BLOCK_SIZE..(b + 1) * Q6_K_BLOCK_SIZE];
+        let p = &w[b * Q6_K_TYPE_SIZE..(b + 1) * Q6_K_TYPE_SIZE];
+        let d = f16_to_f32(u16::from_le_bytes([p[208], p[209]]));
+        let ql = &p[0..128];
+        let qh = &p[128..192];
+        let scales = &p[192..208];
+        let mut block_sum = 0.0_f32;
+        for half in 0..2 {
+            let ql_half = &ql[half * 64..half * 64 + 64];
+            let qh_half = &qh[half * 32..half * 32 + 32];
+            let sc_half = &scales[half * 8..half * 8 + 8];
+            let x_half = &xb[half * 128..half * 128 + 128];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = ((ql_half[l] & 0x0f) | ((qh_half[l] & 3) << 4)) as i32 - 32;
+                let q2 = ((ql_half[l + 32] & 0x0f) | (((qh_half[l] >> 2) & 3) << 4)) as i32 - 32;
+                let q3 = ((ql_half[l] >> 4) | (((qh_half[l] >> 4) & 3) << 4)) as i32 - 32;
+                let q4 = ((ql_half[l + 32] >> 4) | (((qh_half[l] >> 6) & 3) << 4)) as i32 - 32;
+                let s1 = sc_half[is] as i8 as f32;
+                let s2 = sc_half[is + 2] as i8 as f32;
+                let s3 = sc_half[is + 4] as i8 as f32;
+                let s4 = sc_half[is + 6] as i8 as f32;
+                block_sum += s1 * q1 as f32 * x_half[l]
+                    + s2 * q2 as f32 * x_half[l + 32]
+                    + s3 * q3 as f32 * x_half[l + 64]
+                    + s4 * q4 as f32 * x_half[l + 96];
+            }
+        }
+        total += d * block_sum;
     }
     total
 }
@@ -437,6 +547,126 @@ pub unsafe fn dot_q4_k_avx2(x: &[f32], w: &[u8]) -> f32 {
     unsafe { hsum256(total) }
 }
 
+/// AVX2 `Q6_K` dot product.
+///
+/// # Safety
+///
+/// The caller must ensure the CPU supports AVX2, `x.len()` is a multiple of
+/// 256, and `w.len() == x.len() / 256 * 210`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn dot_q6_k_avx2(x: &[f32], w: &[u8]) -> f32 {
+    use std::arch::x86_64::*;
+    let blocks = x.len() / Q6_K_BLOCK_SIZE;
+    let mut total = _mm256_setzero_ps();
+    let xp = x.as_ptr();
+    let mut wp = w.as_ptr();
+    let mask_low = _mm256_set1_epi32(0x0f);
+    let mask_two = _mm256_set1_epi32(0x03);
+    let thirty_two = _mm256_set1_ps(32.0);
+    for b in 0..blocks {
+        // SAFETY: `w` has `blocks * 210` readable bytes and `b < blocks`.
+        let (d, ql, qh, sc) = unsafe {
+            let base = wp;
+            (read_f16(base.add(208)), base, base.add(128), base.add(192))
+        };
+        let mut block_acc = _mm256_setzero_ps();
+        for half in 0..2usize {
+            // SAFETY: the half slice lies inside the current 210-byte block.
+            let (ql_half, qh_half, sc_half) =
+                unsafe { (ql.add(half * 64), qh.add(half * 32), sc.add(half * 8)) };
+            let x_half = b * Q6_K_BLOCK_SIZE + half * 128;
+            for chunk in 0..4usize {
+                let l = chunk * 8;
+                let is = l / 16;
+                // SAFETY: each chunk reads 8 bytes from valid 64/32-byte halves.
+                let (q1i, q2i, q3i, q4i) = unsafe {
+                    let ql0 =
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql_half.add(l) as *const __m128i));
+                    let ql1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        ql_half.add(l + 32) as *const __m128i
+                    ));
+                    let qhv =
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(qh_half.add(l) as *const __m128i));
+                    let lo0 = _mm256_and_si256(ql0, mask_low);
+                    let lo1 = _mm256_and_si256(ql1, mask_low);
+                    let hi0 = _mm256_and_si256(_mm256_srli_epi32::<4>(ql0), mask_low);
+                    let hi1 = _mm256_and_si256(_mm256_srli_epi32::<4>(ql1), mask_low);
+                    let q1 = _mm256_or_si256(
+                        lo0,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(qhv, mask_two)),
+                    );
+                    let q2 = _mm256_or_si256(
+                        lo1,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<2>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    let q3 = _mm256_or_si256(
+                        hi0,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<4>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    let q4 = _mm256_or_si256(
+                        hi1,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<6>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    (q1, q2, q3, q4)
+                };
+                let q1 = _mm256_sub_ps(_mm256_cvtepi32_ps(q1i), thirty_two);
+                let q2 = _mm256_sub_ps(_mm256_cvtepi32_ps(q2i), thirty_two);
+                let q3 = _mm256_sub_ps(_mm256_cvtepi32_ps(q3i), thirty_two);
+                let q4 = _mm256_sub_ps(_mm256_cvtepi32_ps(q4i), thirty_two);
+                // SAFETY: `x` has `blocks * 256` f32 values and the offsets
+                // stay inside the current 128-element half.
+                let (x1, x2, x3, x4) = unsafe {
+                    let base = xp.add(x_half + l);
+                    (
+                        _mm256_loadu_ps(base),
+                        _mm256_loadu_ps(base.add(32)),
+                        _mm256_loadu_ps(base.add(64)),
+                        _mm256_loadu_ps(base.add(96)),
+                    )
+                };
+                // SAFETY: the scale bytes lie inside the current block.
+                let (s1, s2, s3, s4) = unsafe {
+                    (
+                        *sc_half.add(is) as i8 as f32,
+                        *sc_half.add(is + 2) as i8 as f32,
+                        *sc_half.add(is + 4) as i8 as f32,
+                        *sc_half.add(is + 6) as i8 as f32,
+                    )
+                };
+                let mut term = _mm256_mul_ps(_mm256_mul_ps(x1, q1), _mm256_set1_ps(s1));
+                term = _mm256_add_ps(
+                    term,
+                    _mm256_mul_ps(_mm256_mul_ps(x2, q2), _mm256_set1_ps(s2)),
+                );
+                term = _mm256_add_ps(
+                    term,
+                    _mm256_mul_ps(_mm256_mul_ps(x3, q3), _mm256_set1_ps(s3)),
+                );
+                term = _mm256_add_ps(
+                    term,
+                    _mm256_mul_ps(_mm256_mul_ps(x4, q4), _mm256_set1_ps(s4)),
+                );
+                block_acc = _mm256_add_ps(block_acc, term);
+            }
+        }
+        total = _mm256_add_ps(total, _mm256_mul_ps(block_acc, _mm256_set1_ps(d)));
+        // SAFETY: one more 210-byte block remains for each iteration.
+        wp = unsafe { wp.add(Q6_K_TYPE_SIZE) };
+    }
+    // SAFETY: AVX2 is enabled for this function.
+    unsafe { hsum256(total) }
+}
+
 /// Selected CPU kernels for the current machine.
 #[derive(Clone, Copy, Debug)]
 pub struct Kernel {
@@ -495,6 +725,15 @@ impl Kernel {
                     return unsafe { dot_q4_k_avx2(x, w) };
                 }
                 dot_q4_k_scalar(x, w)
+            }
+            QuantType::Q6K => {
+                #[cfg(target_arch = "x86_64")]
+                if self.avx2 {
+                    // SAFETY: AVX2 was detected; lengths are validated by
+                    // `matvec` before `dot_row` is called.
+                    return unsafe { dot_q6_k_avx2(x, w) };
+                }
+                dot_q6_k_scalar(x, w)
             }
         }
     }
@@ -622,6 +861,25 @@ mod tests {
         w
     }
 
+    fn make_q6_k_row(rng: &mut Lcg, blocks: usize) -> Vec<u8> {
+        let mut w = Vec::with_capacity(blocks * Q6_K_TYPE_SIZE);
+        for _ in 0..blocks {
+            for _ in 0..128 {
+                w.push(rng.next_byte());
+            }
+            for _ in 0..64 {
+                w.push(rng.next_byte());
+            }
+            for _ in 0..16 {
+                let scale = (rng.next_byte() % 33) as i32 - 16;
+                w.push(scale as i8 as u8);
+            }
+            let d = 0.005_f32 + (rng.next_u32() % 20) as f32 * 0.0005_f32;
+            w.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
+        }
+        w
+    }
+
     fn reference_dot(ty: QuantType, x: &[f32], w: &[u8]) -> f32 {
         let mut deq = vec![0.0_f32; x.len()];
         dequantize_row(ty, w, &mut deq).expect("dequantize reference");
@@ -681,6 +939,74 @@ mod tests {
         dequantize_row(QuantType::Q4K, &row, &mut out).expect("dequantize");
         assert!((out[0] - (1.0 * 5.0 - 0.5 * 2.0)).abs() < 1e-6);
         assert!((out[32] - (1.0 * 7.0 - 0.5 * 2.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn q6_k_dequantize_known_block() {
+        let mut row = vec![0u8; Q6_K_TYPE_SIZE];
+        row[208..210].copy_from_slice(&f32_to_f16_bits(0.5).to_le_bytes());
+        // l = 0 (is = 0): ql[0] low=5 high=9, ql[32] low=7 high=1,
+        // qh[0] upper bits q1=2, q2=1, q3=3, q4=0.
+        row[0] = 5 | (9 << 4);
+        row[32] = 7 | (1 << 4);
+        row[128] = 2 | (1 << 2) | (3 << 4);
+        row[192] = 2u8;
+        row[194] = (-3i8) as u8;
+        row[196] = 4u8;
+        row[198] = (-1i8) as u8;
+        // l = 16 (is = 1): ql[16] low=4, qh[16] q1 upper bits=1.
+        row[16] = 4;
+        row[128 + 16] = 1;
+        row[193] = (-2i8) as u8;
+        let mut out = [0.0_f32; 256];
+        dequantize_row(QuantType::Q6K, &row, &mut out).expect("dequantize");
+        assert!((out[0] - 5.0).abs() < 1e-6, "out[0] = {}", out[0]);
+        assert!((out[32] - 13.5).abs() < 1e-6, "out[32] = {}", out[32]);
+        assert!((out[64] - 50.0).abs() < 1e-6, "out[64] = {}", out[64]);
+        assert!((out[96] - 15.5).abs() < 1e-6, "out[96] = {}", out[96]);
+        assert!((out[16] - 12.0).abs() < 1e-6, "out[16] = {}", out[16]);
+
+        let err = dequantize_row(QuantType::Q6K, &row[..209], &mut out)
+            .expect_err("truncated Q6_K block must fail");
+        assert!(matches!(err, InferError::InvalidTensor(_)));
+        let mut short_out = [0.0_f32; 255];
+        let err = dequantize_row(QuantType::Q6K, &row, &mut short_out)
+            .expect_err("misaligned Q6_K output must fail");
+        assert!(matches!(err, InferError::InvalidTensor(_)));
+    }
+
+    #[test]
+    fn q6_k_dot_matches_reference_within_tolerance() {
+        let mut rng = Lcg(0x55aa_1234_9876_fedc);
+        let cols = Q6_K_BLOCK_SIZE * 3;
+        let rows = 3;
+        let mut weights = Vec::new();
+        for _ in 0..rows {
+            weights.extend_from_slice(&make_q6_k_row(&mut rng, cols / Q6_K_BLOCK_SIZE));
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let kernel = Kernel::detect();
+        let mut y = vec![0.0_f32; rows];
+        let row_bytes = QuantType::Q6K.row_bytes(cols).expect("row bytes");
+        let mut max_diff = 0.0_f32;
+        for r in 0..rows {
+            let w = &weights[r * row_bytes..(r + 1) * row_bytes];
+            let expected = reference_dot(QuantType::Q6K, &x, w);
+            let scalar = dot_q6_k_scalar(&x, w);
+            let actual = kernel.dot_row(QuantType::Q6K, &x, w);
+            max_diff = max_diff.max((scalar - expected).abs());
+            max_diff = max_diff.max((actual - expected).abs());
+        }
+        kernel
+            .matvec(QuantType::Q6K, rows, cols, &weights, &x, &mut y)
+            .expect("matvec");
+        for (r, value) in y.iter().enumerate() {
+            let w = &weights[r * row_bytes..(r + 1) * row_bytes];
+            let expected = reference_dot(QuantType::Q6K, &x, w);
+            max_diff = max_diff.max((*value - expected).abs());
+        }
+        println!("q6_k_cpu_max_abs_diff: {max_diff:.6}");
+        assert!(max_diff < 1e-3, "Q6_K max abs diff {max_diff}");
     }
 
     #[test]
@@ -768,6 +1094,30 @@ mod tests {
             .matvec(QuantType::F32, 2, 4, &[0u8; 32], &[0.0; 3], &mut y)
             .expect_err("wrong activation length must fail");
         assert!(matches!(err, InferError::InvalidTensor(_)));
+
+        let err = kernel
+            .matvec(
+                QuantType::Q6K,
+                1,
+                250,
+                &[0u8; 210],
+                &[0.0; 250],
+                &mut [0.0; 1],
+            )
+            .expect_err("misaligned Q6_K columns must fail");
+        assert!(matches!(err, InferError::InvalidTensor(_)));
+
+        let err = kernel
+            .matvec(
+                QuantType::Q6K,
+                2,
+                Q6_K_BLOCK_SIZE,
+                &[0u8; 419],
+                &[0.0; Q6_K_BLOCK_SIZE],
+                &mut [0.0; 2],
+            )
+            .expect_err("truncated Q6_K weights must fail");
+        assert!(matches!(err, InferError::InvalidTensor(_)));
     }
 
     #[test]
@@ -776,5 +1126,11 @@ mod tests {
         assert!(QuantType::from_ggml(999).is_none());
         assert_eq!(QuantType::from_ggml(8), Some(QuantType::Q8_0));
         assert_eq!(QuantType::from_ggml(12), Some(QuantType::Q4K));
+        assert_eq!(QuantType::from_ggml(14), Some(QuantType::Q6K));
+        assert_eq!(QuantType::Q6K.ggml_id(), 14);
+        assert_eq!(QuantType::Q6K.name(), "Q6_K");
+        assert_eq!(QuantType::Q6K.block_size(), Q6_K_BLOCK_SIZE);
+        assert_eq!(QuantType::Q6K.type_size(), Q6_K_TYPE_SIZE);
+        assert_eq!(std::mem::size_of::<BlockQ6K>(), Q6_K_TYPE_SIZE);
     }
 }

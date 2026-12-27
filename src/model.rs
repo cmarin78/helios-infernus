@@ -1,7 +1,8 @@
 //! Qwen2.5 / Llama decoder: `RMSNorm`, `RoPE` (NeoX), `GQA`, `SwiGLU`.
 //!
-//! All activations are `f32`; weights stay quantized in the `mmap` and are
-//! dequantized in registers by the kernels in [`crate::quant`].
+//! All activations are `f32`; weights stay quantized in the `mmap` (`Q8_0`,
+//! `Q4_K`, `Q6_K`) and are dequantized in registers by the kernels in
+//! [`crate::quant`].
 
 use crate::error::InferError;
 use crate::gguf::{Gguf, TensorInfo};

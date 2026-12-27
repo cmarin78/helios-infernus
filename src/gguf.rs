@@ -715,6 +715,42 @@ mod tests {
     }
 
     #[test]
+    fn q6_k_blocks_fail_closed_on_truncation_and_misalignment() {
+        let make = |dims: &[u64], payload_len: usize| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(GGUF_MAGIC);
+            buf.extend_from_slice(&GGUF_VERSION.to_le_bytes());
+            buf.extend_from_slice(&1u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            push_tensor_info(&mut buf, "q6k.weight", dims, 14, 0);
+            let pos = buf.len();
+            buf.extend(std::iter::repeat_n(0u8, (32 - pos % 32) % 32));
+            buf.extend(std::iter::repeat_n(0x5a_u8, payload_len));
+            buf
+        };
+
+        let buf = make(&[256, 2], 420);
+        let gguf = Gguf::parse(&buf).expect("valid Q6_K parses");
+        let tensor = gguf.tensor("q6k.weight").expect("tensor exists");
+        assert_eq!(tensor.ty, QuantType::Q6K);
+        assert_eq!(tensor.rows, 2);
+        assert_eq!(tensor.cols, 256);
+        assert_eq!(tensor.byte_size, 420);
+
+        let misaligned = make(&[250, 1], 210);
+        let err = Gguf::parse(&misaligned).expect_err("misaligned Q6_K columns must fail");
+        assert!(matches!(err, InferError::InvalidTensor(_)));
+
+        let truncated = make(&[256, 1], 209);
+        let err = Gguf::parse(&truncated).expect_err("truncated Q6_K block must fail");
+        assert!(matches!(err, InferError::TensorOutOfBounds { .. }));
+
+        let truncated = make(&[256, 2], 419);
+        let err = Gguf::parse(&truncated).expect_err("partial Q6_K block must fail");
+        assert!(matches!(err, InferError::TensorOutOfBounds { .. }));
+    }
+
+    #[test]
     fn rejects_overflowing_dimensions_and_misaligned_columns() {
         let mut buf = Vec::new();
         buf.extend_from_slice(GGUF_MAGIC);

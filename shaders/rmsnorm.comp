@@ -1,0 +1,45 @@
+// RMSNorm: out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps).
+//
+// Bindings: 0 x (f32[n]), 1 weight (f32[n]), 2 out (f32[n]).
+// Push constants: n (u32), eps (f32).
+// One workgroup of 256 invocations computes the whole vector with a shared
+// reduction over partial sums of squares.
+//
+// The embedded `rmsnorm.spv` is the assembled SPIR-V equivalent of this shader
+// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer W { float weight[]; };
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    float eps;
+} p;
+
+shared float partial[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float sum = 0.0;
+    for (uint i = lid; i < p.n; i += 256u) {
+        float v = x[i];
+        sum += v * v;
+    }
+    partial[lid] = sum;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(partial[0] / float(p.n) + p.eps);
+    for (uint i = lid; i < p.n; i += 256u) {
+        outv[i] = x[i] * inv * weight[i];
+    }
+}

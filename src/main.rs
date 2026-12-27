@@ -1,7 +1,8 @@
 //! `helios-infer` CLI: `info`, `tokenize`, `generate`, `bench`.
 
 use helios_infer::{
-    CacheStats, Engine, EngineOptions, GenerateParams, InferError, KvQuant, DEFAULT_CTX_LIMIT,
+    CacheStats, DeviceMode, Engine, EngineOptions, GenerateParams, GpuLayers, InferError, KvQuant,
+    DEFAULT_CTX_LIMIT, DEFAULT_VRAM_BUDGET_BYTES,
 };
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -55,15 +56,22 @@ USAGE:
   helios-infer info <model.gguf>
   helios-infer tokenize <model.gguf> [--prompt <text> | <text>...]
   helios-infer generate <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>]
-      [--prefix-file <path>] [--ctx-limit <n>] [--kv-quant q8_0|f16|f32] [--cache-stats]
+      [--prefix-file <path>] [--ctx-limit <n>] [--kv-quant q8_0|f16|f32]
+      [--device cpu|vulkan|auto] [--gpu-layers <n|auto>] [--cache-stats]
   helios-infer bench <model.gguf> [--prompt <text>]... [--max-tokens <n>] [--temp <f>]
       [--seed <n>] [--runs <n>] [--prefix-file <path>] [--ctx-limit <n>]
-      [--kv-quant q8_0|f16|f32] [--cache-stats]
+      [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
+      [--cache-stats]
 
 DEFAULTS:
   generate: max-tokens=16 temp=0 seed=42 ctx-limit=4096 kv-quant=f32
+            device=cpu gpu-layers=auto
   bench:    max-tokens=32 temp=0 seed=42 runs=3 ctx-limit=4096 kv-quant=f32
+            device=cpu gpu-layers=auto
   repeat --prompt in bench to run a prompt suite in one process.
+  --device vulkan forces the dlopen Vulkan backend (fails if unavailable);
+  --device auto falls back to CPU when Vulkan is unavailable.
+  --gpu-layers auto offloads all layers; <N> offloads the first N layers.
 
 PREFIX CACHE:
   --prefix-file pins a shared prefix at slot 0. Prompts that do not already
@@ -83,6 +91,8 @@ struct Options {
     prefix_file: Option<String>,
     ctx_limit: Option<usize>,
     kv_quant: Option<KvQuant>,
+    device: Option<DeviceMode>,
+    gpu_layers: Option<GpuLayers>,
     cache_stats: bool,
 }
 
@@ -147,6 +157,14 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
             "--kv-quant" => {
                 let raw = flag_value(args, &mut index, arg)?;
                 options.kv_quant = Some(KvQuant::parse(raw)?);
+            }
+            "--device" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.device = Some(DeviceMode::parse(raw)?);
+            }
+            "--gpu-layers" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.gpu_layers = Some(GpuLayers::parse(raw)?);
             }
             "--cache-stats" => options.cache_stats = true,
             "--help" | "-h" => {
@@ -223,6 +241,9 @@ fn open_engine(
     let engine_options = EngineOptions {
         ctx_limit: options.ctx_limit.unwrap_or(DEFAULT_CTX_LIMIT),
         kv_quant: options.kv_quant.unwrap_or_default(),
+        device: options.device.unwrap_or_default(),
+        gpu_layers: options.gpu_layers.unwrap_or_default(),
+        vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
     };
     let engine = Engine::open_with_options(model, engine_options)?;
     let pinned = match prefix_text {
@@ -310,6 +331,8 @@ fn cmd_tokenize(args: &[String]) -> Result<(), InferError> {
         || options.prefix_file.is_some()
         || options.ctx_limit.is_some()
         || options.kv_quant.is_some()
+        || options.device.is_some()
+        || options.gpu_layers.is_some()
         || options.cache_stats
     {
         return Err(InferError::InvalidArgument(
@@ -398,6 +421,25 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     println!("model: {model}");
     println!("load_ms: {load_ms:.3}");
+    let gpu_layers = engine.model().gpu_layers();
+    if gpu_layers > 0 {
+        println!("device: vulkan");
+        if let Some(name) = engine.model().gpu_device_name() {
+            println!("gpu_device: {name}");
+        }
+        println!("gpu_layers: {gpu_layers}/{}", engine.config().n_layers);
+        if let Some(bytes) = engine.model().gpu_allocated_bytes() {
+            println!("vram_allocated_bytes: {bytes}");
+        }
+        if let Some(budget) = engine.model().gpu_budget_bytes() {
+            println!("vram_budget_bytes: {budget}");
+        }
+    } else {
+        println!("device: cpu");
+        if let Some(note) = engine.backend_note() {
+            println!("backend_note: {note}");
+        }
+    }
     println!("kv_quant: {}", engine.kv_quant().name());
     println!("ctx_limit: {}", engine.ctx_limit());
     if let Some(path) = &options.prefix_file {

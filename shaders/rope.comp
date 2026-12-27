@@ -1,0 +1,81 @@
+// NeoX RoPE on Q/K plus KV cache store and host staging mirror.
+//
+// Bindings:
+//   0 q            (f32[n_head * head_dim], rotated in place)
+//   1 k            (f32[n_head_kv * head_dim], rotated in place)
+//   2 v            (f32[n_head_kv * head_dim])
+//   3 cos          (f32[head_dim / 2])
+//   4 sin          (f32[head_dim / 2])
+//   5 key_cache    (f32[layers * capacity * kv_dim])
+//   6 value_cache  (f32[layers * capacity * kv_dim])
+//   7 kv_staging   (f32[layers * 2 * kv_dim], host-visible mirror for the CPU arena)
+//
+// Push constants: n_head, n_head_kv, head_dim, layer, page, capacity, kv_dim, pad.
+//
+// KV cache slot = ((layer * capacity + page) * kv_dim) + kv_head * head_dim.
+// kv_staging slot = layer * 2 * kv_dim + (0 for key, kv_dim for value) + kv_head * head_dim.
+//
+// The embedded `rope.spv` is the assembled SPIR-V equivalent of this shader
+// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Q { float q[]; };
+layout(std430, binding = 1) buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer Cos { float cosv[]; };
+layout(std430, binding = 4) readonly buffer Sin { float sinv[]; };
+layout(std430, binding = 5) writeonly buffer KeyCache { float keys[]; };
+layout(std430, binding = 6) writeonly buffer ValueCache { float values[]; };
+layout(std430, binding = 7) writeonly buffer KvStaging { float staging[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint layer;
+    uint page;
+    uint capacity;
+    uint kv_dim;
+    uint pad;
+} p;
+
+void main() {
+    uint half_dim = p.head_dim / 2u;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.n_head * half_dim) {
+        return;
+    }
+    uint head = gid / half_dim;
+    uint i = gid - head * half_dim;
+    uint ih = i + half_dim;
+    uint head_base = head * p.head_dim;
+    float c = cosv[i];
+    float s = sinv[i];
+    float q1 = q[head_base + i];
+    float q2 = q[head_base + ih];
+    q[head_base + i] = q1 * c - q2 * s;
+    q[head_base + ih] = q2 * c + q1 * s;
+    if (head < p.n_head_kv) {
+        float k1 = k[head_base + i];
+        float k2 = k[head_base + ih];
+        float kr1 = k1 * c - k2 * s;
+        float kr2 = k2 * c + k1 * s;
+        k[head_base + i] = kr1;
+        k[head_base + ih] = kr2;
+        float v1 = v[head_base + i];
+        float v2 = v[head_base + ih];
+        uint slot = (p.layer * p.capacity + p.page) * p.kv_dim + head_base;
+        keys[slot + i] = kr1;
+        keys[slot + ih] = kr2;
+        values[slot + i] = v1;
+        values[slot + ih] = v2;
+        uint st = p.layer * 2u * p.kv_dim + head_base;
+        staging[st + i] = kr1;
+        staging[st + ih] = kr2;
+        staging[st + p.kv_dim + i] = v1;
+        staging[st + p.kv_dim + ih] = v2;
+    }
+}

@@ -7,6 +7,8 @@ use crate::error::InferError;
 use crate::gguf::{Gguf, TensorInfo};
 use crate::kv_arena::KvArena;
 use crate::quant::{dequantize_row, Kernel, QuantType};
+use crate::vulkan::{GpuBackend, GpuProgress};
+use std::cell::RefCell;
 
 /// Model hyperparameters read from GGUF metadata.
 #[derive(Debug, Clone)]
@@ -146,23 +148,25 @@ pub struct Model {
     pub rope_inv_freq: Vec<f32>,
     /// CPU kernels selected for this machine.
     pub kernel: Kernel,
+    /// Optional Vulkan backend attached by the engine when offload is enabled.
+    gpu: RefCell<Option<GpuBackend>>,
 }
 
 /// Reusable `f32` scratch buffers for one sequence (no per-token allocations).
 pub struct ForwardScratch {
-    x: Vec<f32>,
-    norm: Vec<f32>,
-    q: Vec<f32>,
-    k: Vec<f32>,
-    v: Vec<f32>,
-    attn_out: Vec<f32>,
-    proj: Vec<f32>,
-    gate: Vec<f32>,
-    up: Vec<f32>,
-    logits: Vec<f32>,
-    scores: Vec<f32>,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    pub(crate) x: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) proj: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) logits: Vec<f32>,
+    pub(crate) scores: Vec<f32>,
+    pub(crate) cos: Vec<f32>,
+    pub(crate) sin: Vec<f32>,
 }
 
 impl ForwardScratch {
@@ -524,7 +528,36 @@ impl Model {
             output_norm,
             rope_inv_freq,
             kernel: Kernel::detect(),
+            gpu: RefCell::new(None),
         })
+    }
+
+    /// Attach an initialized Vulkan backend to this model.
+    pub fn attach_gpu(&mut self, gpu: GpuBackend) {
+        *self.gpu.borrow_mut() = Some(gpu);
+    }
+
+    /// Number of transformer layers offloaded to the Vulkan backend (0 = CPU).
+    pub fn gpu_layers(&self) -> usize {
+        self.gpu.borrow().as_ref().map_or(0, GpuBackend::gpu_layers)
+    }
+
+    /// Name of the Vulkan device when the GPU backend is attached.
+    pub fn gpu_device_name(&self) -> Option<String> {
+        self.gpu
+            .borrow()
+            .as_ref()
+            .map(|gpu| gpu.device_name().to_string())
+    }
+
+    /// Device bytes requested by the Vulkan backend, when attached.
+    pub fn gpu_allocated_bytes(&self) -> Option<u64> {
+        self.gpu.borrow().as_ref().map(GpuBackend::allocated_bytes)
+    }
+
+    /// Effective VRAM budget enforced by the Vulkan backend, when attached.
+    pub fn gpu_budget_bytes(&self) -> Option<u64> {
+        self.gpu.borrow().as_ref().map(GpuBackend::budget_bytes)
     }
 
     fn matvec_into(
@@ -612,7 +645,15 @@ impl Model {
         let group = config.n_head / config.n_head_kv;
         let scale = 1.0_f32 / (d as f32).sqrt();
 
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
+        let mut start_layer = 0usize;
+        if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+            match gpu.forward_prefix(scratch, arena, token_pages, pos)? {
+                GpuProgress::Completed => return Ok(()),
+                GpuProgress::CpuFromLayer(next) => start_layer = next,
+            }
+        }
+
+        for (layer_idx, layer) in self.layers.iter().enumerate().skip(start_layer) {
             // Attention block.
             rms_norm(
                 &scratch.x,

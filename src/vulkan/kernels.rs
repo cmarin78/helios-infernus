@@ -1,0 +1,2517 @@
+//! Vulkan compute kernels and persistent device resources for `helios-infer`.
+//!
+//! The backend keeps the offloaded layers' weights resident in device-local
+//! memory, executes the quantized matvec, RMSNorm, RoPE, SwiGLU and causal
+//! attention kernels on the GPU and mirrors the KV vectors of each generated
+//! token into the CPU [`KvArena`] so the Phase 2 prefix cache keeps working
+//! unchanged. The GPU KV cache is indexed by the same physical page ids as the
+//! arena, so a prefix hit requires no KV copies.
+//!
+//! Every device allocation is checked against the configured VRAM budget before
+//! any memory is reserved; exceeding it returns
+//! [`InferError::VramBudgetExceeded`] and the driver is never asked for memory
+//! past the ceiling.
+
+use crate::error::InferError;
+use crate::kv_arena::KvArena;
+use crate::model::{ForwardScratch, LayerWeights, Model, ModelConfig, TensorRef};
+use crate::quant::{f16_to_f32, QuantType};
+use crate::vulkan::loader::{self, *};
+use std::ffi::c_void;
+use std::ptr;
+
+/// Default soft VRAM ceiling: `14.5 GiB` (leaves ~1.5 GiB headroom on a 16 GB
+/// RTX 4060 Ti, whose driver reports 16380 MiB).
+pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 14_500 * 1024 * 1024;
+
+/// Number of storage-buffer bindings in the shared descriptor set layout.
+const NUM_BINDINGS: usize = 8;
+/// Push-constant range in the shared pipeline layout (the widest shader uses
+/// 32 bytes; 64 bytes leaves headroom).
+const PUSH_CONSTANT_BYTES: u32 = 64;
+/// Persistent staging buffer used for device uploads.
+const STAGING_BYTES: usize = 16 * 1024 * 1024;
+
+/// Raw device-local or host-visible buffer with its bound allocation.
+struct BufferGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: Buffer,
+    memory: DeviceMemory,
+    size: u64,
+    mapped: *mut u8,
+    memory_size: u64,
+}
+
+impl BufferGuard {
+    fn create(
+        device: &DeviceGuard,
+        size: u64,
+        host_visible: bool,
+        usage: u32,
+        what: &str,
+    ) -> Result<Self, InferError> {
+        if size == 0 {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: the {what} buffer of size zero"
+            )));
+        }
+        let create = loader::VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size,
+            usage,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut raw: Buffer = ptr::null_mut();
+        // SAFETY: the create info is live and the output handle is valid.
+        let result =
+            unsafe { (device.api.create_buffer)(device.raw, &create, ptr::null(), &mut raw) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateBuffer failed for the {what} buffer with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateBuffer answered no {what} buffer"
+            )));
+        }
+        let mut guard = Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+            memory: ptr::null_mut(),
+            size,
+            mapped: ptr::null_mut(),
+            memory_size: 0,
+        };
+        let mut requirements = loader::VkMemoryRequirements {
+            size: 0,
+            alignment: 0,
+            memory_type_bits: 0,
+        };
+        // SAFETY: the buffer is live and the requirements pointer is valid.
+        unsafe {
+            (guard.api.get_buffer_memory_requirements)(guard.device, guard.raw, &mut requirements)
+        };
+        let type_index = choose_memory_type(device, requirements.memory_type_bits, host_visible)
+            .ok_or_else(|| {
+                InferError::Vulkan(format!(
+                    "Vulkan: no compatible memory type for the {what} buffer (bits {:#x})",
+                    requirements.memory_type_bits
+                ))
+            })?;
+        let allocate = loader::VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: requirements.size,
+            memory_type_index: type_index,
+        };
+        let mut memory: DeviceMemory = ptr::null_mut();
+        // SAFETY: the device is live and the allocate info is valid.
+        let result = unsafe {
+            (guard.api.allocate_memory)(guard.device, &allocate, ptr::null(), &mut memory)
+        };
+        if result != VK_SUCCESS {
+            if result == VK_ERROR_OUT_OF_DEVICE_MEMORY {
+                return Err(InferError::VramBudgetExceeded {
+                    requested_bytes: requirements.size,
+                    budget_bytes: device.total_device_local_bytes,
+                    context: "Vulkan vkAllocateMemory failed with out-of-device-memory",
+                });
+            }
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkAllocateMemory failed for the {what} buffer with VkResult {result}"
+            )));
+        }
+        if memory.is_null() {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkAllocateMemory answered no memory for the {what} buffer"
+            )));
+        }
+        guard.memory = memory;
+        guard.memory_size = requirements.size;
+        // SAFETY: the buffer, memory and device belong to the guard.
+        let result = unsafe { (guard.api.bind_buffer_memory)(guard.device, guard.raw, memory, 0) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkBindBufferMemory failed for the {what} buffer with VkResult {result}"
+            )));
+        }
+        if host_visible {
+            let mut pointer: *mut c_void = ptr::null_mut();
+            // SAFETY: the memory is live and the pointer output is valid.
+            let result = unsafe {
+                (guard.api.map_memory)(
+                    guard.device,
+                    guard.memory,
+                    0,
+                    guard.memory_size,
+                    0,
+                    &mut pointer,
+                )
+            };
+            if result != VK_SUCCESS {
+                return Err(InferError::Vulkan(format!(
+                    "Vulkan: vkMapMemory failed for the {what} buffer with VkResult {result}"
+                )));
+            }
+            if pointer.is_null() {
+                return Err(InferError::Vulkan(format!(
+                    "Vulkan: vkMapMemory answered no pointer for the {what} buffer"
+                )));
+            }
+            guard.mapped = pointer as *mut u8;
+        }
+        Ok(guard)
+    }
+
+    fn write_bytes(&self, offset: usize, source: &[u8]) -> Result<(), InferError> {
+        if self.mapped.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: write to a buffer that is not host-visible".to_string(),
+            ));
+        }
+        let end = offset
+            .checked_add(source.len())
+            .ok_or(InferError::Overflow("Vulkan buffer write"))?;
+        if end as u64 > self.size {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: buffer write of {} bytes at offset {offset} exceeds {} bytes",
+                source.len(),
+                self.size
+            )));
+        }
+        if !source.is_empty() {
+            // SAFETY: the range was bounds-checked against the mapped
+            // allocation and the GPU is idle while the host writes.
+            unsafe {
+                ptr::copy_nonoverlapping(source.as_ptr(), self.mapped.add(offset), source.len());
+            }
+        }
+        Ok(())
+    }
+
+    fn mapped_ptr(&self) -> Result<*mut u8, InferError> {
+        if self.mapped.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: buffer is not host-visible".to_string(),
+            ));
+        }
+        Ok(self.mapped)
+    }
+
+    /// Read a mapped `f32` range after the queue fence has completed.
+    fn mapped_f32(&self, offset_elems: usize, len: usize) -> Result<&[f32], InferError> {
+        if self.mapped.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: buffer is not host-visible".to_string(),
+            ));
+        }
+        let start = offset_elems
+            .checked_mul(4)
+            .ok_or(InferError::Overflow("Vulkan mapped read offset"))?;
+        let bytes = len
+            .checked_mul(4)
+            .ok_or(InferError::Overflow("Vulkan mapped read length"))?;
+        let end = start
+            .checked_add(bytes)
+            .ok_or(InferError::Overflow("Vulkan mapped read end"))?;
+        if end as u64 > self.size {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: mapped read [{start}, {end}) exceeds {} bytes",
+                self.size
+            )));
+        }
+        // SAFETY: the pointer is page-aligned, the range is 4-byte aligned
+        // and bounds-checked, and the GPU has completed the submission (the
+        // caller only reads after a fence wait).
+        Ok(unsafe { std::slice::from_raw_parts(self.mapped.add(start) as *const f32, len) })
+    }
+}
+
+impl Drop for BufferGuard {
+    fn drop(&mut self) {
+        if !self.mapped.is_null() {
+            // SAFETY: the mapping was created by this guard.
+            unsafe { (self.api.unmap_memory)(self.device, self.memory) };
+        }
+        if !self.raw.is_null() {
+            // SAFETY: the buffer belongs to this guard.
+            unsafe { (self.api.destroy_buffer)(self.device, self.raw, ptr::null()) };
+        }
+        if !self.memory.is_null() {
+            // SAFETY: the memory belongs to this guard.
+            unsafe { (self.api.free_memory)(self.device, self.memory, ptr::null()) };
+        }
+    }
+}
+
+fn choose_memory_type(device: &DeviceGuard, type_bits: u32, host_visible: bool) -> Option<u32> {
+    let host_required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if host_visible {
+        let mut best: Option<(u8, u32)> = None;
+        for (index, &flags) in device.memory_types.iter().enumerate().take(32) {
+            if type_bits & (1u32 << index) == 0 {
+                continue;
+            }
+            if flags & host_required != host_required {
+                continue;
+            }
+            let score = if flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT != 0 {
+                3
+            } else if flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 {
+                2
+            } else {
+                1
+            };
+            if best.is_none_or(|(current, _)| score > current) {
+                best = Some((score, index as u32));
+            }
+        }
+        return best.map(|(_, index)| index);
+    }
+    for (index, &flags) in device.memory_types.iter().enumerate().take(32) {
+        if type_bits & (1u32 << index) != 0 && flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT != 0 {
+            return Some(index as u32);
+        }
+    }
+    None
+}
+
+/// RAII guard of a `VkShaderModule`.
+struct ShaderModuleGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: ShaderModule,
+}
+
+impl ShaderModuleGuard {
+    fn create(device: &DeviceGuard, bytes: &[u8]) -> Result<Self, InferError> {
+        if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+            return Err(InferError::Vulkan(
+                "Vulkan: SPIR-V byte length is not a positive multiple of 4".to_string(),
+            ));
+        }
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_le_bytes(*chunk))
+            .collect();
+        let create = loader::VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: bytes.len(),
+            p_code: words.as_ptr(),
+        };
+        let mut raw: ShaderModule = ptr::null_mut();
+        // SAFETY: the SPIR-V words are live for the call and the output handle
+        // is valid.
+        let result = unsafe {
+            (device.api.create_shader_module)(device.raw, &create, ptr::null(), &mut raw)
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateShaderModule failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateShaderModule answered no module".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for ShaderModuleGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the module belongs to this guard.
+            unsafe { (self.api.destroy_shader_module)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct DescriptorSetLayoutGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: DescriptorSetLayout,
+}
+
+impl DescriptorSetLayoutGuard {
+    fn create(device: &DeviceGuard) -> Result<Self, InferError> {
+        let bindings: [loader::VkDescriptorSetLayoutBinding; NUM_BINDINGS] =
+            std::array::from_fn(|binding| loader::VkDescriptorSetLayoutBinding {
+                binding: binding as u32,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            });
+        let create = loader::VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: NUM_BINDINGS as u32,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut raw: DescriptorSetLayout = ptr::null_mut();
+        // SAFETY: the bindings and create info are live for the call.
+        let result = unsafe {
+            (device.api.create_descriptor_set_layout)(device.raw, &create, ptr::null(), &mut raw)
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateDescriptorSetLayout failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateDescriptorSetLayout answered no layout".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for DescriptorSetLayoutGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the layout belongs to this guard.
+            unsafe { (self.api.destroy_descriptor_set_layout)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct PipelineLayoutGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: PipelineLayout,
+}
+
+impl PipelineLayoutGuard {
+    fn create(device: &DeviceGuard, set_layout: DescriptorSetLayout) -> Result<Self, InferError> {
+        let set_layouts = [set_layout];
+        let range = loader::VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: PUSH_CONSTANT_BYTES,
+        };
+        let create = loader::VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: set_layouts.as_ptr(),
+            push_constant_range_count: 1,
+            p_push_constant_ranges: &range,
+        };
+        let mut raw: PipelineLayout = ptr::null_mut();
+        // SAFETY: the create info, layout and range are live for the call.
+        let result = unsafe {
+            (device.api.create_pipeline_layout)(device.raw, &create, ptr::null(), &mut raw)
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreatePipelineLayout failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreatePipelineLayout answered no layout".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for PipelineLayoutGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the layout belongs to this guard.
+            unsafe { (self.api.destroy_pipeline_layout)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct PipelineGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: Pipeline,
+}
+
+impl PipelineGuard {
+    fn create(
+        device: &DeviceGuard,
+        layout: PipelineLayout,
+        module: ShaderModule,
+    ) -> Result<Self, InferError> {
+        let entry_point = b"main\0";
+        let stage = loader::VkPipelineShaderStageCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VK_SHADER_STAGE_COMPUTE_BIT,
+            module,
+            p_name: entry_point.as_ptr() as *const std::ffi::c_char,
+            p_specialization_info: ptr::null(),
+        };
+        let create = loader::VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage,
+            layout,
+            base_pipeline_handle: ptr::null_mut(),
+            base_pipeline_index: -1,
+        };
+        let mut raw: Pipeline = ptr::null_mut();
+        // SAFETY: the create info and stage are live for the call.
+        let result = unsafe {
+            (device.api.create_compute_pipelines)(
+                device.raw,
+                ptr::null_mut(),
+                1,
+                &create,
+                ptr::null(),
+                &mut raw,
+            )
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateComputePipelines failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateComputePipelines answered no pipeline".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for PipelineGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the pipeline belongs to this guard.
+            unsafe { (self.api.destroy_pipeline)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct DescriptorPoolGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: DescriptorPool,
+}
+
+impl DescriptorPoolGuard {
+    fn create(device: &DeviceGuard, max_sets: u32) -> Result<Self, InferError> {
+        let descriptors = max_sets
+            .checked_mul(NUM_BINDINGS as u32)
+            .ok_or(InferError::Overflow("Vulkan descriptor pool size"))?;
+        let size = loader::VkDescriptorPoolSize {
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: descriptors,
+        };
+        let create = loader::VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            max_sets,
+            pool_size_count: 1,
+            p_pool_sizes: &size,
+        };
+        let mut raw: DescriptorPool = ptr::null_mut();
+        // SAFETY: the create info and size are live for the call.
+        let result = unsafe {
+            (device.api.create_descriptor_pool)(device.raw, &create, ptr::null(), &mut raw)
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateDescriptorPool failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateDescriptorPool answered no pool".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for DescriptorPoolGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the pool owns its sets and no command buffer is pending.
+            unsafe { (self.api.destroy_descriptor_pool)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct CommandPoolGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: CommandPool,
+}
+
+impl CommandPoolGuard {
+    fn create(device: &DeviceGuard) -> Result<Self, InferError> {
+        let create = loader::VkCommandPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_family_index: device.queue_family,
+        };
+        let mut raw: CommandPool = ptr::null_mut();
+        // SAFETY: the create info is live and the output handle is valid.
+        let result =
+            unsafe { (device.api.create_command_pool)(device.raw, &create, ptr::null(), &mut raw) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateCommandPool failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateCommandPool answered no pool".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for CommandPoolGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the pool belongs to this guard and the fence was waited.
+            unsafe { (self.api.destroy_command_pool)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+struct FenceGuard {
+    api: &'static VulkanApi,
+    device: Device,
+    raw: Fence,
+}
+
+impl FenceGuard {
+    fn create(device: &DeviceGuard) -> Result<Self, InferError> {
+        let create = loader::VkFenceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: VK_FENCE_CREATE_SIGNALED_BIT,
+        };
+        let mut raw: Fence = ptr::null_mut();
+        // SAFETY: the create info is live and the output handle is valid.
+        let result =
+            unsafe { (device.api.create_fence)(device.raw, &create, ptr::null(), &mut raw) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkCreateFence failed with VkResult {result}"
+            )));
+        }
+        if raw.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkCreateFence answered no fence".to_string(),
+            ));
+        }
+        Ok(Self {
+            api: device.api,
+            device: device.raw,
+            raw,
+        })
+    }
+}
+
+impl Drop for FenceGuard {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: the fence belongs to this guard and the queue is idle.
+            unsafe { (self.api.destroy_fence)(self.device, self.raw, ptr::null()) };
+        }
+    }
+}
+
+/// Device, instance, queue, fence, command buffer and staging buffer shared by
+/// every Vulkan resource of one engine.
+pub(crate) struct VulkanContext {
+    pub api: &'static VulkanApi,
+    #[allow(dead_code)]
+    command_pool: CommandPoolGuard,
+    command_buffer: CommandBuffer,
+    fence: FenceGuard,
+    staging: BufferGuard,
+    device: DeviceGuard,
+    #[allow(dead_code)]
+    instance: InstanceGuard,
+    pub info: DeviceInfo,
+    pub staging_size: usize,
+}
+
+impl VulkanContext {
+    pub(crate) fn open(selector: Option<&str>, staging_bytes: usize) -> Result<Self, InferError> {
+        let api = loader::api()?;
+        let (instance, device, info) = loader::open_device(selector)?;
+        let command_pool = CommandPoolGuard::create(&device)?;
+        let allocate = loader::VkCommandBufferAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            command_pool: command_pool.raw,
+            level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+            command_buffer_count: 1,
+        };
+        let mut command_buffer: CommandBuffer = ptr::null_mut();
+        // SAFETY: the pool is live and the output handle is valid.
+        let result =
+            unsafe { (api.allocate_command_buffers)(device.raw, &allocate, &mut command_buffer) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkAllocateCommandBuffers failed with VkResult {result}"
+            )));
+        }
+        if command_buffer.is_null() {
+            return Err(InferError::Vulkan(
+                "Vulkan: vkAllocateCommandBuffers answered no buffer".to_string(),
+            ));
+        }
+        let fence = FenceGuard::create(&device)?;
+        let staging = BufferGuard::create(
+            &device,
+            staging_bytes as u64,
+            true,
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            "staging",
+        )?;
+        Ok(Self {
+            api,
+            command_pool,
+            command_buffer,
+            fence,
+            staging,
+            device,
+            instance,
+            info,
+            staging_size: staging_bytes,
+        })
+    }
+
+    fn begin_command(&self) -> Result<(), InferError> {
+        let begin = loader::VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        // SAFETY: the command buffer is idle (the previous fence completed).
+        let result = unsafe { (self.api.begin_command_buffer)(self.command_buffer, &begin) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkBeginCommandBuffer failed with VkResult {result}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn end_submit_wait(&self) -> Result<(), InferError> {
+        // SAFETY: the command buffer was begun by begin_command.
+        let result = unsafe { (self.api.end_command_buffer)(self.command_buffer) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkEndCommandBuffer failed with VkResult {result}"
+            )));
+        }
+        let fence_raw = self.fence.raw;
+        // SAFETY: the previous wait completed, so the fence is safe to reset.
+        let result = unsafe { (self.api.reset_fences)(self.device.raw, 1, &fence_raw) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkResetFences failed with VkResult {result}"
+            )));
+        }
+        let command_buffers = [self.command_buffer];
+        let submit = loader::VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: command_buffers.as_ptr(),
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        // SAFETY: the queue is live and the fence is reset.
+        let result = unsafe { (self.api.queue_submit)(self.device.queue, 1, &submit, fence_raw) };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkQueueSubmit failed with VkResult {result}"
+            )));
+        }
+        // SAFETY: the fence was submitted by this call; wait until completion.
+        let result = unsafe {
+            (self.api.wait_for_fences)(self.device.raw, 1, &fence_raw, VK_TRUE, u64::MAX)
+        };
+        if result != VK_SUCCESS {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: vkWaitForFences failed with VkResult {result}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn pipeline_barrier_compute(&self) -> Result<(), InferError> {
+        let barrier = loader::VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        };
+        // SAFETY: the command buffer is recording and the barrier is live.
+        unsafe {
+            (self.api.cmd_pipeline_barrier)(
+                self.command_buffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    fn pipeline_barrier_host(&self) -> Result<(), InferError> {
+        let barrier = loader::VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+        };
+        // SAFETY: the command buffer is recording and the barrier is live.
+        unsafe {
+            (self.api.cmd_pipeline_barrier)(
+                self.command_buffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                &barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        Ok(())
+    }
+
+    fn copy_staging_to_device(
+        &self,
+        destination: &BufferGuard,
+        dst_offset: u64,
+        len: u64,
+    ) -> Result<(), InferError> {
+        self.copy_buffer(&self.staging, 0, destination, dst_offset, len)
+    }
+
+    fn copy_buffer(
+        &self,
+        source: &BufferGuard,
+        src_offset: u64,
+        destination: &BufferGuard,
+        dst_offset: u64,
+        len: u64,
+    ) -> Result<(), InferError> {
+        let copy = loader::VkBufferCopy {
+            src_offset,
+            dst_offset,
+            size: len,
+        };
+        // SAFETY: the command buffer is recording and both buffers are live.
+        unsafe {
+            (self.api.cmd_copy_buffer)(self.command_buffer, source.raw, destination.raw, 1, &copy);
+        }
+        Ok(())
+    }
+
+    fn pipeline_barrier_transfer(
+        &self,
+        src_stage: u32,
+        dst_stage: u32,
+        src_access: u32,
+        dst_access: u32,
+    ) -> Result<(), InferError> {
+        let barrier = loader::VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: src_access,
+            dst_access_mask: dst_access,
+        };
+        // SAFETY: the command buffer is recording and the barrier is live.
+        unsafe {
+            (self.api.cmd_pipeline_barrier)(
+                self.command_buffer,
+                src_stage,
+                dst_stage,
+                0,
+                1,
+                &barrier,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        Ok(())
+    }
+
+    fn barrier_transfer_to_compute(&self) -> Result<(), InferError> {
+        self.pipeline_barrier_transfer(
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        )
+    }
+
+    fn barrier_compute_to_transfer(&self) -> Result<(), InferError> {
+        self.pipeline_barrier_transfer(
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_ACCESS_SHADER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT,
+        )
+    }
+
+    fn barrier_transfer_to_host(&self) -> Result<(), InferError> {
+        self.pipeline_barrier_transfer(
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_HOST_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_HOST_READ_BIT,
+        )
+    }
+
+    fn upload_raw(
+        &self,
+        destination: &BufferGuard,
+        dst_offset: u64,
+        source: &[u8],
+    ) -> Result<(), InferError> {
+        let mut offset = 0usize;
+        while offset < source.len() {
+            let chunk = (source.len() - offset).min(self.staging_size);
+            self.staging
+                .write_bytes(0, &source[offset..offset + chunk])?;
+            self.begin_command()?;
+            self.copy_staging_to_device(destination, dst_offset + offset as u64, chunk as u64)?;
+            self.end_submit_wait()?;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    /// Repack GGUF Q8_0 blocks (34 bytes: f16 scale + 32 i8) into the 36-byte
+    /// device layout (f32 scale + 32 i8) and upload them.
+    fn upload_q8_0_repacked(
+        &self,
+        destination: &BufferGuard,
+        source: &[u8],
+        total_blocks: usize,
+    ) -> Result<(), InferError> {
+        let blocks_per_chunk = (self.staging_size / 36).max(1);
+        let mut done = 0usize;
+        while done < total_blocks {
+            let count = (total_blocks - done).min(blocks_per_chunk);
+            let dst_ptr = self.staging.mapped_ptr()?;
+            for i in 0..count {
+                let src_start = (done + i) * 34;
+                let block = source.get(src_start..src_start + 34).ok_or_else(|| {
+                    InferError::InvalidTensor(
+                        "Q8_0 weight upload reads past the tensor payload".to_string(),
+                    )
+                })?;
+                let scale = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+                let scale_bytes = scale.to_le_bytes();
+                // SAFETY: `dst_ptr` maps the staging allocation and
+                // `i * 36 + 36 <= count * 36 <= staging_size`.
+                unsafe {
+                    ptr::copy_nonoverlapping(scale_bytes.as_ptr(), dst_ptr.add(i * 36), 4);
+                    ptr::copy_nonoverlapping(block[2..].as_ptr(), dst_ptr.add(i * 36 + 4), 32);
+                }
+            }
+            self.begin_command()?;
+            self.copy_staging_to_device(destination, (done * 36) as u64, (count * 36) as u64)?;
+            self.end_submit_wait()?;
+            done += count;
+        }
+        Ok(())
+    }
+}
+
+fn allocate_descriptor_set(
+    device: &DeviceGuard,
+    pool: &DescriptorPoolGuard,
+    set_layout: &DescriptorSetLayoutGuard,
+) -> Result<DescriptorSet, InferError> {
+    let layouts = [set_layout.raw];
+    let allocate = loader::VkDescriptorSetAllocateInfo {
+        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        p_next: ptr::null(),
+        descriptor_pool: pool.raw,
+        set_layout_count: 1,
+        p_set_layouts: layouts.as_ptr(),
+    };
+    let mut set: DescriptorSet = ptr::null_mut();
+    // SAFETY: the pool and layout are live and the output is valid.
+    let result = unsafe { (device.api.allocate_descriptor_sets)(device.raw, &allocate, &mut set) };
+    if result != VK_SUCCESS {
+        return Err(InferError::Vulkan(format!(
+            "Vulkan: vkAllocateDescriptorSets failed with VkResult {result}"
+        )));
+    }
+    if set.is_null() {
+        return Err(InferError::Vulkan(
+            "Vulkan: vkAllocateDescriptorSets answered no set".to_string(),
+        ));
+    }
+    Ok(set)
+}
+
+fn update_descriptor_set(
+    device: &DeviceGuard,
+    set: DescriptorSet,
+    buffers: [&BufferGuard; NUM_BINDINGS],
+) -> Result<(), InferError> {
+    let infos: [loader::VkDescriptorBufferInfo; NUM_BINDINGS] =
+        std::array::from_fn(|i| loader::VkDescriptorBufferInfo {
+            buffer: buffers[i].raw,
+            offset: 0,
+            range: buffers[i].size,
+        });
+    let writes: [loader::VkWriteDescriptorSet; NUM_BINDINGS] =
+        std::array::from_fn(|i| loader::VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: set,
+            dst_binding: i as u32,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ptr::null(),
+            p_buffer_info: &infos[i],
+            p_texel_buffer_view: ptr::null(),
+        });
+    // SAFETY: every write points to a live buffer info entry and the set is idle.
+    unsafe {
+        (device.api.update_descriptor_sets)(
+            device.raw,
+            writes.len() as u32,
+            writes.as_ptr(),
+            0,
+            ptr::null(),
+        );
+    }
+    Ok(())
+}
+
+fn record_dispatch(
+    ctx: &VulkanContext,
+    pipeline: &PipelineGuard,
+    layout: &PipelineLayoutGuard,
+    set: DescriptorSet,
+    push_words: &[u32],
+    grid: (u32, u32, u32),
+    barrier: bool,
+) -> Result<(), InferError> {
+    let sets = [set];
+    // SAFETY: the command buffer is recording and every referenced object is
+    // live for the duration of the recording.
+    unsafe {
+        (ctx.api.cmd_bind_pipeline)(
+            ctx.command_buffer,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            pipeline.raw,
+        );
+        (ctx.api.cmd_bind_descriptor_sets)(
+            ctx.command_buffer,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            layout.raw,
+            0,
+            1,
+            sets.as_ptr(),
+            0,
+            ptr::null(),
+        );
+        if !push_words.is_empty() {
+            (ctx.api.cmd_push_constants)(
+                ctx.command_buffer,
+                layout.raw,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                (push_words.len() * 4) as u32,
+                push_words.as_ptr() as *const c_void,
+            );
+        }
+        (ctx.api.cmd_dispatch)(ctx.command_buffer, grid.0, grid.1, grid.2);
+    }
+    if barrier {
+        ctx.pipeline_barrier_compute()?;
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+struct ShaderModules {
+    q8_0: ShaderModuleGuard,
+    q4_k: ShaderModuleGuard,
+    rmsnorm: ShaderModuleGuard,
+    rope: ShaderModuleGuard,
+    swiglu: ShaderModuleGuard,
+    attn: ShaderModuleGuard,
+}
+
+struct Pipelines {
+    q8_0: PipelineGuard,
+    q4_k: PipelineGuard,
+    rmsnorm: PipelineGuard,
+    rope: PipelineGuard,
+    swiglu: PipelineGuard,
+    attn: PipelineGuard,
+}
+
+impl Pipelines {
+    fn create(
+        device: &DeviceGuard,
+        layout: &PipelineLayoutGuard,
+    ) -> Result<(ShaderModules, Pipelines), InferError> {
+        let q8_0 =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matvec.spv"))?;
+        let q4_k =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_matvec.spv"))?;
+        let rmsnorm_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/rmsnorm.spv"))?;
+        let rope_mod = ShaderModuleGuard::create(device, include_bytes!("../../shaders/rope.spv"))?;
+        let swiglu_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/swiglu.spv"))?;
+        let attn_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/softmax_attn.spv"))?;
+        let pipelines = Pipelines {
+            q8_0: PipelineGuard::create(device, layout.raw, q8_0.raw)?,
+            q4_k: PipelineGuard::create(device, layout.raw, q4_k.raw)?,
+            rmsnorm: PipelineGuard::create(device, layout.raw, rmsnorm_mod.raw)?,
+            rope: PipelineGuard::create(device, layout.raw, rope_mod.raw)?,
+            swiglu: PipelineGuard::create(device, layout.raw, swiglu_mod.raw)?,
+            attn: PipelineGuard::create(device, layout.raw, attn_mod.raw)?,
+        };
+        Ok((
+            ShaderModules {
+                q8_0,
+                q4_k,
+                rmsnorm: rmsnorm_mod,
+                rope: rope_mod,
+                swiglu: swiglu_mod,
+                attn: attn_mod,
+            },
+            pipelines,
+        ))
+    }
+
+    fn matvec(&self, kind: MatvecKind) -> &PipelineGuard {
+        match kind {
+            MatvecKind::Q8_0 => &self.q8_0,
+            MatvecKind::Q4K => &self.q4_k,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatvecKind {
+    Q8_0,
+    Q4K,
+}
+
+#[allow(dead_code)]
+struct GpuLayer {
+    attn_norm_gamma: BufferGuard,
+    attn_q: BufferGuard,
+    attn_q_kind: MatvecKind,
+    attn_k: BufferGuard,
+    attn_k_kind: MatvecKind,
+    attn_v: BufferGuard,
+    attn_v_kind: MatvecKind,
+    attn_o: BufferGuard,
+    attn_o_kind: MatvecKind,
+    attn_q_bias: Option<BufferGuard>,
+    attn_k_bias: Option<BufferGuard>,
+    attn_v_bias: Option<BufferGuard>,
+    ffn_norm_gamma: BufferGuard,
+    ffn_gate: BufferGuard,
+    ffn_gate_kind: MatvecKind,
+    ffn_up: BufferGuard,
+    ffn_up_kind: MatvecKind,
+    ffn_down: BufferGuard,
+    ffn_down_kind: MatvecKind,
+}
+
+#[derive(Clone, Copy)]
+struct LayerSets {
+    rmsnorm_attn: DescriptorSet,
+    q: DescriptorSet,
+    k: DescriptorSet,
+    v: DescriptorSet,
+    rope: DescriptorSet,
+    attn: DescriptorSet,
+    o: DescriptorSet,
+    rmsnorm_ffn: DescriptorSet,
+    gate: DescriptorSet,
+    up: DescriptorSet,
+    swiglu: DescriptorSet,
+    down: DescriptorSet,
+}
+
+struct Activations {
+    x: BufferGuard,
+    norm: BufferGuard,
+    q: BufferGuard,
+    k: BufferGuard,
+    v: BufferGuard,
+    attn_out: BufferGuard,
+    gate: BufferGuard,
+    up: BufferGuard,
+    logits: BufferGuard,
+    scores: BufferGuard,
+    pages: BufferGuard,
+    cos: BufferGuard,
+    sin: BufferGuard,
+    kv_staging: BufferGuard,
+    dummy: BufferGuard,
+    /// Host-visible download buffers for the end-of-token readbacks.
+    x_download: BufferGuard,
+    logits_download: BufferGuard,
+    kv_download: BufferGuard,
+}
+
+#[allow(dead_code)]
+struct OutputGpu {
+    weight: BufferGuard,
+    kind: MatvecKind,
+    norm_gamma: BufferGuard,
+    sets: OutputSets,
+}
+
+#[derive(Clone, Copy)]
+struct OutputSets {
+    rmsnorm: DescriptorSet,
+    matvec: DescriptorSet,
+}
+
+/// Outcome of the GPU prefix of one token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuProgress {
+    /// All layers and the output projection ran on the GPU; `scratch.logits`
+    /// holds the logits.
+    Completed,
+    /// The GPU ran layers `0..start` and downloaded the residual into
+    /// `scratch.x`; the CPU must continue from `start` (the layer loop is empty
+    /// when `start == n_layers`, leaving only the CPU output projection).
+    CpuFromLayer(usize),
+}
+
+/// Persistent Vulkan model state: weights, KV cache, activations and kernels.
+pub struct GpuBackend {
+    pipelines: Pipelines,
+    #[allow(dead_code)]
+    modules: ShaderModules,
+    pipeline_layout: PipelineLayoutGuard,
+    #[allow(dead_code)]
+    set_layout: DescriptorSetLayoutGuard,
+    #[allow(dead_code)]
+    descriptor_pool: DescriptorPoolGuard,
+    layers: Vec<GpuLayer>,
+    layer_sets: Vec<LayerSets>,
+    output: Option<OutputGpu>,
+    act: Activations,
+    #[allow(dead_code)]
+    kv_keys: BufferGuard,
+    #[allow(dead_code)]
+    kv_values: BufferGuard,
+    ctx: VulkanContext,
+    config: ModelConfig,
+    info: DeviceInfo,
+    gpu_layers: usize,
+    output_on_gpu: bool,
+    capacity: usize,
+    allocated_bytes: u64,
+    budget_bytes: u64,
+}
+
+fn f32_bytes(values: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding and the slice lives for the returned borrow.
+    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) }
+}
+
+fn u32_bytes(values: &[u32]) -> &[u8] {
+    // SAFETY: u32 has no padding and the slice lives for the returned borrow.
+    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) }
+}
+
+fn tensor_bytes<'a>(
+    bytes: &'a [u8],
+    tensor: &TensorRef,
+    name: &str,
+) -> Result<&'a [u8], InferError> {
+    let end = tensor
+        .offset
+        .checked_add(tensor.byte_size)
+        .ok_or(InferError::Overflow("Vulkan tensor slice end"))?;
+    bytes
+        .get(tensor.offset..end)
+        .ok_or_else(|| InferError::TensorOutOfBounds {
+            name: name.to_string(),
+            offset: tensor.offset as u64,
+            size: tensor.byte_size as u64,
+            limit: bytes.len() as u64,
+        })
+}
+
+fn matvec_kind(ty: QuantType, what: &str) -> Result<MatvecKind, InferError> {
+    match ty {
+        QuantType::Q8_0 => Ok(MatvecKind::Q8_0),
+        QuantType::Q4K => Ok(MatvecKind::Q4K),
+        other => Err(InferError::Vulkan(format!(
+            "Vulkan backend: {what} uses {}, only Q8_0 and Q4_K matrices are offloaded to the GPU",
+            other.name()
+        ))),
+    }
+}
+
+fn device_tensor_bytes(tensor: &TensorRef) -> Result<u64, InferError> {
+    match tensor.ty {
+        QuantType::Q8_0 => {
+            let blocks_per_row = tensor.cols / 32;
+            let blocks = tensor
+                .rows
+                .checked_mul(blocks_per_row)
+                .ok_or(InferError::Overflow("Vulkan Q8_0 block count"))?;
+            let bytes = blocks
+                .checked_mul(36)
+                .ok_or(InferError::Overflow("Vulkan Q8_0 device bytes"))?;
+            u64::try_from(bytes).map_err(|_| InferError::Overflow("Vulkan Q8_0 device bytes"))
+        }
+        QuantType::Q4K => Ok(tensor.byte_size as u64),
+        other => Err(InferError::Vulkan(format!(
+            "Vulkan backend: tensor type {} is not supported on the GPU",
+            other.name()
+        ))),
+    }
+}
+
+fn upload_matrix(
+    ctx: &VulkanContext,
+    bytes: &[u8],
+    tensor: &TensorRef,
+    name: &str,
+) -> Result<(BufferGuard, MatvecKind), InferError> {
+    let kind = matvec_kind(tensor.ty, name)?;
+    let size = device_tensor_bytes(tensor)?;
+    let data = tensor_bytes(bytes, tensor, name)?;
+    let buffer = BufferGuard::create(
+        &ctx.device,
+        size,
+        false,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        "weight matrix",
+    )?;
+    match kind {
+        MatvecKind::Q8_0 => {
+            let blocks = (tensor.cols / 32)
+                .checked_mul(tensor.rows)
+                .ok_or(InferError::Overflow("Vulkan Q8_0 block count"))?;
+            ctx.upload_q8_0_repacked(&buffer, data, blocks)?;
+        }
+        MatvecKind::Q4K => {
+            ctx.upload_raw(&buffer, 0, data)?;
+        }
+    }
+    Ok((buffer, kind))
+}
+
+fn upload_vector(
+    ctx: &VulkanContext,
+    values: &[f32],
+    what: &str,
+) -> Result<BufferGuard, InferError> {
+    let size = (values.len() as u64)
+        .checked_mul(4)
+        .ok_or(InferError::Overflow("Vulkan vector bytes"))?;
+    let buffer = BufferGuard::create(
+        &ctx.device,
+        size,
+        false,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        what,
+    )?;
+    ctx.upload_raw(&buffer, 0, f32_bytes(values))?;
+    Ok(buffer)
+}
+
+fn host_buffer(
+    ctx: &VulkanContext,
+    len_elems: usize,
+    what: &'static str,
+) -> Result<BufferGuard, InferError> {
+    let size = (len_elems as u64)
+        .checked_mul(4)
+        .ok_or(InferError::Overflow("Vulkan host buffer bytes"))?;
+    BufferGuard::create(
+        &ctx.device,
+        size,
+        true,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        what,
+    )
+}
+
+fn device_buffer(
+    ctx: &VulkanContext,
+    size: u64,
+    what: &'static str,
+) -> Result<BufferGuard, InferError> {
+    BufferGuard::create(
+        &ctx.device,
+        size,
+        false,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        what,
+    )
+}
+
+fn grid_for_rows(rows: usize, local: usize, what: &str) -> Result<(u32, u32, u32), InferError> {
+    let rows32 = u32::try_from(rows).map_err(|_| InferError::Overflow("Vulkan dispatch rows"))?;
+    let grid = rows32.div_ceil(local as u32);
+    if grid > 65_535 {
+        return Err(InferError::Vulkan(format!(
+            "Vulkan: {what} dispatch of {grid} workgroups exceeds the 65535 limit"
+        )));
+    }
+    Ok((grid, 1, 1))
+}
+
+fn grid_for_matvec(
+    kind: MatvecKind,
+    rows: usize,
+    what: &str,
+) -> Result<(u32, u32, u32), InferError> {
+    let rows_per_workgroup = match kind {
+        MatvecKind::Q8_0 => 4,
+        MatvecKind::Q4K => 8,
+    };
+    grid_for_rows(rows, rows_per_workgroup, what)
+}
+
+impl GpuBackend {
+    /// Build the Vulkan backend for up to `gpu_layers` transformer layers.
+    ///
+    /// Fails closed with [`InferError::VramBudgetExceeded`] when the requested
+    /// weights, KV cache and activation buffers exceed `vram_budget_bytes`
+    /// (or the device-local memory reported by the driver).
+    pub fn new(
+        model: &Model,
+        bytes: &[u8],
+        capacity: usize,
+        gpu_layers: usize,
+        vram_budget_bytes: u64,
+    ) -> Result<Self, InferError> {
+        let config = model.config.clone();
+        if capacity == 0 || config.kv_dim == 0 || config.n_layers == 0 {
+            return Err(InferError::InvalidConfig(
+                "Vulkan backend requires positive model and KV dimensions".to_string(),
+            ));
+        }
+        let layers = gpu_layers.min(config.n_layers);
+        if layers == 0 {
+            return Err(InferError::InvalidArgument(
+                "Vulkan backend requested with zero offloaded layers".to_string(),
+            ));
+        }
+        if !config.head_dim.is_multiple_of(2) {
+            return Err(InferError::InvalidConfig(
+                "Vulkan backend requires an even head_dim for RoPE".to_string(),
+            ));
+        }
+        let ctx = VulkanContext::open(None, STAGING_BYTES)?;
+        let output_on_gpu = layers == config.n_layers
+            && matches!(model.output.ty, QuantType::Q8_0 | QuantType::Q4K);
+        // Validate the matrix kinds before allocating anything.
+        for layer in model.layers.iter().take(layers) {
+            matvec_kind(layer.attn_q.ty, "attn_q.weight")?;
+            matvec_kind(layer.attn_k.ty, "attn_k.weight")?;
+            matvec_kind(layer.attn_v.ty, "attn_v.weight")?;
+            matvec_kind(layer.attn_o.ty, "attn_output.weight")?;
+            matvec_kind(layer.ffn_gate.ty, "ffn_gate.weight")?;
+            matvec_kind(layer.ffn_up.ty, "ffn_up.weight")?;
+            matvec_kind(layer.ffn_down.ty, "ffn_down.weight")?;
+        }
+        if output_on_gpu {
+            matvec_kind(model.output.ty, "output.weight")?;
+        }
+
+        // Compute the exact device allocation footprint before reserving memory.
+        let mut requested: u64 = STAGING_BYTES as u64;
+        for layer in model.layers.iter().take(layers) {
+            for tensor in [
+                &layer.attn_q,
+                &layer.attn_k,
+                &layer.attn_v,
+                &layer.attn_o,
+                &layer.ffn_gate,
+                &layer.ffn_up,
+                &layer.ffn_down,
+            ] {
+                requested = requested.saturating_add(device_tensor_bytes(tensor)?);
+            }
+            requested = requested.saturating_add((config.n_embd as u64) * 4 * 2); // norms
+            requested = requested.saturating_add((config.n_embd as u64) * 4);
+            requested = requested.saturating_add((config.kv_dim as u64) * 4 * 2);
+        }
+        if output_on_gpu {
+            requested = requested
+                .saturating_add(device_tensor_bytes(&model.output)?)
+                .saturating_add((config.n_embd as u64) * 4);
+        }
+        let kv_bytes = (layers as u64)
+            .checked_mul(capacity as u64)
+            .and_then(|v| v.checked_mul(config.kv_dim as u64))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(InferError::Overflow("Vulkan KV cache bytes"))?;
+        requested = requested.saturating_add(kv_bytes.saturating_mul(2));
+        let host_act_bytes: u64 = [
+            config.n_embd, // x
+            config.n_embd, // norm
+            config.n_embd, // q
+            config.kv_dim, // k
+            config.kv_dim, // v
+            config.n_embd, // attn_out
+            config.n_ff,
+            config.n_ff,
+            config.vocab_size,
+            config.n_head * capacity,
+            capacity,
+            config.head_dim / 2,
+            config.head_dim / 2,
+            layers * 2 * config.kv_dim,
+        ]
+        .iter()
+        .map(|&v| (v as u64).saturating_mul(4))
+        .fold(16u64, |acc, v| acc.saturating_add(v));
+        requested = requested.saturating_add(host_act_bytes);
+
+        let device_budget = if ctx.device.total_device_local_bytes > 0 {
+            vram_budget_bytes.min(ctx.device.total_device_local_bytes)
+        } else {
+            vram_budget_bytes
+        };
+        if requested > device_budget {
+            return Err(InferError::VramBudgetExceeded {
+                requested_bytes: requested,
+                budget_bytes: device_budget,
+                context: "Vulkan backend weights + KV cache + activations",
+            });
+        }
+
+        // Shared kernel layout and pipelines.
+        let set_layout = DescriptorSetLayoutGuard::create(&ctx.device)?;
+        let pipeline_layout = PipelineLayoutGuard::create(&ctx.device, set_layout.raw)?;
+        let (modules, pipelines) = Pipelines::create(&ctx.device, &pipeline_layout)?;
+
+        // Persistent activation buffers.
+        let act = Activations {
+            x: device_buffer(&ctx, (config.n_embd as u64) * 4, "x")?,
+            norm: device_buffer(&ctx, (config.n_embd as u64) * 4, "norm")?,
+            q: device_buffer(&ctx, (config.n_embd as u64) * 4, "q")?,
+            k: device_buffer(&ctx, (config.kv_dim as u64) * 4, "k")?,
+            v: device_buffer(&ctx, (config.kv_dim as u64) * 4, "v")?,
+            attn_out: device_buffer(&ctx, (config.n_embd as u64) * 4, "attn_out")?,
+            gate: device_buffer(&ctx, (config.n_ff as u64) * 4, "gate")?,
+            up: device_buffer(&ctx, (config.n_ff as u64) * 4, "up")?,
+            logits: device_buffer(&ctx, (config.vocab_size as u64) * 4, "logits")?,
+            scores: device_buffer(
+                &ctx,
+                (config.n_head as u64) * (capacity as u64) * 4,
+                "scores",
+            )?,
+            pages: device_buffer(&ctx, (capacity as u64) * 4, "pages")?,
+            cos: device_buffer(&ctx, ((config.head_dim / 2) as u64) * 4, "cos")?,
+            sin: device_buffer(&ctx, ((config.head_dim / 2) as u64) * 4, "sin")?,
+            kv_staging: device_buffer(
+                &ctx,
+                (layers as u64) * 2 * (config.kv_dim as u64) * 4,
+                "kv_staging",
+            )?,
+            dummy: host_buffer(&ctx, 4, "dummy")?,
+            x_download: host_buffer(&ctx, config.n_embd, "x_download")?,
+            logits_download: host_buffer(&ctx, config.vocab_size, "logits_download")?,
+            kv_download: host_buffer(&ctx, layers * 2 * config.kv_dim, "kv_download")?,
+        };
+
+        // GPU KV cache, aligned to the CPU arena capacity and physical pages.
+        let kv_keys = device_buffer(&ctx, kv_bytes, "kv keys")?;
+        let kv_values = device_buffer(&ctx, kv_bytes, "kv values")?;
+
+        // Layer weights.
+        let mut layers_bufs = Vec::with_capacity(layers);
+        for layer_idx in 0..layers {
+            let lw: &LayerWeights = &model.layers[layer_idx];
+            let prefix = format!("blk.{layer_idx}");
+            let (attn_q, attn_q_kind) =
+                upload_matrix(&ctx, bytes, &lw.attn_q, &format!("{prefix}.attn_q.weight"))?;
+            let (attn_k, attn_k_kind) =
+                upload_matrix(&ctx, bytes, &lw.attn_k, &format!("{prefix}.attn_k.weight"))?;
+            let (attn_v, attn_v_kind) =
+                upload_matrix(&ctx, bytes, &lw.attn_v, &format!("{prefix}.attn_v.weight"))?;
+            let (attn_o, attn_o_kind) = upload_matrix(
+                &ctx,
+                bytes,
+                &lw.attn_o,
+                &format!("{prefix}.attn_output.weight"),
+            )?;
+            let (ffn_gate, ffn_gate_kind) = upload_matrix(
+                &ctx,
+                bytes,
+                &lw.ffn_gate,
+                &format!("{prefix}.ffn_gate.weight"),
+            )?;
+            let (ffn_up, ffn_up_kind) =
+                upload_matrix(&ctx, bytes, &lw.ffn_up, &format!("{prefix}.ffn_up.weight"))?;
+            let (ffn_down, ffn_down_kind) = upload_matrix(
+                &ctx,
+                bytes,
+                &lw.ffn_down,
+                &format!("{prefix}.ffn_down.weight"),
+            )?;
+            let attn_norm_gamma =
+                upload_vector(&ctx, &lw.attn_norm, &format!("{prefix}.attn_norm"))?;
+            let ffn_norm_gamma = upload_vector(&ctx, &lw.ffn_norm, &format!("{prefix}.ffn_norm"))?;
+            let attn_q_bias = match &lw.attn_q_bias {
+                Some(values) => Some(upload_vector(
+                    &ctx,
+                    values,
+                    &format!("{prefix}.attn_q.bias"),
+                )?),
+                None => None,
+            };
+            let attn_k_bias = match &lw.attn_k_bias {
+                Some(values) => Some(upload_vector(
+                    &ctx,
+                    values,
+                    &format!("{prefix}.attn_k.bias"),
+                )?),
+                None => None,
+            };
+            let attn_v_bias = match &lw.attn_v_bias {
+                Some(values) => Some(upload_vector(
+                    &ctx,
+                    values,
+                    &format!("{prefix}.attn_v.bias"),
+                )?),
+                None => None,
+            };
+            layers_bufs.push(GpuLayer {
+                attn_norm_gamma,
+                attn_q,
+                attn_q_kind,
+                attn_k,
+                attn_k_kind,
+                attn_v,
+                attn_v_kind,
+                attn_o,
+                attn_o_kind,
+                attn_q_bias,
+                attn_k_bias,
+                attn_v_bias,
+                ffn_norm_gamma,
+                ffn_gate,
+                ffn_gate_kind,
+                ffn_up,
+                ffn_up_kind,
+                ffn_down,
+                ffn_down_kind,
+            });
+        }
+
+        let output_gpu = if output_on_gpu {
+            let (weight, kind) = upload_matrix(&ctx, bytes, &model.output, "output.weight")?;
+            let norm_gamma = upload_vector(&ctx, &model.output_norm, "output_norm")?;
+            Some((weight, kind, norm_gamma))
+        } else {
+            None
+        };
+
+        let descriptor_sets = layers * 12 + if output_gpu.is_some() { 2 } else { 0 };
+        let descriptor_pool = DescriptorPoolGuard::create(&ctx.device, descriptor_sets as u32)?;
+        let mut layer_sets = Vec::with_capacity(layers);
+        let dummy = &act.dummy;
+        for layer in &layers_bufs {
+            let allocate = || allocate_descriptor_set(&ctx.device, &descriptor_pool, &set_layout);
+            let rmsnorm_attn = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                rmsnorm_attn,
+                [
+                    &act.x,
+                    &layer.attn_norm_gamma,
+                    &act.norm,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let q_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                q_set,
+                [
+                    &layer.attn_q,
+                    &act.norm,
+                    &act.q,
+                    layer.attn_q_bias.as_ref().unwrap_or(dummy),
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let k_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                k_set,
+                [
+                    &layer.attn_k,
+                    &act.norm,
+                    &act.k,
+                    layer.attn_k_bias.as_ref().unwrap_or(dummy),
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let v_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                v_set,
+                [
+                    &layer.attn_v,
+                    &act.norm,
+                    &act.v,
+                    layer.attn_v_bias.as_ref().unwrap_or(dummy),
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let rope_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                rope_set,
+                [
+                    &act.q,
+                    &act.k,
+                    &act.v,
+                    &act.cos,
+                    &act.sin,
+                    &kv_keys,
+                    &kv_values,
+                    &act.kv_staging,
+                ],
+            )?;
+            let attn_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                attn_set,
+                [
+                    &act.q,
+                    &kv_keys,
+                    &kv_values,
+                    &act.pages,
+                    &act.scores,
+                    &act.attn_out,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let o_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                o_set,
+                [
+                    &layer.attn_o,
+                    &act.attn_out,
+                    &act.x,
+                    dummy,
+                    &act.x,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let rmsnorm_ffn = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                rmsnorm_ffn,
+                [
+                    &act.x,
+                    &layer.ffn_norm_gamma,
+                    &act.norm,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let gate_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                gate_set,
+                [
+                    &layer.ffn_gate,
+                    &act.norm,
+                    &act.gate,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let up_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                up_set,
+                [
+                    &layer.ffn_up,
+                    &act.norm,
+                    &act.up,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            let swiglu_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                swiglu_set,
+                [&act.gate, &act.up, dummy, dummy, dummy, dummy, dummy, dummy],
+            )?;
+            let down_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                down_set,
+                [
+                    &layer.ffn_down,
+                    &act.gate,
+                    &act.x,
+                    dummy,
+                    &act.x,
+                    dummy,
+                    dummy,
+                    dummy,
+                ],
+            )?;
+            layer_sets.push(LayerSets {
+                rmsnorm_attn,
+                q: q_set,
+                k: k_set,
+                v: v_set,
+                rope: rope_set,
+                attn: attn_set,
+                o: o_set,
+                rmsnorm_ffn,
+                gate: gate_set,
+                up: up_set,
+                swiglu: swiglu_set,
+                down: down_set,
+            });
+        }
+
+        let output = match output_gpu {
+            Some((weight, kind, norm_gamma)) => {
+                let rmsnorm = allocate_descriptor_set(&ctx.device, &descriptor_pool, &set_layout)?;
+                update_descriptor_set(
+                    &ctx.device,
+                    rmsnorm,
+                    [
+                        &act.x,
+                        &norm_gamma,
+                        &act.norm,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                    ],
+                )?;
+                let matvec = allocate_descriptor_set(&ctx.device, &descriptor_pool, &set_layout)?;
+                update_descriptor_set(
+                    &ctx.device,
+                    matvec,
+                    [
+                        &weight,
+                        &act.norm,
+                        &act.logits,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                    ],
+                )?;
+                Some(OutputGpu {
+                    weight,
+                    kind,
+                    norm_gamma,
+                    sets: OutputSets { rmsnorm, matvec },
+                })
+            }
+            None => None,
+        };
+
+        let info = ctx.info.clone();
+        Ok(Self {
+            pipelines,
+            modules,
+            pipeline_layout,
+            set_layout,
+            descriptor_pool,
+            layers: layers_bufs,
+            layer_sets,
+            output,
+            act,
+            kv_keys,
+            kv_values,
+            ctx,
+            config,
+            info,
+            gpu_layers: layers,
+            output_on_gpu,
+            capacity,
+            allocated_bytes: requested,
+            budget_bytes: device_budget,
+        })
+    }
+
+    /// Name of the selected Vulkan device.
+    pub fn device_name(&self) -> &str {
+        &self.info.name
+    }
+
+    /// Number of transformer layers offloaded to the GPU.
+    pub fn gpu_layers(&self) -> usize {
+        self.gpu_layers
+    }
+
+    /// Whether the output projection also runs on the GPU.
+    pub fn output_on_gpu(&self) -> bool {
+        self.output_on_gpu
+    }
+
+    /// Total bytes requested from the device (weights + KV cache + activations).
+    pub fn allocated_bytes(&self) -> u64 {
+        self.allocated_bytes
+    }
+
+    /// Effective VRAM budget enforced at load time.
+    pub fn budget_bytes(&self) -> u64 {
+        self.budget_bytes
+    }
+
+    /// Run the GPU layers (and the output projection when fully offloaded) for
+    /// one token. The caller has already filled `scratch.x`, `scratch.cos` and
+    /// `scratch.sin` and validated the token/pages.
+    pub fn forward_prefix(
+        &mut self,
+        scratch: &mut ForwardScratch,
+        arena: &mut KvArena,
+        token_pages: &[u32],
+        pos: usize,
+    ) -> Result<GpuProgress, InferError> {
+        if pos >= self.capacity {
+            return Err(InferError::InvalidConfig(format!(
+                "position {pos} exceeds Vulkan KV capacity {}",
+                self.capacity
+            )));
+        }
+        if token_pages.len() <= pos {
+            return Err(InferError::InvalidConfig(format!(
+                "position {pos} has no KV page mapping (sequence has {} pages)",
+                token_pages.len()
+            )));
+        }
+        for (logical, &page) in token_pages.iter().take(pos + 1).enumerate() {
+            if page as usize >= self.capacity {
+                return Err(InferError::InvalidConfig(format!(
+                    "KV page of logical position {logical} ({page}) exceeds capacity {}",
+                    self.capacity
+                )));
+            }
+        }
+        let cfg = &self.config;
+        let align16 = |value: usize| (value + 15) & !15;
+        let x_bytes = cfg.n_embd * 4;
+        let half_bytes = (cfg.head_dim / 2) * 4;
+        let pages_bytes = (pos + 1) * 4;
+        let off_x = 0usize;
+        let off_cos = align16(off_x + x_bytes);
+        let off_sin = align16(off_cos + half_bytes);
+        let off_pages = align16(off_sin + half_bytes);
+        let staging_need = off_pages + pages_bytes;
+        if staging_need > self.ctx.staging_size {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: token upload of {staging_need} bytes exceeds the staging buffer of {} bytes",
+                self.ctx.staging_size
+            )));
+        }
+        self.ctx.staging.write_bytes(off_x, f32_bytes(&scratch.x))?;
+        self.ctx
+            .staging
+            .write_bytes(off_cos, f32_bytes(&scratch.cos))?;
+        self.ctx
+            .staging
+            .write_bytes(off_sin, f32_bytes(&scratch.sin))?;
+        self.ctx
+            .staging
+            .write_bytes(off_pages, u32_bytes(&token_pages[..=pos]))?;
+
+        let n_embd = u32::try_from(cfg.n_embd).map_err(|_| InferError::Overflow("n_embd"))?;
+        let n_ff = u32::try_from(cfg.n_ff).map_err(|_| InferError::Overflow("n_ff"))?;
+        let n_head = u32::try_from(cfg.n_head).map_err(|_| InferError::Overflow("n_head"))?;
+        let n_head_kv =
+            u32::try_from(cfg.n_head_kv).map_err(|_| InferError::Overflow("n_head_kv"))?;
+        let head_dim = u32::try_from(cfg.head_dim).map_err(|_| InferError::Overflow("head_dim"))?;
+        let kv_dim = u32::try_from(cfg.kv_dim).map_err(|_| InferError::Overflow("kv_dim"))?;
+        let capacity =
+            u32::try_from(self.capacity).map_err(|_| InferError::Overflow("capacity"))?;
+        let pos32 = u32::try_from(pos).map_err(|_| InferError::Overflow("position"))?;
+        let vocab = u32::try_from(cfg.vocab_size).map_err(|_| InferError::Overflow("vocab"))?;
+        let page_here = token_pages[pos];
+        let scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
+        let half = cfg.head_dim / 2;
+
+        self.ctx.begin_command()?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_x as u64,
+            &self.act.x,
+            0,
+            x_bytes as u64,
+        )?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_cos as u64,
+            &self.act.cos,
+            0,
+            half_bytes as u64,
+        )?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_sin as u64,
+            &self.act.sin,
+            0,
+            half_bytes as u64,
+        )?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_pages as u64,
+            &self.act.pages,
+            0,
+            pages_bytes as u64,
+        )?;
+        self.ctx.barrier_transfer_to_compute()?;
+        for layer_idx in 0..self.gpu_layers {
+            let layer = &self.layers[layer_idx];
+            let sets = self.layer_sets[layer_idx];
+            let layer32 =
+                u32::try_from(layer_idx).map_err(|_| InferError::Overflow("layer index"))?;
+            // 1. RMSNorm(attn_norm) -> norm
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.rmsnorm,
+                &self.pipeline_layout,
+                sets.rmsnorm_attn,
+                &[n_embd, cfg.rms_eps.to_bits()],
+                (1, 1, 1),
+                true,
+            )?;
+            // 2. Q/K/V projections (with optional attention biases).
+            let q_flags = u32::from(layer.attn_q_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.attn_q_kind),
+                &self.pipeline_layout,
+                sets.q,
+                &[n_embd, n_embd, q_flags, 0],
+                grid_for_matvec(layer.attn_q_kind, cfg.n_embd, "attn_q")?,
+                false,
+            )?;
+            let k_flags = u32::from(layer.attn_k_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.attn_k_kind),
+                &self.pipeline_layout,
+                sets.k,
+                &[kv_dim, n_embd, k_flags, 0],
+                grid_for_matvec(layer.attn_k_kind, cfg.kv_dim, "attn_k")?,
+                false,
+            )?;
+            let v_flags = u32::from(layer.attn_v_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.attn_v_kind),
+                &self.pipeline_layout,
+                sets.v,
+                &[kv_dim, n_embd, v_flags, 0],
+                grid_for_matvec(layer.attn_v_kind, cfg.kv_dim, "attn_v")?,
+                true,
+            )?;
+            // 3. RoPE + KV cache store + staging mirror.
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.rope,
+                &self.pipeline_layout,
+                sets.rope,
+                &[
+                    n_head, n_head_kv, head_dim, layer32, page_here, capacity, kv_dim, 0,
+                ],
+                grid_for_rows(cfg.n_head * half, 64, "rope")?,
+                true,
+            )?;
+            // 4. Causal attention.
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.attn,
+                &self.pipeline_layout,
+                sets.attn,
+                &[
+                    n_head,
+                    n_head_kv,
+                    head_dim,
+                    kv_dim,
+                    layer32,
+                    capacity,
+                    pos32,
+                    scale.to_bits(),
+                ],
+                (n_head, 1, 1),
+                true,
+            )?;
+            // 5. Attention output projection + residual into x.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.attn_o_kind),
+                &self.pipeline_layout,
+                sets.o,
+                &[n_embd, n_embd, 2, 0],
+                grid_for_matvec(layer.attn_o_kind, cfg.n_embd, "attn_output")?,
+                true,
+            )?;
+            // 6. RMSNorm(ffn_norm) -> norm
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.rmsnorm,
+                &self.pipeline_layout,
+                sets.rmsnorm_ffn,
+                &[n_embd, cfg.rms_eps.to_bits()],
+                (1, 1, 1),
+                true,
+            )?;
+            // 7. FFN gate/up projections.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.ffn_gate_kind),
+                &self.pipeline_layout,
+                sets.gate,
+                &[n_ff, n_embd, 0, 0],
+                grid_for_matvec(layer.ffn_gate_kind, cfg.n_ff, "ffn_gate")?,
+                false,
+            )?;
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.ffn_up_kind),
+                &self.pipeline_layout,
+                sets.up,
+                &[n_ff, n_embd, 0, 0],
+                grid_for_matvec(layer.ffn_up_kind, cfg.n_ff, "ffn_up")?,
+                true,
+            )?;
+            // 8. SwiGLU.
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.swiglu,
+                &self.pipeline_layout,
+                sets.swiglu,
+                &[n_ff],
+                grid_for_rows(cfg.n_ff, 64, "swiglu")?,
+                true,
+            )?;
+            // 9. FFN down projection + residual into x.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(layer.ffn_down_kind),
+                &self.pipeline_layout,
+                sets.down,
+                &[n_embd, n_ff, 2, 0],
+                grid_for_matvec(layer.ffn_down_kind, cfg.n_embd, "ffn_down")?,
+                true,
+            )?;
+        }
+        if self.output_on_gpu {
+            let output = self
+                .output
+                .as_ref()
+                .ok_or_else(|| InferError::Vulkan("Vulkan: missing output buffers".to_string()))?;
+            record_dispatch(
+                &self.ctx,
+                &self.pipelines.rmsnorm,
+                &self.pipeline_layout,
+                output.sets.rmsnorm,
+                &[n_embd, cfg.rms_eps.to_bits()],
+                (1, 1, 1),
+                true,
+            )?;
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matvec(output.kind),
+                &self.pipeline_layout,
+                output.sets.matvec,
+                &[vocab, n_embd, 0, 0],
+                grid_for_matvec(output.kind, cfg.vocab_size, "output")?,
+                true,
+            )?;
+        }
+        self.ctx.barrier_compute_to_transfer()?;
+        self.ctx.copy_buffer(
+            &self.act.kv_staging,
+            0,
+            &self.act.kv_download,
+            0,
+            ((self.gpu_layers * 2 * cfg.kv_dim) * 4) as u64,
+        )?;
+        if self.output_on_gpu {
+            self.ctx.copy_buffer(
+                &self.act.logits,
+                0,
+                &self.act.logits_download,
+                0,
+                (cfg.vocab_size * 4) as u64,
+            )?;
+        } else {
+            self.ctx.copy_buffer(
+                &self.act.x,
+                0,
+                &self.act.x_download,
+                0,
+                (cfg.n_embd * 4) as u64,
+            )?;
+        }
+        self.ctx.barrier_transfer_to_host()?;
+        self.ctx.end_submit_wait()?;
+
+        // Mirror the freshly written KV vectors into the CPU arena so the
+        // prefix cache stays authoritative and interoperable.
+        for layer_idx in 0..self.gpu_layers {
+            let base = layer_idx * 2 * cfg.kv_dim;
+            let key = self.act.kv_download.mapped_f32(base, cfg.kv_dim)?;
+            let value = self
+                .act
+                .kv_download
+                .mapped_f32(base + cfg.kv_dim, cfg.kv_dim)?;
+            arena.write_kv(page_here, layer_idx, key, value)?;
+        }
+
+        if self.output_on_gpu {
+            let logits = self.act.logits_download.mapped_f32(0, cfg.vocab_size)?;
+            scratch.logits.copy_from_slice(logits);
+            Ok(GpuProgress::Completed)
+        } else {
+            let x = self.act.x_download.mapped_f32(0, cfg.n_embd)?;
+            scratch.x.copy_from_slice(x);
+            Ok(GpuProgress::CpuFromLayer(self.gpu_layers))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv_arena::f32_to_f16;
+    use crate::quant::{Kernel as CpuKernel, Q4_K_BLOCK_SIZE, Q4_K_TYPE_SIZE, Q8_0_TYPE_SIZE};
+
+    fn vulkan_available() -> bool {
+        loader::probe_devices().is_ok_and(|devices| {
+            devices
+                .iter()
+                .any(|d| d.compute_queue_family.is_some() && !d.is_software)
+        })
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 32) as u32
+        }
+        fn next_f32(&mut self) -> f32 {
+            ((self.next_u32() >> 8) as f32 / 16_777_216.0_f32) * 2.0 - 1.0
+        }
+        fn next_byte(&mut self) -> u8 {
+            (self.next_u32() >> 24) as u8
+        }
+    }
+
+    fn make_q8_0(blocks: usize, rng: &mut Lcg) -> Vec<u8> {
+        let mut w = Vec::with_capacity(blocks * Q8_0_TYPE_SIZE);
+        for _ in 0..blocks {
+            let d = 0.004_f32 + (rng.next_u32() % 50) as f32 * 0.0001_f32;
+            w.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+            for _ in 0..32 {
+                w.push(rng.next_byte());
+            }
+        }
+        w
+    }
+
+    fn make_q4_k(blocks: usize, rng: &mut Lcg) -> Vec<u8> {
+        let mut w = Vec::with_capacity(blocks * Q4_K_TYPE_SIZE);
+        for _ in 0..blocks {
+            w.extend_from_slice(
+                &f32_to_f16(0.01 + (rng.next_u32() % 40) as f32 * 0.001).to_le_bytes(),
+            );
+            w.extend_from_slice(
+                &f32_to_f16(0.005 + (rng.next_u32() % 40) as f32 * 0.0005).to_le_bytes(),
+            );
+            for _ in 0..12 {
+                w.push(rng.next_byte());
+            }
+            for _ in 0..128 {
+                w.push(rng.next_byte());
+            }
+        }
+        w
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_matvec(
+        kind: MatvecKind,
+        rows: usize,
+        cols: usize,
+        weights: &[u8],
+        x: &[f32],
+        bias: &[f32],
+        residual: &[f32],
+        flags: u32,
+    ) -> Result<Vec<f32>, InferError> {
+        let ctx = VulkanContext::open(None, STAGING_BYTES)?;
+        let set_layout = DescriptorSetLayoutGuard::create(&ctx.device)?;
+        let pipeline_layout = PipelineLayoutGuard::create(&ctx.device, set_layout.raw)?;
+        let module = match kind {
+            MatvecKind::Q8_0 => ShaderModuleGuard::create(
+                &ctx.device,
+                include_bytes!("../../shaders/q8_0_matvec.spv"),
+            )?,
+            MatvecKind::Q4K => ShaderModuleGuard::create(
+                &ctx.device,
+                include_bytes!("../../shaders/q4_k_matvec.spv"),
+            )?,
+        };
+        let pipeline = PipelineGuard::create(&ctx.device, pipeline_layout.raw, module.raw)?;
+        let pool = DescriptorPoolGuard::create(&ctx.device, 1)?;
+        let device_weight_size = match kind {
+            MatvecKind::Q8_0 => (rows * (cols / 32) * 36) as u64,
+            MatvecKind::Q4K => weights.len() as u64,
+        };
+        let device_weight = BufferGuard::create(
+            &ctx.device,
+            device_weight_size,
+            false,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            "test weights",
+        )?;
+        match kind {
+            MatvecKind::Q8_0 => {
+                ctx.upload_q8_0_repacked(&device_weight, weights, rows * (cols / 32))?;
+            }
+            MatvecKind::Q4K => ctx.upload_raw(&device_weight, 0, weights)?,
+        }
+        let bx = upload_vector(&ctx, x, "test x")?;
+        let by = host_buffer(&ctx, rows, "test y")?;
+        let bbias = upload_vector(&ctx, bias, "test bias")?;
+        let bres = upload_vector(&ctx, residual, "test residual")?;
+        let dummy = host_buffer(&ctx, 4, "test dummy")?;
+        let set = allocate_descriptor_set(&ctx.device, &pool, &set_layout)?;
+        update_descriptor_set(
+            &ctx.device,
+            set,
+            [
+                &device_weight,
+                &bx,
+                &by,
+                &bbias,
+                &bres,
+                &dummy,
+                &dummy,
+                &dummy,
+            ],
+        )?;
+        ctx.begin_command()?;
+        record_dispatch(
+            &ctx,
+            &pipeline,
+            &pipeline_layout,
+            set,
+            &[rows as u32, cols as u32, flags, 0],
+            grid_for_matvec(kind, rows, "test matvec")?,
+            true,
+        )?;
+        ctx.pipeline_barrier_host()?;
+        ctx.end_submit_wait()?;
+        let out = by.mapped_f32(0, rows)?.to_vec();
+        // Explicit drops in child-before-device order are handled by scope exit.
+        Ok(out)
+    }
+
+    #[test]
+    fn q8_0_matvec_kernel_matches_cpu() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !vulkan_available() {
+            eprintln!("skipping Vulkan Q8_0 kernel test: no compute device");
+            return;
+        }
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        let cols = 32 * 4;
+        let rows = 7;
+        let mut weights = Vec::new();
+        for _ in 0..rows {
+            weights.extend_from_slice(&make_q8_0(cols / 32, &mut rng));
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let residual: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let gpu = run_matvec(
+            MatvecKind::Q8_0,
+            rows,
+            cols,
+            &weights,
+            &x,
+            &bias,
+            &residual,
+            3,
+        )
+        .expect("Vulkan Q8_0 matvec");
+        let cpu_kernel = CpuKernel::detect();
+        let mut expected = vec![0.0_f32; rows];
+        cpu_kernel
+            .matvec(QuantType::Q8_0, rows, cols, &weights, &x, &mut expected)
+            .expect("CPU Q8_0 matvec");
+        let mut max_diff = 0.0_f32;
+        for r in 0..rows {
+            let reference = expected[r] + bias[r] + residual[r];
+            max_diff = max_diff.max((gpu[r] - reference).abs());
+        }
+        assert!(max_diff < 1e-3, "Q8_0 GPU vs CPU max abs diff {max_diff}");
+    }
+
+    #[test]
+    fn q4_k_matvec_kernel_matches_cpu() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !vulkan_available() {
+            eprintln!("skipping Vulkan Q4_K kernel test: no compute device");
+            return;
+        }
+        let mut rng = Lcg(0x0fed_cba9_8765_4321);
+        let cols = Q4_K_BLOCK_SIZE * 2;
+        let rows = 5;
+        let mut weights = Vec::new();
+        for _ in 0..rows {
+            weights.extend_from_slice(&make_q4_k(cols / Q4_K_BLOCK_SIZE, &mut rng));
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let residual: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let gpu = run_matvec(
+            MatvecKind::Q4K,
+            rows,
+            cols,
+            &weights,
+            &x,
+            &bias,
+            &residual,
+            3,
+        )
+        .expect("Vulkan Q4_K matvec");
+        let cpu_kernel = CpuKernel::detect();
+        let mut expected = vec![0.0_f32; rows];
+        cpu_kernel
+            .matvec(QuantType::Q4K, rows, cols, &weights, &x, &mut expected)
+            .expect("CPU Q4_K matvec");
+        let mut max_diff = 0.0_f32;
+        for r in 0..rows {
+            let reference = expected[r] + bias[r] + residual[r];
+            max_diff = max_diff.max((gpu[r] - reference).abs());
+        }
+        assert!(max_diff < 1e-3, "Q4_K GPU vs CPU max abs diff {max_diff}");
+    }
+}

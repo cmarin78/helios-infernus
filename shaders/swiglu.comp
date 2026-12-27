@@ -1,0 +1,29 @@
+// SwiGLU: gate[i] = silu(gate[i]) * up[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i].
+//
+// Bindings: 0 gate (f32[n], read/write), 1 up (f32[n]).
+// Push constants: n (u32).
+//
+// The embedded `swiglu.spv` is the assembled SPIR-V equivalent of this shader
+// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer Gate { float gate[]; };
+layout(std430, binding = 1) readonly buffer Up { float up[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) {
+        return;
+    }
+    float g = gate[i];
+    float u = up[i];
+    float silu = g / (1.0 + exp(-g));
+    gate[i] = silu * u;
+}

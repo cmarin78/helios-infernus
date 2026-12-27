@@ -15,7 +15,7 @@
 use crate::error::InferError;
 use crate::kv_arena::KvArena;
 use crate::model::{ForwardScratch, LayerWeights, Model, ModelConfig, TensorRef};
-use crate::quant::{f16_to_f32, QuantType};
+use crate::quant::{f16_to_f32, QuantType, Q6_K_BLOCK_SIZE, Q6_K_TYPE_SIZE};
 use crate::vulkan::loader::{self, *};
 use std::ffi::c_void;
 use std::ptr;
@@ -31,6 +31,8 @@ const NUM_BINDINGS: usize = 8;
 const PUSH_CONSTANT_BYTES: u32 = 64;
 /// Persistent staging buffer used for device uploads.
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
+/// Word-aligned device stride of one repacked `Q6_K` super-block (`210 -> 212`).
+const Q6_K_DEVICE_BLOCK_SIZE: usize = 212;
 
 /// Raw device-local or host-visible buffer with its bound allocation.
 struct BufferGuard {
@@ -987,6 +989,48 @@ impl VulkanContext {
         }
         Ok(())
     }
+
+    /// Repack GGUF Q6_K blocks (210 bytes: 128 ql, 64 qh, 16 scales, f16 d)
+    /// into the 212-byte word-aligned device layout and upload them.
+    fn upload_q6_k_repacked(
+        &self,
+        destination: &BufferGuard,
+        source: &[u8],
+        total_blocks: usize,
+    ) -> Result<(), InferError> {
+        let blocks_per_chunk = (self.staging_size / Q6_K_DEVICE_BLOCK_SIZE).max(1);
+        let mut done = 0usize;
+        while done < total_blocks {
+            let count = (total_blocks - done).min(blocks_per_chunk);
+            let dst_ptr = self.staging.mapped_ptr()?;
+            for i in 0..count {
+                let src_start = (done + i) * Q6_K_TYPE_SIZE;
+                let block = source
+                    .get(src_start..src_start + Q6_K_TYPE_SIZE)
+                    .ok_or_else(|| {
+                        InferError::InvalidTensor(
+                            "Q6_K weight upload reads past the tensor payload".to_string(),
+                        )
+                    })?;
+                // SAFETY: `dst_ptr` maps the staging allocation and
+                // `i * 212 + 212 <= count * 212 <= staging_size`.
+                unsafe {
+                    let dst = dst_ptr.add(i * Q6_K_DEVICE_BLOCK_SIZE);
+                    ptr::copy_nonoverlapping(block.as_ptr(), dst, Q6_K_TYPE_SIZE);
+                    ptr::write_bytes(dst.add(Q6_K_TYPE_SIZE), 0, 2);
+                }
+            }
+            self.begin_command()?;
+            self.copy_staging_to_device(
+                destination,
+                (done * Q6_K_DEVICE_BLOCK_SIZE) as u64,
+                (count * Q6_K_DEVICE_BLOCK_SIZE) as u64,
+            )?;
+            self.end_submit_wait()?;
+            done += count;
+        }
+        Ok(())
+    }
 }
 
 fn allocate_descriptor_set(
@@ -1105,6 +1149,7 @@ fn record_dispatch(
 struct ShaderModules {
     q8_0: ShaderModuleGuard,
     q4_k: ShaderModuleGuard,
+    q6_k: ShaderModuleGuard,
     rmsnorm: ShaderModuleGuard,
     rope: ShaderModuleGuard,
     swiglu: ShaderModuleGuard,
@@ -1114,6 +1159,7 @@ struct ShaderModules {
 struct Pipelines {
     q8_0: PipelineGuard,
     q4_k: PipelineGuard,
+    q6_k: PipelineGuard,
     rmsnorm: PipelineGuard,
     rope: PipelineGuard,
     swiglu: PipelineGuard,
@@ -1129,6 +1175,8 @@ impl Pipelines {
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matvec.spv"))?;
         let q4_k =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_matvec.spv"))?;
+        let q6_k =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q6_k_matvec.spv"))?;
         let rmsnorm_mod =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/rmsnorm.spv"))?;
         let rope_mod = ShaderModuleGuard::create(device, include_bytes!("../../shaders/rope.spv"))?;
@@ -1139,6 +1187,7 @@ impl Pipelines {
         let pipelines = Pipelines {
             q8_0: PipelineGuard::create(device, layout.raw, q8_0.raw)?,
             q4_k: PipelineGuard::create(device, layout.raw, q4_k.raw)?,
+            q6_k: PipelineGuard::create(device, layout.raw, q6_k.raw)?,
             rmsnorm: PipelineGuard::create(device, layout.raw, rmsnorm_mod.raw)?,
             rope: PipelineGuard::create(device, layout.raw, rope_mod.raw)?,
             swiglu: PipelineGuard::create(device, layout.raw, swiglu_mod.raw)?,
@@ -1148,6 +1197,7 @@ impl Pipelines {
             ShaderModules {
                 q8_0,
                 q4_k,
+                q6_k,
                 rmsnorm: rmsnorm_mod,
                 rope: rope_mod,
                 swiglu: swiglu_mod,
@@ -1161,6 +1211,7 @@ impl Pipelines {
         match kind {
             MatvecKind::Q8_0 => &self.q8_0,
             MatvecKind::Q4K => &self.q4_k,
+            MatvecKind::Q6K => &self.q6_k,
         }
     }
 }
@@ -1169,6 +1220,7 @@ impl Pipelines {
 enum MatvecKind {
     Q8_0,
     Q4K,
+    Q6K,
 }
 
 #[allow(dead_code)]
@@ -1319,8 +1371,9 @@ fn matvec_kind(ty: QuantType, what: &str) -> Result<MatvecKind, InferError> {
     match ty {
         QuantType::Q8_0 => Ok(MatvecKind::Q8_0),
         QuantType::Q4K => Ok(MatvecKind::Q4K),
+        QuantType::Q6K => Ok(MatvecKind::Q6K),
         other => Err(InferError::Vulkan(format!(
-            "Vulkan backend: {what} uses {}, only Q8_0 and Q4_K matrices are offloaded to the GPU",
+            "Vulkan backend: {what} uses {}, only Q8_0, Q4_K and Q6_K matrices are offloaded to the GPU",
             other.name()
         ))),
     }
@@ -1340,6 +1393,17 @@ fn device_tensor_bytes(tensor: &TensorRef) -> Result<u64, InferError> {
             u64::try_from(bytes).map_err(|_| InferError::Overflow("Vulkan Q8_0 device bytes"))
         }
         QuantType::Q4K => Ok(tensor.byte_size as u64),
+        QuantType::Q6K => {
+            let blocks_per_row = tensor.cols / Q6_K_BLOCK_SIZE;
+            let blocks = tensor
+                .rows
+                .checked_mul(blocks_per_row)
+                .ok_or(InferError::Overflow("Vulkan Q6_K block count"))?;
+            let bytes = blocks
+                .checked_mul(Q6_K_DEVICE_BLOCK_SIZE)
+                .ok_or(InferError::Overflow("Vulkan Q6_K device bytes"))?;
+            u64::try_from(bytes).map_err(|_| InferError::Overflow("Vulkan Q6_K device bytes"))
+        }
         other => Err(InferError::Vulkan(format!(
             "Vulkan backend: tensor type {} is not supported on the GPU",
             other.name()
@@ -1372,6 +1436,12 @@ fn upload_matrix(
         }
         MatvecKind::Q4K => {
             ctx.upload_raw(&buffer, 0, data)?;
+        }
+        MatvecKind::Q6K => {
+            let blocks = (tensor.cols / Q6_K_BLOCK_SIZE)
+                .checked_mul(tensor.rows)
+                .ok_or(InferError::Overflow("Vulkan Q6_K block count"))?;
+            ctx.upload_q6_k_repacked(&buffer, data, blocks)?;
         }
     }
     Ok((buffer, kind))
@@ -1446,6 +1516,7 @@ fn grid_for_matvec(
     let rows_per_workgroup = match kind {
         MatvecKind::Q8_0 => 4,
         MatvecKind::Q4K => 8,
+        MatvecKind::Q6K => 8,
     };
     grid_for_rows(rows, rows_per_workgroup, what)
 }
@@ -1482,7 +1553,10 @@ impl GpuBackend {
         }
         let ctx = VulkanContext::open(None, STAGING_BYTES)?;
         let output_on_gpu = layers == config.n_layers
-            && matches!(model.output.ty, QuantType::Q8_0 | QuantType::Q4K);
+            && matches!(
+                model.output.ty,
+                QuantType::Q8_0 | QuantType::Q4K | QuantType::Q6K
+            );
         // Validate the matrix kinds before allocating anything.
         for layer in model.layers.iter().take(layers) {
             matvec_kind(layer.attn_q.ty, "attn_q.weight")?;
@@ -2349,6 +2423,25 @@ mod tests {
         w
     }
 
+    fn make_q6_k(blocks: usize, rng: &mut Lcg) -> Vec<u8> {
+        let mut w = Vec::with_capacity(blocks * Q6_K_TYPE_SIZE);
+        for _ in 0..blocks {
+            for _ in 0..128 {
+                w.push(rng.next_byte());
+            }
+            for _ in 0..64 {
+                w.push(rng.next_byte());
+            }
+            for _ in 0..16 {
+                let scale = (rng.next_byte() % 33) as i32 - 16;
+                w.push(scale as i8 as u8);
+            }
+            let d = 0.005_f32 + (rng.next_u32() % 20) as f32 * 0.0005_f32;
+            w.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+        }
+        w
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_matvec(
         kind: MatvecKind,
@@ -2372,12 +2465,17 @@ mod tests {
                 &ctx.device,
                 include_bytes!("../../shaders/q4_k_matvec.spv"),
             )?,
+            MatvecKind::Q6K => ShaderModuleGuard::create(
+                &ctx.device,
+                include_bytes!("../../shaders/q6_k_matvec.spv"),
+            )?,
         };
         let pipeline = PipelineGuard::create(&ctx.device, pipeline_layout.raw, module.raw)?;
         let pool = DescriptorPoolGuard::create(&ctx.device, 1)?;
         let device_weight_size = match kind {
             MatvecKind::Q8_0 => (rows * (cols / 32) * 36) as u64,
             MatvecKind::Q4K => weights.len() as u64,
+            MatvecKind::Q6K => (rows * (cols / Q6_K_BLOCK_SIZE) * Q6_K_DEVICE_BLOCK_SIZE) as u64,
         };
         let device_weight = BufferGuard::create(
             &ctx.device,
@@ -2391,6 +2489,9 @@ mod tests {
                 ctx.upload_q8_0_repacked(&device_weight, weights, rows * (cols / 32))?;
             }
             MatvecKind::Q4K => ctx.upload_raw(&device_weight, 0, weights)?,
+            MatvecKind::Q6K => {
+                ctx.upload_q6_k_repacked(&device_weight, weights, rows * (cols / Q6_K_BLOCK_SIZE))?;
+            }
         }
         let bx = upload_vector(&ctx, x, "test x")?;
         let by = host_buffer(&ctx, rows, "test y")?;
@@ -2513,5 +2614,49 @@ mod tests {
             max_diff = max_diff.max((gpu[r] - reference).abs());
         }
         assert!(max_diff < 1e-3, "Q4_K GPU vs CPU max abs diff {max_diff}");
+    }
+
+    #[test]
+    fn q6_k_matvec_kernel_matches_cpu() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !vulkan_available() {
+            eprintln!("skipping Vulkan Q6_K kernel test: no compute device");
+            return;
+        }
+        let mut rng = Lcg(0x1357_9bdf_2468_ace0);
+        let cols = Q6_K_BLOCK_SIZE * 2;
+        let rows = 5;
+        let mut weights = Vec::new();
+        for _ in 0..rows {
+            weights.extend_from_slice(&make_q6_k(cols / Q6_K_BLOCK_SIZE, &mut rng));
+        }
+        let x: Vec<f32> = (0..cols).map(|_| rng.next_f32()).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let residual: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let gpu = run_matvec(
+            MatvecKind::Q6K,
+            rows,
+            cols,
+            &weights,
+            &x,
+            &bias,
+            &residual,
+            3,
+        )
+        .expect("Vulkan Q6_K matvec");
+        let cpu_kernel = CpuKernel::detect();
+        let mut expected = vec![0.0_f32; rows];
+        cpu_kernel
+            .matvec(QuantType::Q6K, rows, cols, &weights, &x, &mut expected)
+            .expect("CPU Q6_K matvec");
+        let mut max_diff = 0.0_f32;
+        for r in 0..rows {
+            let reference = expected[r] + bias[r] + residual[r];
+            max_diff = max_diff.max((gpu[r] - reference).abs());
+        }
+        println!("q6_k_gpu_vs_cpu_max_abs_diff: {max_diff:.6}");
+        assert!(max_diff < 1e-3, "Q6_K GPU vs CPU max abs diff {max_diff}");
     }
 }

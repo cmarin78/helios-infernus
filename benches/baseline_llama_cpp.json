@@ -1,0 +1,762 @@
+{
+  "schema_version": "helios-infer.baseline.v1",
+  "phase": "phase0-llama.cpp-reference",
+  "generated_at": "2026-12-27T19:28:18+00:00",
+  "reference": {
+    "ref_dir": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning",
+    "binary_wrapper": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-server",
+    "build": "llama-b12284",
+    "footprint": {
+      "binary": {
+        "wrapper_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-server",
+        "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/llama-server",
+        "build_dir": "llama-b12284",
+        "bytes": 17888,
+        "mib": 0.02
+      },
+      "ldd_loaded_shared_libraries": {
+        "library_count": 16,
+        "missing": [
+          "linux-vdso.so.1"
+        ],
+        "total_bytes": 39286928,
+        "total_mib": 37.47,
+        "libraries": [
+          {
+            "name": "ld-linux-x86-64.so.2",
+            "path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "bytes": 254864
+          },
+          {
+            "name": "libc.so.6",
+            "path": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "bytes": 2190608
+          },
+          {
+            "name": "libcrypto.so.3",
+            "path": "/usr/lib/x86_64-linux-gnu/libcrypto.so.3",
+            "bytes": 6390624
+          },
+          {
+            "name": "libgcc_s.so.1",
+            "path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+            "bytes": 187120
+          },
+          {
+            "name": "libggml-base.so.0",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-base.so.0.29.0",
+            "bytes": 970688
+          },
+          {
+            "name": "libggml.so.0",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml.so.0.29.0",
+            "bytes": 55960
+          },
+          {
+            "name": "libgomp.so.1",
+            "path": "/usr/lib/x86_64-linux-gnu/libgomp.so.1.0.0",
+            "bytes": 385208
+          },
+          {
+            "name": "libllama-common.so.0",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-common.so.0.9.0",
+            "bytes": 6685296
+          },
+          {
+            "name": "libllama-server-impl.so",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-server-impl.so",
+            "bytes": 8235472
+          },
+          {
+            "name": "libllama.so.0",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama.so.0.9.0",
+            "bytes": 5648040
+          },
+          {
+            "name": "libm.so.6",
+            "path": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+            "bytes": 1198376
+          },
+          {
+            "name": "libmtmd.so.0",
+            "path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libmtmd.so.0.9.0",
+            "bytes": 2316584
+          },
+          {
+            "name": "libssl.so.3",
+            "path": "/usr/lib/x86_64-linux-gnu/libssl.so.3",
+            "bytes": 1114280
+          },
+          {
+            "name": "libstdc++.so.6",
+            "path": "/usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.35",
+            "bytes": 2735712
+          },
+          {
+            "name": "libz.so.1",
+            "path": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1",
+            "bytes": 121272
+          },
+          {
+            "name": "libzstd.so.1",
+            "path": "/usr/lib/x86_64-linux-gnu/libzstd.so.1.5.7",
+            "bytes": 796824
+          }
+        ]
+      },
+      "llama_b12284_folder_so": {
+        "directory": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284",
+        "so_file_count": 29,
+        "total_bytes": 240669400,
+        "total_mib": 229.52,
+        "files": [
+          {
+            "name": "libggml-base.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-base.so.0.29.0",
+            "bytes": 970688,
+            "aliases": [
+              "libggml-base.so.0",
+              "libggml-base.so.0.29.0"
+            ]
+          },
+          {
+            "name": "libggml-cpu-alderlake.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-alderlake.so",
+            "bytes": 1445976,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-cannonlake.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-cannonlake.so",
+            "bytes": 1633568,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-cascadelake.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-cascadelake.so",
+            "bytes": 1649656,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-cooperlake.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-cooperlake.so",
+            "bytes": 1649824,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-haswell.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-haswell.so",
+            "bytes": 1450072,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-icelake.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-icelake.so",
+            "bytes": 1649656,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-ivybridge.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-ivybridge.so",
+            "bytes": 1373408,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-piledriver.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-piledriver.so",
+            "bytes": 1369312,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-sandybridge.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-sandybridge.so",
+            "bytes": 1354960,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-sapphirerapids.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-sapphirerapids.so",
+            "bytes": 1891512,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-skylakex.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-skylakex.so",
+            "bytes": 1633568,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-sse42.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-sse42.so",
+            "bytes": 1028136,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-x64.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-x64.so",
+            "bytes": 1020064,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cpu-zen4.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cpu-zen4.so",
+            "bytes": 1649824,
+            "aliases": []
+          },
+          {
+            "name": "libggml-cuda.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-cuda.so",
+            "bytes": 194398296,
+            "aliases": []
+          },
+          {
+            "name": "libggml-rpc.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml-rpc.so",
+            "bytes": 328096,
+            "aliases": []
+          },
+          {
+            "name": "libggml.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libggml.so.0.29.0",
+            "bytes": 55960,
+            "aliases": [
+              "libggml.so.0",
+              "libggml.so.0.29.0"
+            ]
+          },
+          {
+            "name": "libllama-batched-bench-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-batched-bench-impl.so",
+            "bytes": 44656,
+            "aliases": []
+          },
+          {
+            "name": "libllama-bench-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-bench-impl.so",
+            "bytes": 490016,
+            "aliases": []
+          },
+          {
+            "name": "libllama-cli-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-cli-impl.so",
+            "bytes": 255936,
+            "aliases": []
+          },
+          {
+            "name": "libllama-common.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-common.so.0.9.0",
+            "bytes": 6685296,
+            "aliases": [
+              "libllama-common.so.0",
+              "libllama-common.so.0.9.0"
+            ]
+          },
+          {
+            "name": "libllama-completion-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-completion-impl.so",
+            "bytes": 141904,
+            "aliases": []
+          },
+          {
+            "name": "libllama-fit-params-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-fit-params-impl.so",
+            "bytes": 44344,
+            "aliases": []
+          },
+          {
+            "name": "libllama-perplexity-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-perplexity-impl.so",
+            "bytes": 164776,
+            "aliases": []
+          },
+          {
+            "name": "libllama-quantize-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-quantize-impl.so",
+            "bytes": 89800,
+            "aliases": []
+          },
+          {
+            "name": "libllama-server-impl.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama-server-impl.so",
+            "bytes": 8235472,
+            "aliases": []
+          },
+          {
+            "name": "libllama.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libllama.so.0.9.0",
+            "bytes": 5648040,
+            "aliases": [
+              "libllama.so.0",
+              "libllama.so.0.9.0"
+            ]
+          },
+          {
+            "name": "libmtmd.so",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/llama-b12284/libmtmd.so.0.9.0",
+            "bytes": 2316584,
+            "aliases": [
+              "libmtmd.so.0",
+              "libmtmd.so.0.9.0"
+            ]
+          }
+        ]
+      },
+      "cudart_folder_so": {
+        "directory": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64",
+        "so_file_count": 3,
+        "total_bytes": 868893264,
+        "total_mib": 828.64,
+        "files": [
+          {
+            "name": "libcublas.so.12",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64/libcublas.so.12",
+            "bytes": 116388640,
+            "aliases": []
+          },
+          {
+            "name": "libcublasLt.so.12",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64/libcublasLt.so.12",
+            "bytes": 751775824,
+            "aliases": []
+          },
+          {
+            "name": "libcudart.so.12",
+            "real_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64/libcudart.so.12",
+            "bytes": 728800,
+            "aliases": []
+          }
+        ]
+      },
+      "totals": {
+        "binary_plus_ldd_so_bytes": 39304816,
+        "binary_plus_ldd_so_mib": 37.48,
+        "binary_plus_llama_folder_so_bytes": 240687288,
+        "binary_plus_llama_folder_so_mib": 229.54,
+        "binary_plus_llama_and_cudart_so_bytes": 1109580552,
+        "binary_plus_llama_and_cudart_so_mib": 1058.18
+      }
+    }
+  },
+  "toolchain": {
+    "python": "3.15.3",
+    "python_implementation": "CPython",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+    "kernel": "7.0.0-48-generic",
+    "arch": "x86_64",
+    "llama_build_dir": "llama-b12284",
+    "llama_server_version_output": "version: 0.9.0-dev (build 12284, commit 9e9619d03)",
+    "llama_server_sha256": "4090046cbf03a09730e38e6b00126d2671a4c60b207e901f12ff177b807777a7"
+  },
+  "hardware": {
+    "cpu_model": "AMD Ryzen 9 9950X 16-Core Processor",
+    "cpu_count": 32,
+    "mem_total_mib": 126146.5,
+    "mem_available_mib_start": 67999.2,
+    "gpu": {
+      "available": true,
+      "name": "NVIDIA GeForce RTX 4060 Ti",
+      "memory_total_mib": 16380,
+      "memory_used_mib": 153,
+      "memory_free_mib": 15798,
+      "occupied_by": [
+        {
+          "pid": 341837,
+          "process_name": "/home/cmarin78/ComfyUI/.venv/bin/python3",
+          "used_memory_mib": 120
+        }
+      ],
+      "error": null
+    }
+  },
+  "prompts": {
+    "fixed_prefix": {
+      "path": "benches/prompts/fixed_prefix.txt",
+      "bytes": 2376,
+      "sha256": "2945c0151ccae6e2afc67d6ca7a418248db19dd9aec8dd7f5e23369d0388700f",
+      "estimated_tokens": 594,
+      "note": "estimated_tokens = chars/4 offline heuristic; byte-identical across runs"
+    },
+    "variable_tails": {
+      "path": "benches/prompts/variable_tails.json",
+      "count": 4,
+      "items": [
+        {
+          "id": "tail_1",
+          "bytes": 132,
+          "sha256": "c9bf33a6ecde6533e59671a3325e79b1ec2ac5a911de5be36b2c08b0baf6a0d1"
+        },
+        {
+          "id": "tail_2",
+          "bytes": 120,
+          "sha256": "1e8c8c527e66e59a4494896af504a194036974d4ed8ef2624263ec365e70bef6"
+        },
+        {
+          "id": "tail_3",
+          "bytes": 109,
+          "sha256": "6dc0230b79dd07d92933e10371871d27dbd3998a5de6d2a0085d3490c5c05170"
+        },
+        {
+          "id": "tail_4",
+          "bytes": 121,
+          "sha256": "4a2b2e78f9a7b9fd86e112c674ab275c6dc2fe5c6e7032e1be7a8e30c3fe361b"
+        }
+      ],
+      "combined_sha256": "341a6e97234c47c39524b7bbacb717b33fb21816ffb4913ded32c35bad749918"
+    }
+  },
+  "settings": {
+    "ctx_size": 4096,
+    "n_predict": 128,
+    "temperature": 0.0,
+    "seed": 42,
+    "cache_prompt": true,
+    "stream": true,
+    "threads": 8,
+    "parallel_slots": 1,
+    "warmup": false,
+    "port_base": 18081,
+    "cold_tail": "tail_1",
+    "steady_tails": [
+      "tail_2",
+      "tail_3",
+      "tail_4"
+    ]
+  },
+  "gpu_skipped_reason": "GPU VRAM occupied by existing process(es): pid=341837 process=/home/cmarin78/ComfyUI/.venv/bin/python3 used=120 MiB; skipped GPU run without disturbing them",
+  "configurations": [
+    {
+      "id": "cpu-0.5b-q8_0",
+      "label": "Qwen2.5-0.5B-Instruct Q8_0 (CPU)",
+      "model_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf",
+      "model_file": "qwen2.5-0.5b-instruct-q8_0.gguf",
+      "device": "cpu",
+      "n_gpu_layers": 0,
+      "threads": 8,
+      "status": "measured",
+      "skip_reason": null,
+      "port": 18081,
+      "cold_start_ms": 616.841,
+      "peak_rss_kb": 1144724,
+      "peak_rss_mib": 1117.89,
+      "runs": {
+        "cold": {
+          "tail_id": "tail_1",
+          "ttft_ms": 77.102,
+          "wall_ms": 1946.991,
+          "stream_token_chunks": 128,
+          "tokens_predicted": 128,
+          "tokens_evaluated": 477,
+          "cache_n": 0,
+          "prompt_n": 477,
+          "prompt_total_tokens": 477,
+          "prefix_cache_hit_ratio": 0.0,
+          "decode_server_tok_per_s": 67.922,
+          "decode_client_tok_per_s": 67.923,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 477,
+            "prompt_ms": 74.945,
+            "prompt_per_token_ms": 0.1571174004192872,
+            "prompt_per_second": 6364.6674227767035,
+            "predicted_n": 128,
+            "predicted_ms": 1869.794,
+            "predicted_per_token_ms": 14.722787401574804,
+            "predicted_per_second": 67.9219208105278
+          },
+          "content_sha256": "1be2d509600e5d174e2328160a4aed81e251e0e1a9eddddd4cf0cc826b2b1b32",
+          "content_preview": " A fixed seed ensures that the same random number generator is used for each run, while temperature zero ensures that th"
+        },
+        "steady": [
+          {
+            "tail_id": "tail_2",
+            "ttft_ms": 29.292,
+            "wall_ms": 1984.128,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 473,
+            "cache_n": 452,
+            "prompt_n": 21,
+            "prompt_total_tokens": 473,
+            "prefix_cache_hit_ratio": 0.9556,
+            "decode_server_tok_per_s": 64.973,
+            "decode_client_tok_per_s": 64.972,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 21,
+              "prompt_ms": 27.197,
+              "prompt_per_token_ms": 1.295095238095238,
+              "prompt_per_second": 772.1439864690959,
+              "predicted_n": 128,
+              "predicted_ms": 1954.669,
+              "predicted_per_token_ms": 15.391094488188978,
+              "predicted_per_second": 64.97263731097183
+            },
+            "content_sha256": "a56777b5fff680573ae321458a306211e8276fa05d18ff05e1d1e573c1597ddf",
+            "content_preview": " The baseline should be a single file with a single command that runs on a single CPU. The command should not use any en"
+          },
+          {
+            "tail_id": "tail_3",
+            "ttft_ms": 27.959,
+            "wall_ms": 1879.095,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 472,
+            "cache_n": 452,
+            "prompt_n": 20,
+            "prompt_total_tokens": 472,
+            "prefix_cache_hit_ratio": 0.9576,
+            "decode_server_tok_per_s": 68.613,
+            "decode_client_tok_per_s": 68.611,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 20,
+              "prompt_ms": 25.82,
+              "prompt_per_token_ms": 1.291,
+              "prompt_per_second": 774.5933384972889,
+              "predicted_n": 128,
+              "predicted_ms": 1850.966,
+              "predicted_per_token_ms": 14.574535433070865,
+              "predicted_per_second": 68.61282162935463
+            },
+            "content_sha256": "c311448c51e71710a090d715a88722565df2ef01b5320e4062ba8a82aa1819da",
+            "content_preview": " To explain how prefix caching changes time to first token when many requests share a long system prompt, I will follow "
+          },
+          {
+            "tail_id": "tail_4",
+            "ttft_ms": 33.45,
+            "wall_ms": 1870.07,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 473,
+            "cache_n": 452,
+            "prompt_n": 21,
+            "prompt_total_tokens": 473,
+            "prefix_cache_hit_ratio": 0.9556,
+            "decode_server_tok_per_s": 69.154,
+            "decode_client_tok_per_s": 69.155,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 21,
+              "prompt_ms": 30.857,
+              "prompt_per_token_ms": 1.4693809523809525,
+              "prompt_per_second": 680.5587062903069,
+              "predicted_n": 128,
+              "predicted_ms": 1836.494,
+              "predicted_per_token_ms": 14.460582677165354,
+              "predicted_per_second": 69.1535066273018
+            },
+            "content_sha256": "dc053507cb143187f4255896264455d4eb82885a0083863447d07c4e69f3070f",
+            "content_preview": " 1. **Data Privacy Risks**: The shared workstation is used for benchmarking, which involves collecting and analyzing dat"
+          }
+        ]
+      },
+      "aggregates": {
+        "cold_ttft_ms": 77.102,
+        "cold_decode_server_tok_per_s": 67.922,
+        "cold_decode_client_tok_per_s": 67.923,
+        "cold_prefix_cache_hit_ratio": 0.0,
+        "steady_ttft_ms_mean": 30.234,
+        "steady_ttft_ms_median": 29.292,
+        "steady_ttft_ms_min": 27.959,
+        "steady_ttft_ms_max": 33.45,
+        "steady_decode_server_tok_per_s_mean": 67.58,
+        "steady_decode_server_tok_per_s_median": 68.613,
+        "steady_decode_client_tok_per_s_mean": 67.579,
+        "steady_prefix_cache_hit_ratio_mean": 0.9563,
+        "steady_prefix_cache_hit_ratio_values": [
+          0.9556,
+          0.9576,
+          0.9556
+        ],
+        "ttft_cold_over_steady_speedup": 2.55,
+        "steady_ttft_to_cold_ratio": 0.3921
+      },
+      "error": null
+    },
+    {
+      "id": "cpu-3b-q8_0",
+      "label": "Qwen2.5-3B-Instruct Q8_0 (CPU)",
+      "model_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-3b-instruct-q8_0.gguf",
+      "model_file": "qwen2.5-3b-instruct-q8_0.gguf",
+      "device": "cpu",
+      "n_gpu_layers": 0,
+      "threads": 8,
+      "status": "measured",
+      "skip_reason": null,
+      "port": 18081,
+      "cold_start_ms": 3436.551,
+      "peak_rss_kb": 4129912,
+      "peak_rss_mib": 4033.12,
+      "runs": {
+        "cold": {
+          "tail_id": "tail_1",
+          "ttft_ms": 347.841,
+          "wall_ms": 11115.262,
+          "stream_token_chunks": 128,
+          "tokens_predicted": 128,
+          "tokens_evaluated": 477,
+          "cache_n": 0,
+          "prompt_n": 477,
+          "prompt_total_tokens": 477,
+          "prefix_cache_hit_ratio": 0.0,
+          "decode_server_tok_per_s": 11.795,
+          "decode_client_tok_per_s": 11.795,
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 477,
+            "prompt_ms": 345.757,
+            "prompt_per_token_ms": 0.7248574423480084,
+            "prompt_per_second": 1379.5816136766573,
+            "predicted_n": 128,
+            "predicted_ms": 10767.226,
+            "predicted_per_token_ms": 84.78130708661418,
+            "predicted_per_second": 11.795052876200426
+          },
+          "content_sha256": "78a8e488f3be9cfe9d11c5f35f6a99df9f59cdb6b90023ac6b4212b8a5f173f5",
+          "content_preview": " Fixed seed and temperature zero ensure that the same inputs produce the same outputs, but hardware differences can stil"
+        },
+        "steady": [
+          {
+            "tail_id": "tail_2",
+            "ttft_ms": 157.359,
+            "wall_ms": 10825.154,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 473,
+            "cache_n": 452,
+            "prompt_n": 21,
+            "prompt_total_tokens": 473,
+            "prefix_cache_hit_ratio": 0.9556,
+            "decode_server_tok_per_s": 11.905,
+            "decode_client_tok_per_s": 11.905,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 21,
+              "prompt_ms": 155.032,
+              "prompt_per_token_ms": 7.382476190476191,
+              "prompt_per_second": 135.45590587749624,
+              "predicted_n": 128,
+              "predicted_ms": 10667.694,
+              "predicted_per_token_ms": 83.9975905511811,
+              "predicted_per_second": 11.905103389729778
+            },
+            "content_sha256": "df50704ab0bb49eb3852731b42f8c429ad0e22a750c6735e8ac0a64423e454ae",
+            "content_preview": " The metrics a local inference server baseline should always record are:\n\n1. Wall-clock latency: This measures the time "
+          },
+          {
+            "tail_id": "tail_3",
+            "ttft_ms": 126.597,
+            "wall_ms": 11110.095,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 472,
+            "cache_n": 452,
+            "prompt_n": 20,
+            "prompt_total_tokens": 472,
+            "prefix_cache_hit_ratio": 0.9576,
+            "decode_server_tok_per_s": 11.563,
+            "decode_client_tok_per_s": 11.563,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 20,
+              "prompt_ms": 124.574,
+              "prompt_per_token_ms": 6.2287,
+              "prompt_per_second": 160.54714466903206,
+              "predicted_n": 128,
+              "predicted_ms": 10983.347,
+              "predicted_per_token_ms": 86.4830472440945,
+              "predicted_per_second": 11.562959815436951
+            },
+            "content_sha256": "2f27bcc130fef3d0fbba51174bda0a9fe931db7a2b9b98aaae789697ffaee2eb",
+            "content_preview": " Prefix caching stores the first few tokens of a prompt to avoid re-parsing it. When many requests share a long system p"
+          },
+          {
+            "tail_id": "tail_4",
+            "ttft_ms": 151.243,
+            "wall_ms": 11055.079,
+            "stream_token_chunks": 128,
+            "tokens_predicted": 128,
+            "tokens_evaluated": 473,
+            "cache_n": 452,
+            "prompt_n": 21,
+            "prompt_total_tokens": 473,
+            "prefix_cache_hit_ratio": 0.9556,
+            "decode_server_tok_per_s": 11.648,
+            "decode_client_tok_per_s": 11.647,
+            "timings": {
+              "cache_n": 452,
+              "prompt_n": 21,
+              "prompt_ms": 149.147,
+              "prompt_per_token_ms": 7.102238095238095,
+              "prompt_per_second": 140.80068657096692,
+              "predicted_n": 128,
+              "predicted_ms": 10903.587,
+              "predicted_per_token_ms": 85.85501574803149,
+              "predicted_per_second": 11.647543143371076
+            },
+            "content_sha256": "9d347af6260bfe4adaeace1a26e4d4a32c685965e48b8d67437176b47f5d69fc",
+            "content_preview": " Operational risks of benchmarking on a shared workstation include:\n\n1. **Resource contention:** Other services running "
+          }
+        ]
+      },
+      "aggregates": {
+        "cold_ttft_ms": 347.841,
+        "cold_decode_server_tok_per_s": 11.795,
+        "cold_decode_client_tok_per_s": 11.795,
+        "cold_prefix_cache_hit_ratio": 0.0,
+        "steady_ttft_ms_mean": 145.066,
+        "steady_ttft_ms_median": 151.243,
+        "steady_ttft_ms_min": 126.597,
+        "steady_ttft_ms_max": 157.359,
+        "steady_decode_server_tok_per_s_mean": 11.705,
+        "steady_decode_server_tok_per_s_median": 11.648,
+        "steady_decode_client_tok_per_s_mean": 11.705,
+        "steady_prefix_cache_hit_ratio_mean": 0.9563,
+        "steady_prefix_cache_hit_ratio_values": [
+          0.9556,
+          0.9576,
+          0.9556
+        ],
+        "ttft_cold_over_steady_speedup": 2.4,
+        "steady_ttft_to_cold_ratio": 0.417
+      },
+      "error": null
+    },
+    {
+      "id": "gpu-14b-q4_k_m",
+      "label": "Qwen2.5-14B-Instruct Q4_K_M (GPU)",
+      "model_path": "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+      "model_file": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+      "device": "gpu",
+      "n_gpu_layers": 99,
+      "threads": 8,
+      "status": "skipped",
+      "skip_reason": "GPU VRAM occupied by existing process(es): pid=341837 process=/home/cmarin78/ComfyUI/.venv/bin/python3 used=120 MiB; skipped GPU run without disturbing them",
+      "port": null,
+      "cold_start_ms": null,
+      "peak_rss_kb": null,
+      "peak_rss_mib": null,
+      "runs": {
+        "cold": null,
+        "steady": []
+      },
+      "aggregates": null,
+      "error": null
+    }
+  ],
+  "summary": {
+    "configurations_total": 3,
+    "configurations_measured": [
+      "cpu-0.5b-q8_0",
+      "cpu-3b-q8_0"
+    ],
+    "configurations_skipped": [
+      {
+        "id": "gpu-14b-q4_k_m",
+        "reason": "GPU VRAM occupied by existing process(es): pid=341837 process=/home/cmarin78/ComfyUI/.venv/bin/python3 used=120 MiB; skipped GPU run without disturbing them"
+      }
+    ],
+    "configurations_error": []
+  }
+}

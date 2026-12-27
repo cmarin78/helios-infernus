@@ -14,8 +14,8 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** — Baseline (`llama.cpp`) | `feat/phase0-baseline` | `../helios-infer-phase0` | [`specs/PHASE_0_BASELINE.md`](../specs/PHASE_0_BASELINE.md) | [`prompts/PHASE_0_DEEPSEEK.md`](../prompts/PHASE_0_DEEPSEEK.md) | `DONE` (merged `566ed31`) |
 | **Phase 1** — GGUF + CPU `Q8_0`/`Q4_K` | `feat/phase1-cpu-core` | `../helios-infer-phase1` | [`specs/PHASE_1_CPU_CORE.md`](../specs/PHASE_1_CPU_CORE.md) | [`prompts/PHASE_1_DEEPSEEK.md`](../prompts/PHASE_1_DEEPSEEK.md) | `DONE` (merged `fd608be`) |
-| **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `READY_TO_DISPATCH` |
-| **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `QUEUED` (after Phase 2) |
+| **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `DONE` (merged `ef97d14`) |
+| **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `QUEUED` (after Phase 3) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
@@ -34,6 +34,15 @@
 - **Decode (`qwen2.5-0.5b-instruct-q8_0.gguf`, single-threaded):** `47.5–48.1 tok/s` (parity verified on 477-token Synap prompt).
 - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`33 passed, 0 failed`).
 
+## Verified Phase 2 KV Arena + Prefix Cache (`ef97d14`)
+
+- **Stripped binary:** **`563,352 B`** (~550 KiB, only `+30 KB` over Phase 1); still `0` Cargo deps and only `libc`/`libm`/`libgcc_s`.
+- **Zero-alloc decode:** `decode_forward_makes_zero_heap_allocations` verified `0` heap allocations over 8 decode steps.
+- **Prefix cache (4 tails, 452-token pinned prefix):** **`95.41%` token hit rate**, `f32` steady TTFT `590.6 ms` vs `11,595.2 ms` cold (**`19.6×`**), `q8_0` `637.6 ms` vs `12,100.3 ms` (**`19.0×`**).
+- **Arena KV compression:** `f32` `100.66 MB` vs `Q8_0` `26.74 MB` (**`3.76×`** smaller).
+- **Exact parity:** `0.000000` max logit drift cached vs cold within each format (`f32`, `f16`, `q8_0`).
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`51 passed, 0 failed`).
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_2_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase2` (bounded Arena KV-cache with `Q8_0`/`f16`/`f32` + byte-identical Prefix Cache).
+Dispatch `prompts/PHASE_3_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase3` (opt-in Vulkan compute backend via `dlopen`, zero C link). Note: check whether GPU VRAM is free before running the `7B`/`14B` RTX 4060 Ti benchmark against `llama-server`.

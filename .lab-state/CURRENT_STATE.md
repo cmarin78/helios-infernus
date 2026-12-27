@@ -17,7 +17,7 @@
 | **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `DONE` (merged `ef97d14`) |
 | **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `DONE` (merged `66236b1`) |
 | **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `DONE` (merged `93fad6b`) |
-| **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -62,6 +62,17 @@
 - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`62 passed, 0 failed`).
 - **Next perf lever after Phase 4:** Vulkan shader bandwidth tuning (`Q4_K`/`Q6_K`) + batched prefill matmul to close the gap against `llama.cpp` CUDA (`~38 tok/s` on 14B).
 
+## Verified Phase 4 Speculative + WFQ (`c7cd2ec`)
+
+- **Stripped binary:** **`948,400 B`** (~926 KiB — **still `< 1 MB`**), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`75 passed, 0 failed`).
+- **Greedy exact equivalence:** identical SHA-256 output across solo, `k=4`, and `k=6` on `P1`/`P2`/`P3`.
+- **CPU `7B Q4_K_M` solo → Speculative (`0.5B` Vulkan draft + batched AVX2 verify):**
+  - `P1` (`The capital of France is`): `1.945 → 16.366 tok/s` (**`8.4×`**, `gamma=0.80`)
+  - `P2` (`fn fibonacci`): `1.963 → 13.498 tok/s` (**`6.9×`**, `gamma=0.60`)
+  - `P3` (`tail_2 reasoning`): `1.907 → 9.192 tok/s` (**`4.8×`**, `gamma=0.42`)
+- **Known gap (next frontier):** Vulkan shaders currently only run single-token `matvec` (no batched verify / batched prefill yet), so GPU speculative falls back to sequential early-stop instead of beating solo GPU (`16.44 tok/s` on `7B`).
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_4_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase4` (speculative Draft/Verify `0.5B -> 7B/14B` + in-process WFQ `ThroughputDispatcher`).
+Design & execute **Phase 5 (Vulkan Batched Matmul + `Q4_K`/`Q6_K` Bandwidth Tuning)** so prefill TTFT drops from seconds to tens of milliseconds and speculative verify runs batched on RTX 4060 Ti (target: surpass `llama.cpp` CUDA `~38 tok/s` on `14B Q4_K_M`).

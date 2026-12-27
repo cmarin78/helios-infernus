@@ -5,6 +5,7 @@
 
 use crate::error::InferError;
 use crate::gguf::{Gguf, TensorInfo};
+use crate::kv_arena::KvArena;
 use crate::quant::{dequantize_row, Kernel, QuantType};
 
 /// Model hyperparameters read from GGUF metadata.
@@ -145,58 +146,6 @@ pub struct Model {
     pub rope_inv_freq: Vec<f32>,
     /// CPU kernels selected for this machine.
     pub kernel: Kernel,
-}
-
-/// Per-sequence key/value cache sized to the requested capacity.
-pub struct KvCache {
-    /// Token capacity.
-    pub capacity: usize,
-    /// Number of layers.
-    pub n_layers: usize,
-    /// Key/value dimension.
-    pub kv_dim: usize,
-    keys: Vec<f32>,
-    values: Vec<f32>,
-}
-
-impl KvCache {
-    /// Allocate a KV cache for `capacity` tokens.
-    pub fn new(config: &ModelConfig, capacity: usize) -> Result<Self, InferError> {
-        if capacity == 0 {
-            return Err(InferError::InvalidConfig(
-                "KV cache capacity must be positive".to_string(),
-            ));
-        }
-        if capacity > config.context_length {
-            return Err(InferError::InvalidConfig(format!(
-                "KV cache capacity {capacity} exceeds model context_length {}",
-                config.context_length
-            )));
-        }
-        let per_layer = capacity
-            .checked_mul(config.kv_dim)
-            .ok_or(InferError::Overflow("KV cache layer size"))?;
-        let total = config
-            .n_layers
-            .checked_mul(per_layer)
-            .ok_or(InferError::Overflow("KV cache total size"))?;
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(total)
-            .map_err(|_| InferError::InvalidConfig("cannot allocate KV cache".to_string()))?;
-        keys.resize(total, 0.0_f32);
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(total)
-            .map_err(|_| InferError::InvalidConfig("cannot allocate KV cache".to_string()))?;
-        values.resize(total, 0.0_f32);
-        Ok(Self {
-            capacity,
-            n_layers: config.n_layers,
-            kv_dim: config.kv_dim,
-            keys,
-            values,
-        })
-    }
 }
 
 /// Reusable `f32` scratch buffers for one sequence (no per-token allocations).
@@ -591,43 +540,40 @@ impl Model {
             .matvec(tensor.ty, tensor.rows, tensor.cols, weights, x, y)
     }
 
-    /// Run one token at position `pos`, writing logits into `scratch.logits`.
+    /// Run one token at logical position `pos`, writing logits into `scratch.logits`.
+    ///
+    /// `token_pages` maps each logical sequence position to a physical page in
+    /// `arena`; positions `0..=pos` must be present and populated.
     pub fn forward(
         &self,
         bytes: &[u8],
-        cache: &mut KvCache,
+        arena: &mut KvArena,
+        token_pages: &[u32],
         scratch: &mut ForwardScratch,
         token: u32,
         pos: usize,
     ) -> Result<(), InferError> {
         let config = &self.config;
-        if pos >= cache.capacity {
+        if arena.n_layers() != config.n_layers || arena.kv_dim() != config.kv_dim {
+            return Err(InferError::InvalidConfig(
+                "KV arena shape does not match the model".to_string(),
+            ));
+        }
+        if pos >= arena.capacity() {
             return Err(InferError::InvalidConfig(format!(
-                "position {pos} exceeds KV cache capacity {}",
-                cache.capacity
+                "position {pos} exceeds KV arena capacity {}",
+                arena.capacity()
             )));
         }
-        if cache.n_layers != config.n_layers || cache.kv_dim != config.kv_dim {
-            return Err(InferError::InvalidConfig(
-                "KV cache shape does not match the model".to_string(),
-            ));
+        if token_pages.len() <= pos {
+            return Err(InferError::InvalidConfig(format!(
+                "position {pos} has no KV page mapping (sequence has {} pages)",
+                token_pages.len()
+            )));
         }
-        let layer_stride = cache
-            .capacity
-            .checked_mul(cache.kv_dim)
-            .ok_or(InferError::Overflow("KV cache stride"))?;
-        let expected_cache = config
-            .n_layers
-            .checked_mul(layer_stride)
-            .ok_or(InferError::Overflow("KV cache size"))?;
-        if cache.keys.len() != expected_cache || cache.values.len() != expected_cache {
+        if !scratch.matches(config, arena.capacity()) {
             return Err(InferError::InvalidConfig(
-                "KV cache buffers do not match the model".to_string(),
-            ));
-        }
-        if !scratch.matches(config, cache.capacity) {
-            return Err(InferError::InvalidConfig(
-                "scratch buffers do not match the model or cache capacity".to_string(),
+                "scratch buffers do not match the model or KV arena capacity".to_string(),
             ));
         }
         let token_index = token as usize;
@@ -719,48 +665,23 @@ impl Model {
                 apply_rope(head, &scratch.cos, &scratch.sin)?;
             }
 
-            // Store the new key/value in the cache.
-            let slot_start = layer_idx
-                .checked_mul(layer_stride)
-                .and_then(|base| base.checked_add(pos.checked_mul(config.kv_dim)?))
-                .ok_or(InferError::Overflow("KV cache slot offset"))?;
-            let slot_end = slot_start
-                .checked_add(config.kv_dim)
-                .ok_or(InferError::Overflow("KV cache slot end"))?;
-            let k_slot = cache.keys.get_mut(slot_start..slot_end).ok_or_else(|| {
-                InferError::InvalidConfig("KV cache key slot out of bounds".to_string())
-            })?;
-            k_slot.copy_from_slice(&scratch.k);
-            let v_slot = cache.values.get_mut(slot_start..slot_end).ok_or_else(|| {
-                InferError::InvalidConfig("KV cache value slot out of bounds".to_string())
-            })?;
-            v_slot.copy_from_slice(&scratch.v);
+            // Store the new key/value in the arena page mapped to `pos`.
+            let page = token_pages[pos];
+            arena.write_kv(page, layer_idx, &scratch.k, &scratch.v)?;
 
-            // Multi-head attention with grouped KV heads.
-            let layer_base = layer_idx * layer_stride;
-            let kv_stride = config.kv_dim;
+            // Multi-head attention with grouped KV heads over logical pages.
             for (head_idx, qh) in scratch.q.chunks_exact(d).enumerate() {
                 let kv_head = head_idx / group;
                 let kv_offset = kv_head * d;
-                for t in 0..=pos {
-                    let k_base = layer_base + t * kv_stride + kv_offset;
-                    let k_vec = &cache.keys[k_base..k_base + d];
-                    let mut dot = 0.0_f32;
-                    for (qv, kv) in qh.iter().zip(k_vec.iter()) {
-                        dot += *qv * *kv;
-                    }
-                    scratch.scores[t] = dot * scale;
+                for (t, &key_page) in token_pages.iter().take(pos + 1).enumerate() {
+                    scratch.scores[t] = arena.key_dot(key_page, layer_idx, kv_offset, qh, scale)?;
                 }
                 softmax_in_place(&mut scratch.scores[..=pos])?;
                 let out_head = &mut scratch.attn_out[head_idx * d..(head_idx + 1) * d];
                 out_head.fill(0.0_f32);
-                for t in 0..=pos {
+                for (t, &value_page) in token_pages.iter().take(pos + 1).enumerate() {
                     let weight = scratch.scores[t];
-                    let v_base = layer_base + t * kv_stride + kv_offset;
-                    let v_vec = &cache.values[v_base..v_base + d];
-                    for (ov, vv) in out_head.iter_mut().zip(v_vec.iter()) {
-                        *ov += weight * *vv;
-                    }
+                    arena.value_axpy(value_page, layer_idx, kv_offset, weight, out_head)?;
                 }
             }
 

@@ -2,34 +2,38 @@
 //
 // Weight layout uploaded to the device: GGUF Q6_K super-blocks repacked to a
 // word-aligned 212 bytes / 53 u32 words per 256-element block:
-//   bytes   0..128 : ql (low 4 bits of each 6-bit quant)
-//   bytes 128..192 : qh (high 2 bits of each 6-bit quant)
-//   bytes 192..208 : 16 signed 8-bit scales
-//   bytes 208..210 : f16 super-block scale d (low half of word 52)
+//   words  0..31 : ql (low 4 bits of each 6-bit quant)
+//   words 32..47 : qh (high 2 bits of each 6-bit quant)
+//   words 48..51 : 16 signed 8-bit scales
+//   word  52     : f16 super-block scale d (low half)
 //
-// Thread mapping: one 64-invocation workgroup computes 8 rows; 8 lanes cooperate
-// on each row (lane `l` processes super-blocks `l, l+8, ...`), then the 8 partial
-// sums are reduced in shared memory. The host launches `ceil(rows / 8)`
-// workgroups.
+// Thread mapping (tuned for coalesced bandwidth): one 256-invocation workgroup
+// computes 8 rows, one 32-lane warp per row. Half of the warp (16 lanes) handles
+// one 256-element block; the other half handles the next block in the same
+// iteration (2 blocks per warp iteration). Within a 16-lane group, lane
+// `hf = task >> 3` selects the 128-element half and `w = task & 7` the 4
+// consecutive `l` indices; each lane loads one ql word, one ql+32 word and one
+// qh word, decodes 16 weights (4 vec4 groups), and accumulates vec4 activation
+// dots. The 32 lane partials are reduced with a shared-memory tree.
 //
 // Bindings:
 //   0 weights  (u32 words)
-//   1 x        (f32[cols])
+//   1 x        (f32[cols] viewed as vec4)
 //   2 y        (f32[rows])
 //   3 bias     (f32[rows], only read when flags & 1)
 //   4 residual (f32[rows], only read when flags & 2)
 //
 // Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
 //
-// The embedded `q6_k_matvec.spv` is the assembled SPIR-V equivalent of this shader
-// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// The embedded `q6_k_matvec.spv` is the compiled SPIR-V equivalent of this shader
+// (compiled with `glslangValidator -V --target-env vulkan1.0` and verified with
 // `spirv-val --target-env vulkan1.0`).
 #version 450
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
-layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
@@ -41,60 +45,101 @@ layout(push_constant) uniform Params {
     uint pad;
 } p;
 
-shared float partial[64];
+shared float partial[256];
 
-uint byte_at(uint base_word, uint byte_index) {
-    uint w = words[base_word + (byte_index >> 2u)];
-    return (w >> ((byte_index & 3u) * 8u)) & 0xffu;
+float signed_byte(uint b) {
+    return float(int(b) - int((b & 128u) << 1u));
 }
 
-float signed_byte(uint base_word, uint byte_index) {
-    uint b = byte_at(base_word, byte_index);
-    uint mag = (b & 128u) << 1u;
-    return float(int(b) - int(mag));
+float q6_val(uint ql_bits, uint qh_bits) {
+    return float(int(ql_bits | qh_bits)) - 32.0;
+}
+
+vec4 decode_q1(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val(ql & 15u, (qh & 3u) << 4u);
+    r.y = q6_val((ql >> 8u) & 15u, ((qh >> 8u) & 3u) << 4u);
+    r.z = q6_val((ql >> 16u) & 15u, ((qh >> 16u) & 3u) << 4u);
+    r.w = q6_val((ql >> 24u) & 15u, ((qh >> 24u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q2(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val(ql & 15u, ((qh >> 2u) & 3u) << 4u);
+    r.y = q6_val((ql >> 8u) & 15u, ((qh >> 10u) & 3u) << 4u);
+    r.z = q6_val((ql >> 16u) & 15u, ((qh >> 18u) & 3u) << 4u);
+    r.w = q6_val((ql >> 24u) & 15u, ((qh >> 26u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q3(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val((ql >> 4u) & 15u, ((qh >> 4u) & 3u) << 4u);
+    r.y = q6_val((ql >> 12u) & 15u, ((qh >> 12u) & 3u) << 4u);
+    r.z = q6_val((ql >> 20u) & 15u, ((qh >> 20u) & 3u) << 4u);
+    r.w = q6_val((ql >> 28u) & 15u, ((qh >> 28u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q4(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val((ql >> 4u) & 15u, ((qh >> 6u) & 3u) << 4u);
+    r.y = q6_val((ql >> 12u) & 15u, ((qh >> 14u) & 3u) << 4u);
+    r.z = q6_val((ql >> 20u) & 15u, ((qh >> 22u) & 3u) << 4u);
+    r.w = q6_val((ql >> 28u) & 15u, ((qh >> 30u) & 3u) << 4u);
+    return r;
 }
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    uint row = gid / 8u;
-    uint lane = gid % 8u;
-    uint lid = gid % 64u;
-    float sum = 0.0;
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
+    uint lane = lid & 31u;
+    float acc = 0.0;
     if (row < p.rows) {
-        uint blocks = p.cols / 256u;
+        uint blocks = p.cols >> 8u;
         uint row_base = row * blocks * 53u;
-        for (uint b = lane; b < blocks; b += 8u) {
-            uint base = row_base + b * 53u;
-            uint xbase = b * 256u;
-            float d = unpackHalf2x16(words[base + 52u]).x;
-            float block_acc = 0.0;
-            for (uint idx = 0u; idx < 64u; ++idx) {
-                uint half = idx >> 5u;
-                uint l = idx & 31u;
-                uint is = l >> 4u;
-                uint ql_byte0 = (half << 6u) + l;
-                uint ql0 = byte_at(base, ql_byte0);
-                uint ql1 = byte_at(base, ql_byte0 + 32u);
-                uint qh = byte_at(base, 128u + (half << 5u) + l);
-                float q1 = float((ql0 & 0x0fu) | ((qh & 0x03u) << 4u)) - 32.0;
-                float q2 = float((ql1 & 0x0fu) | (((qh >> 2u) & 0x03u) << 4u)) - 32.0;
-                float q3 = float((ql0 >> 4u) | (((qh >> 4u) & 0x03u) << 4u)) - 32.0;
-                float q4 = float((ql1 >> 4u) | (((qh >> 6u) & 0x03u) << 4u)) - 32.0;
-                uint sc = 192u + (half << 3u) + is;
-                float s1 = signed_byte(base, sc);
-                float s2 = signed_byte(base, sc + 2u);
-                float s3 = signed_byte(base, sc + 4u);
-                float s4 = signed_byte(base, sc + 6u);
-                uint xb = xbase + (half << 7u) + l;
-                block_acc += s1 * q1 * x[xb]
-                           + s2 * q2 * x[xb + 32u]
-                           + s3 * q3 * x[xb + 64u]
-                           + s4 * q4 * x[xb + 96u];
+        uint sub = lane >> 4u;
+        uint task = lane & 15u;
+        uint hf = task >> 3u;
+        uint w = task & 7u;
+        for (uint b0 = 0u; b0 < blocks; b0 += 2u) {
+            uint b = b0 + sub;
+            if (b < blocks) {
+                uint base = row_base + b * 53u;
+                float d = unpackHalf2x16(words[base + 52u]).x;
+                uint ql0w = words[base + hf * 16u + w];
+                uint ql1w = words[base + hf * 16u + 8u + w];
+                uint qhw = words[base + 32u + hf * 8u + w];
+                uint sh = (w >> 2u) * 8u;
+                uint sw_lo = words[base + 48u + hf * 2u];
+                uint sw_hi = words[base + 48u + hf * 2u + 1u];
+                float ds1 = d * signed_byte((sw_lo >> sh) & 0xffu);
+                float ds2 = d * signed_byte((sw_lo >> (sh + 16u)) & 0xffu);
+                float ds3 = d * signed_byte((sw_hi >> sh) & 0xffu);
+                float ds4 = d * signed_byte((sw_hi >> (sh + 16u)) & 0xffu);
+                vec4 w1 = decode_q1(ql0w, qhw) * ds1;
+                vec4 w2 = decode_q2(ql1w, qhw) * ds2;
+                vec4 w3 = decode_q3(ql0w, qhw) * ds3;
+                vec4 w4 = decode_q4(ql1w, qhw) * ds4;
+                uint xbase4 = b * 64u + hf * 32u + w;
+                vec4 x1 = x4[xbase4];
+                vec4 x2 = x4[xbase4 + 8u];
+                vec4 x3 = x4[xbase4 + 16u];
+                vec4 x4v = x4[xbase4 + 24u];
+                acc += dot(w1, x1) + dot(w2, x2) + dot(w3, x3) + dot(w4, x4v);
             }
-            sum += d * block_acc;
         }
     }
-    partial[lid] = sum;
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) {
+        partial[lid] += partial[lid + 16u];
+    }
+    barrier();
+    if (lane < 8u) {
+        partial[lid] += partial[lid + 8u];
+    }
     barrier();
     if (lane < 4u) {
         partial[lid] += partial[lid + 4u];
@@ -107,15 +152,14 @@ void main() {
     if (lane < 1u) {
         partial[lid] += partial[lid + 1u];
     }
-    barrier();
-    if (row < p.rows && lane == 0u) {
-        float acc = partial[lid];
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
         if ((p.flags & 1u) != 0u) {
-            acc += bias[row];
+            out_acc += bias[row];
         }
         if ((p.flags & 2u) != 0u) {
-            acc += residual[row];
+            out_acc += residual[row];
         }
-        y[row] = acc;
+        y[row] = out_acc;
     }
 }

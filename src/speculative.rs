@@ -307,26 +307,24 @@ impl Engine {
             }
         };
         let prefill_result = (|| -> Result<(), InferError> {
-            for (pos, &token) in prompt_ids.iter().enumerate().skip(reused_main) {
-                self.model.forward(
-                    bytes,
-                    main_arena,
-                    main_prefix.active_pages(),
-                    main_scratch,
-                    token,
-                    pos,
-                )?;
-            }
-            for (pos, &token) in prompt_ids.iter().enumerate().skip(reused_draft) {
-                draft.model.forward(
-                    draft_bytes,
-                    draft_arena,
-                    draft_prefix.active_pages(),
-                    draft_scratch,
-                    token,
-                    pos,
-                )?;
-            }
+            crate::prefill_sequence(
+                self,
+                bytes,
+                main_arena,
+                main_prefix,
+                main_scratch,
+                &prompt_ids,
+                reused_main,
+            )?;
+            crate::prefill_sequence(
+                draft,
+                draft_bytes,
+                draft_arena,
+                draft_prefix,
+                draft_scratch,
+                &prompt_ids,
+                reused_draft,
+            )?;
             Ok(())
         })();
         if let Err(error) = prefill_result {
@@ -450,7 +448,11 @@ impl Engine {
                 }
                 verify_inputs.extend_from_slice(&drafts);
                 let input_count = verify_inputs.len();
-                let sequential = use_gpu_main || input_count <= 1;
+                // Full GPU offload verifies the whole burst in one batched
+                // GPU pass; partially offloaded GPUs keep the token-wise
+                // early-stop path.
+                let gpu_batch = use_gpu_main && self.model.gpu_batch_capable();
+                let sequential = (use_gpu_main && !gpu_batch) || input_count <= 1;
                 let sequential_greedy = sequential && params.temperature == 0.0;
                 let verify_start = Instant::now();
 

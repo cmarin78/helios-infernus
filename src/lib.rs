@@ -29,7 +29,7 @@ pub use vulkan::{DeviceMode, GpuLayers, DEFAULT_VRAM_BUDGET_BYTES};
 use crate::gguf::Gguf;
 use crate::kv_arena::KvArena;
 use crate::mmap::Mmap;
-use crate::model::{ForwardScratch, Model};
+use crate::model::{BatchScratch, ForwardScratch, Model, MAX_BATCH_TOKENS};
 use crate::sampler::{sample_token, SeedRng};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -221,13 +221,7 @@ impl Engine {
             scratch,
         } = &mut *runtime;
         prefix.begin_pin(token_count)?;
-        let forward_result = (|| -> Result<(), InferError> {
-            for (pos, &token) in tokens.iter().enumerate() {
-                self.model
-                    .forward(bytes, arena, prefix.active_pages(), scratch, token, pos)?;
-            }
-            Ok(())
-        })();
+        let forward_result = prefill_sequence(self, bytes, arena, prefix, scratch, &tokens, 0);
         if let Err(error) = forward_result {
             prefix.release_active();
             return Err(error);
@@ -355,20 +349,14 @@ impl Engine {
 
         let prefill_start = Instant::now();
         let reused = prefix.begin_sequence(&prompt_ids, needed_len)?;
-        let mut pos = reused;
-        let prefill_result = (|| -> Result<(), InferError> {
-            for &token in &prompt_ids[reused..] {
-                self.model
-                    .forward(bytes, arena, prefix.active_pages(), scratch, token, pos)?;
-                pos += 1;
-            }
-            Ok(())
-        })();
+        let prefill_result =
+            prefill_sequence(self, bytes, arena, prefix, scratch, &prompt_ids, reused);
         if let Err(error) = prefill_result {
             prefix.release_active();
             return Err(error);
         }
         let prefill = prefill_start.elapsed();
+        let mut pos = prompt_ids.len();
 
         let decode_start = Instant::now();
         let decode_result = (|| -> Result<(Vec<u32>, String), InferError> {
@@ -426,6 +414,61 @@ impl Engine {
             spec: None,
         })
     }
+}
+
+/// Evaluate `tokens[reused..]` into the KV cache and leave the last token's
+/// logits in `scratch.logits`.
+///
+/// Fully offloaded Vulkan models run the remaining prompt in batches of up to
+/// `MAX_BATCH_TOKENS` through the persistent batched GPU path (output
+/// projection only for the last token); CPU and partially offloaded engines
+/// keep the token-by-token path unchanged.
+pub(crate) fn prefill_sequence(
+    engine: &Engine,
+    bytes: &[u8],
+    arena: &mut KvArena,
+    prefix: &PrefixCache,
+    scratch: &mut ForwardScratch,
+    tokens: &[u32],
+    reused: usize,
+) -> Result<(), InferError> {
+    if reused >= tokens.len() {
+        return Ok(());
+    }
+    let remaining = &tokens[reused..];
+    if !engine.model.gpu_batch_capable() {
+        for (offset, &token) in remaining.iter().enumerate() {
+            engine.model.forward(
+                bytes,
+                arena,
+                prefix.active_pages(),
+                scratch,
+                token,
+                reused + offset,
+            )?;
+        }
+        return Ok(());
+    }
+    let chunk_cap = remaining.len().min(MAX_BATCH_TOKENS);
+    let mut batch_scratch = BatchScratch::new(engine.config(), arena.capacity(), chunk_cap)?;
+    let total_chunks = remaining.len().div_ceil(MAX_BATCH_TOKENS);
+    for (chunk_index, chunk) in remaining.chunks(MAX_BATCH_TOKENS).enumerate() {
+        let start_pos = reused + chunk_index * MAX_BATCH_TOKENS;
+        engine.model.forward_batch_inner(
+            bytes,
+            arena,
+            prefix.active_pages(),
+            &mut batch_scratch,
+            chunk,
+            start_pos,
+            chunk.len() - 1,
+        )?;
+        if chunk_index + 1 == total_chunks {
+            let last_row = batch_scratch.logits_row(chunk.len() - 1)?;
+            scratch.logits.copy_from_slice(last_row);
+        }
+    }
+    Ok(())
 }
 
 /// Generation parameters.
@@ -1048,6 +1091,137 @@ mod tests {
             "GPU cached vs cold logit drift {drift} exceeds 1e-3"
         );
         drop(guard);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn vulkan_batched_forward_matches_cpu_reference() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !std::path::Path::new(REAL_MODEL).exists() || !vulkan_compute_available() {
+            return;
+        }
+        let options = EngineOptions {
+            ctx_limit: 128,
+            kv_quant: KvQuant::F32,
+            device: DeviceMode::Cpu,
+            ..EngineOptions::default()
+        };
+        let cpu = Engine::open_with_options(REAL_MODEL, options).expect("open CPU reference");
+        let gpu = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                device: DeviceMode::Vulkan,
+                ..options
+            },
+        )
+        .expect("open Vulkan engine");
+        assert!(gpu.model().gpu_batch_capable());
+        let prompt = "The capital of France is";
+        let prompt_ids = cpu.tokenize(prompt).expect("tokenize");
+        let drafts: Vec<u32> = (0..16).map(|i| prompt_ids[i % prompt_ids.len()]).collect();
+        let start_pos = prompt_ids.len();
+        let needed_len = start_pos + drafts.len();
+
+        let mut cpu_runtime = cpu.runtime.borrow_mut();
+        let crate::Runtime {
+            arena: cpu_arena,
+            prefix: cpu_prefix,
+            scratch: cpu_scratch,
+        } = &mut *cpu_runtime;
+        let reused = cpu_prefix
+            .begin_sequence(&prompt_ids, needed_len)
+            .expect("CPU begin");
+        for (pos, &token) in prompt_ids.iter().enumerate().skip(reused) {
+            cpu.model
+                .forward(
+                    cpu.mmap.as_slice(),
+                    cpu_arena,
+                    cpu_prefix.active_pages(),
+                    cpu_scratch,
+                    token,
+                    pos,
+                )
+                .expect("CPU prefill");
+        }
+        let mut cpu_logits: Vec<Vec<f32>> = Vec::with_capacity(drafts.len());
+        for (offset, &token) in drafts.iter().enumerate() {
+            cpu.model
+                .forward(
+                    cpu.mmap.as_slice(),
+                    cpu_arena,
+                    cpu_prefix.active_pages(),
+                    cpu_scratch,
+                    token,
+                    start_pos + offset,
+                )
+                .expect("CPU token");
+            cpu_logits.push(cpu.model.logits(cpu_scratch).to_vec());
+        }
+        cpu_prefix.release_active();
+        drop(cpu_runtime);
+
+        let mut gpu_runtime = gpu.runtime.borrow_mut();
+        let crate::Runtime {
+            arena: gpu_arena,
+            prefix: gpu_prefix,
+            scratch: gpu_scratch,
+        } = &mut *gpu_runtime;
+        let reused = gpu_prefix
+            .begin_sequence(&prompt_ids, needed_len)
+            .expect("GPU begin");
+        for (pos, &token) in prompt_ids.iter().enumerate().skip(reused) {
+            gpu.model
+                .forward(
+                    gpu.mmap.as_slice(),
+                    gpu_arena,
+                    gpu_prefix.active_pages(),
+                    gpu_scratch,
+                    token,
+                    pos,
+                )
+                .expect("GPU prefill");
+        }
+        let mut batch_scratch =
+            BatchScratch::new(&gpu.config(), gpu_arena.capacity(), drafts.len())
+                .expect("batch scratch");
+        gpu.model
+            .forward_batch(
+                gpu.mmap.as_slice(),
+                gpu_arena,
+                gpu_prefix.active_pages(),
+                &mut batch_scratch,
+                &drafts,
+                start_pos,
+            )
+            .expect("GPU batched forward");
+        let mut max_diff = 0.0_f32;
+        for (offset, reference) in cpu_logits.iter().enumerate() {
+            let actual = batch_scratch.logits_row(offset).expect("logits row");
+            let row_diff = max_abs_diff(actual, reference);
+            let arg_b = actual
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).expect("finite logits"))
+                .map(|(index, _)| index);
+            let arg_r = reference
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).expect("finite logits"))
+                .map(|(index, _)| index);
+            assert_eq!(
+                arg_b, arg_r,
+                "GPU batch vs CPU argmax differs at token {offset}"
+            );
+            max_diff = max_diff.max(row_diff);
+        }
+        println!("vulkan_batched_vs_cpu_max_abs_logit_diff: {max_diff:.6}");
+        assert!(
+            max_diff < 5e-2,
+            "GPU batched vs CPU max abs logit diff {max_diff} exceeds 5e-2"
+        );
+        gpu_prefix.release_active();
     }
 
     #[cfg(not(debug_assertions))]

@@ -18,6 +18,7 @@
 | **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `DONE` (merged `66236b1`) |
 | **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `DONE` (merged `93fad6b`) |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
+| **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 

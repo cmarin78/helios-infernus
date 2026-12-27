@@ -1,0 +1,96 @@
+// Q8_0 quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
+//
+// Weight layout uploaded to the device (36 bytes / 9 u32 words per 32-element block):
+//   word 0      : f32 block scale (converted from the GGUF f16 scale on upload)
+//   words 1..8  : 32 signed 8-bit quants, little-endian byte order
+//
+// Thread mapping: one 64-invocation workgroup computes 4 rows; 16 lanes
+// cooperate on each row (lane `l` processes blocks `l, l+16, ...`), then the 16
+// partial sums are reduced in shared memory. The host launches
+// `ceil(rows / 4)` workgroups.
+//
+// Bindings:
+//   0 weights  (u32 words)
+//   1 x        (f32[cols])
+//   2 y        (f32[rows])
+//   3 bias     (f32[rows], only read when flags & 1)
+//   4 residual (f32[rows], only read when flags & 2)
+//
+// Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
+//
+// The embedded `q8_0_matvec.spv` is the assembled SPIR-V equivalent of this shader
+// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint flags;
+    uint pad;
+} p;
+
+shared float partial[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint row = gid / 16u;
+    uint lane = gid % 16u;
+    uint lid = gid % 64u;
+    float sum = 0.0;
+    if (row < p.rows) {
+        uint blocks = p.cols / 32u;
+        uint row_base = row * blocks * 9u;
+        for (uint b = lane; b < blocks; b += 16u) {
+            uint base = row_base + b * 9u;
+            float d = uintBitsToFloat(words[base]);
+            uint xbase = b * 32u;
+            float bsum = 0.0;
+            for (uint k = 0u; k < 8u; ++k) {
+                uint qw = words[base + 1u + k];
+                for (uint m = 0u; m < 4u; ++m) {
+                    uint qb = (qw >> (m * 8u)) & 0xffu;
+                    int q = int((qb ^ 128u) - 128u);
+                    bsum += d * float(q) * x[xbase + k * 4u + m];
+                }
+            }
+            sum += bsum;
+        }
+    }
+    partial[lid] = sum;
+    barrier();
+    if (lane < 8u) {
+        partial[lid] += partial[lid + 8u];
+    }
+    barrier();
+    if (lane < 4u) {
+        partial[lid] += partial[lid + 4u];
+    }
+    barrier();
+    if (lane < 2u) {
+        partial[lid] += partial[lid + 2u];
+    }
+    barrier();
+    if (lane < 1u) {
+        partial[lid] += partial[lid + 1u];
+    }
+    barrier();
+    if (row < p.rows && lane == 0u) {
+        float acc = partial[lid];
+        if ((p.flags & 1u) != 0u) {
+            acc += bias[row];
+        }
+        if ((p.flags & 2u) != 0u) {
+            acc += residual[row];
+        }
+        y[row] = acc;
+    }
+}

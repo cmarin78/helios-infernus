@@ -13,12 +13,14 @@ pub mod prefix_cache;
 pub mod quant;
 pub mod sampler;
 pub mod tokenizer;
+pub mod vulkan;
 
 pub use error::InferError;
 pub use kv_arena::{KvQuant, DEFAULT_CTX_LIMIT, MAX_CTX_LIMIT};
 pub use model::ModelConfig;
 pub use prefix_cache::{CacheStats, PrefixCache};
 pub use tokenizer::Tokenizer;
+pub use vulkan::{DeviceMode, GpuLayers, DEFAULT_VRAM_BUDGET_BYTES};
 
 use crate::gguf::Gguf;
 use crate::kv_arena::KvArena;
@@ -28,6 +30,9 @@ use crate::sampler::{sample_token, SeedRng};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Summary printed by `helios-infer info`.
 #[derive(Debug, Clone)]
@@ -77,13 +82,19 @@ struct Runtime {
     scratch: ForwardScratch,
 }
 
-/// Options controlling the bounded KV arena and prefix cache.
+/// Options controlling the bounded KV arena, prefix cache and compute backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineOptions {
     /// Token capacity of the pre-allocated KV arena (`1..=32768`).
     pub ctx_limit: usize,
     /// KV storage format (`f32`, `f16` or `Q8_0`).
     pub kv_quant: KvQuant,
+    /// Compute backend selector (`cpu`, `vulkan` or `auto`).
+    pub device: DeviceMode,
+    /// Number of transformer layers offloaded to Vulkan.
+    pub gpu_layers: GpuLayers,
+    /// Soft VRAM budget enforced by the Vulkan backend.
+    pub vram_budget_bytes: u64,
 }
 
 impl Default for EngineOptions {
@@ -91,6 +102,9 @@ impl Default for EngineOptions {
         Self {
             ctx_limit: DEFAULT_CTX_LIMIT,
             kv_quant: KvQuant::default(),
+            device: DeviceMode::Cpu,
+            gpu_layers: GpuLayers::Auto,
+            vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
         }
     }
 }
@@ -103,6 +117,7 @@ pub struct Engine {
     model: Model,
     tokenizer: Tokenizer,
     runtime: RefCell<Runtime>,
+    backend_note: Option<String>,
 }
 
 impl Engine {
@@ -118,10 +133,35 @@ impl Engine {
         let mmap = Mmap::open(path)?;
         let mut gguf = Gguf::parse(mmap.as_slice())?;
         let tokenizer = Tokenizer::from_gguf(&mut gguf)?;
-        let model = Model::from_gguf(&gguf, mmap.as_slice())?;
+        let mut model = Model::from_gguf(&gguf, mmap.as_slice())?;
         let arena = KvArena::new(&model.config, options.ctx_limit, options.kv_quant)?;
         let prefix = PrefixCache::new(arena.capacity(), arena.total_bytes(), arena.page_bytes())?;
         let scratch = ForwardScratch::new(&model.config, arena.capacity())?;
+        let mut backend_note = None;
+        if options.device != DeviceMode::Cpu {
+            let layers = options.gpu_layers.resolve(model.config.n_layers);
+            if layers > 0 {
+                match vulkan::GpuBackend::new(
+                    &model,
+                    mmap.as_slice(),
+                    arena.capacity(),
+                    layers,
+                    options.vram_budget_bytes,
+                ) {
+                    Ok(gpu) => model.attach_gpu(gpu),
+                    Err(error) => {
+                        if matches!(&error, InferError::VramBudgetExceeded { .. })
+                            || options.device == DeviceMode::Vulkan
+                        {
+                            return Err(error);
+                        }
+                        backend_note = Some(format!(
+                            "vulkan backend unavailable, falling back to CPU: {error}"
+                        ));
+                    }
+                }
+            }
+        }
         Ok(Self {
             path: path.to_string(),
             mmap,
@@ -133,7 +173,13 @@ impl Engine {
                 prefix,
                 scratch,
             }),
+            backend_note,
         })
+    }
+
+    /// Note recorded when `--device auto` fell back to the CPU path.
+    pub fn backend_note(&self) -> Option<&str> {
+        self.backend_note.as_deref()
     }
 
     /// KV storage format selected for this engine.
@@ -655,6 +701,7 @@ mod tests {
             let options = EngineOptions {
                 ctx_limit,
                 kv_quant: quant,
+                ..EngineOptions::default()
             };
             let cached = Engine::open_with_options(REAL_MODEL, options).expect("open cached");
             let pinned = cached.pin_prefix(prefix).expect("pin prefix");
@@ -759,6 +806,7 @@ mod tests {
             EngineOptions {
                 ctx_limit: 128,
                 kv_quant: KvQuant::F32,
+                ..EngineOptions::default()
             },
         )
         .expect("open model");
@@ -815,6 +863,7 @@ mod tests {
             EngineOptions {
                 ctx_limit: MAX_CTX_LIMIT + 1,
                 kv_quant: KvQuant::F32,
+                ..EngineOptions::default()
             },
         ) {
             Err(error) => error,
@@ -827,6 +876,7 @@ mod tests {
             EngineOptions {
                 ctx_limit: 64,
                 kv_quant: KvQuant::Q8_0,
+                ..EngineOptions::default()
             },
         )
         .expect("open small arena");
@@ -849,5 +899,234 @@ mod tests {
         assert_eq!(stats.capacity_pages, 64);
         assert_eq!(stats.free_pages, 64);
         assert_eq!(stats.resident_pages, 0);
+    }
+    #[cfg(not(debug_assertions))]
+    fn vulkan_compute_available() -> bool {
+        crate::vulkan::probe_devices().is_ok_and(|devices| {
+            devices
+                .iter()
+                .any(|device| device.compute_queue_family.is_some() && !device.is_software)
+        })
+    }
+
+    #[cfg(not(debug_assertions))]
+    fn max_abs_diff(left: &[f32], right: &[f32]) -> f32 {
+        assert_eq!(left.len(), right.len());
+        left.iter()
+            .zip(right.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max)
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn vulkan_logits_match_cpu_partial_and_prefix_cache() {
+        let guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !std::path::Path::new(REAL_MODEL).exists() {
+            eprintln!("skipping Vulkan logits test: {REAL_MODEL} not found");
+            return;
+        }
+        if !vulkan_compute_available() {
+            eprintln!("skipping Vulkan logits test: no compute device");
+            return;
+        }
+        let prompt = "The capital of France is";
+        let cpu_engine = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 64,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Cpu,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open CPU engine");
+        let gpu_engine = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 64,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Vulkan,
+                gpu_layers: GpuLayers::Auto,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open Vulkan engine");
+        assert_eq!(gpu_engine.model().gpu_layers(), 24);
+        assert!(gpu_engine.model().gpu_device_name().is_some());
+        assert!(gpu_engine.model().gpu_allocated_bytes().is_some());
+
+        let ids = cpu_engine.tokenize(prompt).expect("tokenize");
+        let cpu_logits = prefill_logits(&cpu_engine, &ids).expect("CPU prefill logits");
+        let gpu_logits = prefill_logits(&gpu_engine, &ids).expect("GPU prefill logits");
+        let max_diff = max_abs_diff(&cpu_logits, &gpu_logits);
+        println!("vulkan_gpu_vs_cpu_max_logit_diff: {max_diff:.6}");
+        assert!(
+            max_diff < 5e-2,
+            "GPU vs CPU max abs logit diff {max_diff} exceeds 5e-2"
+        );
+
+        let params = GenerateParams {
+            max_tokens: 8,
+            temperature: 0.0,
+            seed: 42,
+        };
+        let cpu_result = cpu_engine
+            .generate(prompt, &params, |_| {})
+            .expect("CPU generate");
+        let gpu_result = gpu_engine
+            .generate(prompt, &params, |_| {})
+            .expect("GPU generate");
+        assert_eq!(gpu_result.tokens, cpu_result.tokens);
+        assert_eq!(gpu_result.text, cpu_result.text);
+
+        let partial_engine = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 64,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Vulkan,
+                gpu_layers: GpuLayers::Count(4),
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open partial Vulkan engine");
+        assert_eq!(partial_engine.model().gpu_layers(), 4);
+        let partial_logits = prefill_logits(&partial_engine, &ids).expect("partial prefill logits");
+        let partial_diff = max_abs_diff(&cpu_logits, &partial_logits);
+        println!("vulkan_partial_vs_cpu_max_logit_diff: {partial_diff:.6}");
+        assert!(
+            partial_diff < 5e-2,
+            "partial GPU vs CPU max abs logit diff {partial_diff} exceeds 5e-2"
+        );
+
+        let prefix = "You are a deterministic engineering assistant.\n";
+        let tail = "Name three metrics a local inference server baseline should always record.";
+        let prompt_with_prefix = format!("{prefix}{tail}");
+        let prompt_ids = gpu_engine
+            .tokenize(&prompt_with_prefix)
+            .expect("tokenize prefixed prompt");
+        let cached_engine = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 128,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Vulkan,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open cached Vulkan engine");
+        let pinned = cached_engine.pin_prefix(prefix).expect("pin prefix on GPU");
+        assert!(pinned > 0);
+        let cached_logits =
+            prefill_logits(&cached_engine, &prompt_ids).expect("cached GPU prefill logits");
+        let cold_engine = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 128,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Vulkan,
+                ..EngineOptions::default()
+            },
+        )
+        .expect("open cold Vulkan engine");
+        let cold_logits =
+            prefill_logits(&cold_engine, &prompt_ids).expect("cold GPU prefill logits");
+        let drift = max_abs_diff(&cached_logits, &cold_logits);
+        println!("vulkan_prefix_cached_vs_cold_max_logit_drift: {drift:.6}");
+        assert!(
+            drift <= 1e-3,
+            "GPU cached vs cold logit drift {drift} exceeds 1e-3"
+        );
+        drop(guard);
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn vulkan_vram_budget_fails_closed() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !std::path::Path::new(REAL_MODEL).exists() {
+            eprintln!("skipping Vulkan budget test: {REAL_MODEL} not found");
+            return;
+        }
+        if !vulkan_compute_available() {
+            eprintln!("skipping Vulkan budget test: no compute device");
+            return;
+        }
+        for device in [DeviceMode::Vulkan, DeviceMode::Auto] {
+            let result = Engine::open_with_options(
+                REAL_MODEL,
+                EngineOptions {
+                    ctx_limit: 64,
+                    kv_quant: KvQuant::F32,
+                    device,
+                    gpu_layers: GpuLayers::Auto,
+                    vram_budget_bytes: 1024 * 1024,
+                },
+            );
+            match result {
+                Err(InferError::VramBudgetExceeded {
+                    requested_bytes,
+                    budget_bytes,
+                    ..
+                }) => {
+                    assert!(requested_bytes > budget_bytes);
+                    assert_eq!(budget_bytes, 1024 * 1024);
+                }
+                Err(other) => panic!("expected VramBudgetExceeded, got {other}"),
+                Ok(_) => panic!("VRAM budget overflow must fail closed"),
+            }
+        }
+    }
+
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn vulkan_forced_error_and_auto_fallback() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !std::path::Path::new(REAL_MODEL).exists() {
+            eprintln!("skipping Vulkan fallback test: {REAL_MODEL} not found");
+            return;
+        }
+        let previous = std::env::var_os(crate::vulkan::DEVICE_ENV);
+        std::env::set_var(crate::vulkan::DEVICE_ENV, "__helios_missing_device__");
+        let auto = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 64,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Auto,
+                ..EngineOptions::default()
+            },
+        );
+        let forced = Engine::open_with_options(
+            REAL_MODEL,
+            EngineOptions {
+                ctx_limit: 64,
+                kv_quant: KvQuant::F32,
+                device: DeviceMode::Vulkan,
+                ..EngineOptions::default()
+            },
+        );
+        match previous {
+            Some(value) => std::env::set_var(crate::vulkan::DEVICE_ENV, value),
+            None => std::env::remove_var(crate::vulkan::DEVICE_ENV),
+        }
+        let auto = auto.expect("--device auto must fall back to CPU");
+        assert_eq!(auto.model().gpu_layers(), 0);
+        assert!(auto.backend_note().is_some());
+        let error = match forced {
+            Err(error) => error,
+            Ok(_) => panic!("--device vulkan must fail when no device matches"),
+        };
+        assert!(
+            matches!(error, InferError::Vulkan(_)),
+            "unexpected error: {error}"
+        );
     }
 }

@@ -60,6 +60,14 @@ pub enum InferError {
         budget_bytes: usize,
         context: &'static str,
     },
+    /// The optional Vulkan backend could not be opened or failed a call.
+    Vulkan(String),
+    /// The Vulkan backend allocation would exceed the configured VRAM budget.
+    VramBudgetExceeded {
+        requested_bytes: u64,
+        budget_bytes: u64,
+        context: &'static str,
+    },
 }
 
 impl fmt::Display for InferError {
@@ -131,6 +139,16 @@ impl fmt::Display for InferError {
             } => write!(
                 f,
                 "KV budget exceeded ({context}): requested {requested_bytes} bytes, \
+                 budget {budget_bytes} bytes"
+            ),
+            InferError::Vulkan(message) => write!(f, "vulkan error: {message}"),
+            InferError::VramBudgetExceeded {
+                requested_bytes,
+                budget_bytes,
+                context,
+            } => write!(
+                f,
+                "VRAM budget exceeded ({context}): requested {requested_bytes} bytes, \
                  budget {budget_bytes} bytes"
             ),
         }

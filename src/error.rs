@@ -54,6 +54,12 @@ pub enum InferError {
     InvalidArgument(String),
     /// Numerical failure (empty logits, non-finite values).
     Numerical(String),
+    /// The configured KV arena budget or context ceiling was exceeded.
+    KvBudgetExceeded {
+        requested_bytes: usize,
+        budget_bytes: usize,
+        context: &'static str,
+    },
 }
 
 impl fmt::Display for InferError {
@@ -118,6 +124,15 @@ impl fmt::Display for InferError {
                 write!(f, "invalid argument: {message}")
             }
             InferError::Numerical(message) => write!(f, "numerical error: {message}"),
+            InferError::KvBudgetExceeded {
+                requested_bytes,
+                budget_bytes,
+                context,
+            } => write!(
+                f,
+                "KV budget exceeded ({context}): requested {requested_bytes} bytes, \
+                 budget {budget_bytes} bytes"
+            ),
         }
     }
 }

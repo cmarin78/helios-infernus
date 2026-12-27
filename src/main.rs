@@ -1,6 +1,8 @@
 //! `helios-infer` CLI: `info`, `tokenize`, `generate`, `bench`.
 
-use helios_infer::{Engine, GenerateParams, InferError};
+use helios_infer::{
+    CacheStats, Engine, EngineOptions, GenerateParams, InferError, KvQuant, DEFAULT_CTX_LIMIT,
+};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -53,22 +55,35 @@ USAGE:
   helios-infer info <model.gguf>
   helios-infer tokenize <model.gguf> [--prompt <text> | <text>...]
   helios-infer generate <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>]
-  helios-infer bench <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>] [--runs <n>]
+      [--prefix-file <path>] [--ctx-limit <n>] [--kv-quant q8_0|f16|f32] [--cache-stats]
+  helios-infer bench <model.gguf> [--prompt <text>]... [--max-tokens <n>] [--temp <f>]
+      [--seed <n>] [--runs <n>] [--prefix-file <path>] [--ctx-limit <n>]
+      [--kv-quant q8_0|f16|f32] [--cache-stats]
 
 DEFAULTS:
-  generate: max-tokens=16 temp=0 seed=42
-  bench:    max-tokens=32 temp=0 seed=42 runs=3"
+  generate: max-tokens=16 temp=0 seed=42 ctx-limit=4096 kv-quant=f32
+  bench:    max-tokens=32 temp=0 seed=42 runs=3 ctx-limit=4096 kv-quant=f32
+  repeat --prompt in bench to run a prompt suite in one process.
+
+PREFIX CACHE:
+  --prefix-file pins a shared prefix at slot 0. Prompts that do not already
+  start with that exact text are treated as variable tails and receive the
+  pinned prefix prepended."
     );
 }
 
 #[derive(Default)]
 struct Options {
     positional: Vec<String>,
-    prompt: Option<String>,
+    prompts: Vec<String>,
     max_tokens: Option<usize>,
     temp: Option<f32>,
     seed: Option<u64>,
     runs: Option<usize>,
+    prefix_file: Option<String>,
+    ctx_limit: Option<usize>,
+    kv_quant: Option<KvQuant>,
+    cache_stats: bool,
 }
 
 fn flag_value<'a>(
@@ -89,7 +104,9 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
         let arg = args[index].as_str();
         match arg {
             "--prompt" | "-p" => {
-                options.prompt = Some(flag_value(args, &mut index, arg)?.to_string());
+                options
+                    .prompts
+                    .push(flag_value(args, &mut index, arg)?.to_string());
             }
             "--max-tokens" | "-n" => {
                 let raw = flag_value(args, &mut index, arg)?;
@@ -118,6 +135,20 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
                         InferError::InvalidArgument(format!("invalid --runs `{raw}`"))
                     })?);
             }
+            "--prefix-file" => {
+                options.prefix_file = Some(flag_value(args, &mut index, arg)?.to_string());
+            }
+            "--ctx-limit" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.ctx_limit = Some(raw.parse::<usize>().map_err(|_| {
+                    InferError::InvalidArgument(format!("invalid --ctx-limit `{raw}`"))
+                })?);
+            }
+            "--kv-quant" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.kv_quant = Some(KvQuant::parse(raw)?);
+            }
+            "--cache-stats" => options.cache_stats = true,
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -140,17 +171,93 @@ fn model_path(args: &[String]) -> Result<&str, InferError> {
         .ok_or_else(|| InferError::InvalidArgument("missing model path".to_string()))
 }
 
-fn resolve_prompt(options: &Options, default_prompt: Option<&str>) -> Result<String, InferError> {
-    match (&options.prompt, options.positional.is_empty()) {
-        (Some(prompt), true) => Ok(prompt.clone()),
-        (Some(_), false) => Err(InferError::InvalidArgument(
+fn resolve_prompts(
+    options: &Options,
+    default_prompt: Option<&str>,
+) -> Result<Vec<String>, InferError> {
+    if !options.prompts.is_empty() && !options.positional.is_empty() {
+        return Err(InferError::InvalidArgument(
             "provide the prompt either with --prompt or positionally, not both".to_string(),
-        )),
-        (None, false) => Ok(options.positional.join(" ")),
-        (None, true) => default_prompt
-            .map(str::to_string)
-            .ok_or_else(|| InferError::InvalidArgument("missing prompt".to_string())),
+        ));
     }
+    if !options.prompts.is_empty() {
+        return Ok(options.prompts.clone());
+    }
+    if !options.positional.is_empty() {
+        return Ok(vec![options.positional.join(" ")]);
+    }
+    match default_prompt {
+        Some(prompt) => Ok(vec![prompt.to_string()]),
+        None => Err(InferError::InvalidArgument("missing prompt".to_string())),
+    }
+}
+
+fn resolve_prompt(options: &Options, default_prompt: Option<&str>) -> Result<String, InferError> {
+    let mut prompts = resolve_prompts(options, default_prompt)?;
+    if prompts.len() != 1 {
+        return Err(InferError::InvalidArgument(
+            "generate accepts exactly one prompt".to_string(),
+        ));
+    }
+    Ok(prompts.remove(0))
+}
+
+fn read_prefix_file(options: &Options) -> Result<Option<String>, InferError> {
+    match &options.prefix_file {
+        None => Ok(None),
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|error| InferError::Io {
+                path: path.clone(),
+                message: error.to_string(),
+            })?;
+            Ok(Some(text))
+        }
+    }
+}
+
+fn open_engine(
+    model: &str,
+    options: &Options,
+    prefix_text: Option<&str>,
+) -> Result<(Engine, Option<usize>), InferError> {
+    let engine_options = EngineOptions {
+        ctx_limit: options.ctx_limit.unwrap_or(DEFAULT_CTX_LIMIT),
+        kv_quant: options.kv_quant.unwrap_or_default(),
+    };
+    let engine = Engine::open_with_options(model, engine_options)?;
+    let pinned = match prefix_text {
+        Some(text) => Some(engine.pin_prefix(text)?),
+        None => None,
+    };
+    Ok((engine, pinned))
+}
+
+fn apply_pinned_prefix(prompt: String, prefix_text: Option<&str>) -> String {
+    match prefix_text {
+        Some(prefix) if !prompt.starts_with(prefix) => format!("{prefix}{prompt}"),
+        _ => prompt,
+    }
+}
+
+fn format_cache_stats(engine: &Engine, stats: &CacheStats) -> String {
+    format!(
+        "cache_stats: kv_quant={} ctx_limit={} requests={} hits={} reused_tokens={} \
+         prompt_tokens={} token_hit_rate={:.4} request_hit_rate={:.4} evictions={} \
+         resident_kv_bytes={} budget_bytes={} resident_pages={} free_pages={}",
+        engine.kv_quant().name(),
+        engine.ctx_limit(),
+        stats.requests,
+        stats.hits,
+        stats.reused_tokens,
+        stats.prompt_tokens,
+        stats.token_hit_rate(),
+        stats.request_hit_rate(),
+        stats.evictions,
+        stats.resident_bytes,
+        stats.budget_bytes,
+        stats.resident_pages,
+        stats.free_pages,
+    )
 }
 
 fn cmd_info(args: &[String]) -> Result<(), InferError> {
@@ -200,6 +307,10 @@ fn cmd_tokenize(args: &[String]) -> Result<(), InferError> {
         || options.temp.is_some()
         || options.seed.is_some()
         || options.runs.is_some()
+        || options.prefix_file.is_some()
+        || options.ctx_limit.is_some()
+        || options.kv_quant.is_some()
+        || options.cache_stats
     {
         return Err(InferError::InvalidArgument(
             "tokenize accepts only --prompt".to_string(),
@@ -223,13 +334,14 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
             "generate does not accept --runs".to_string(),
         ));
     }
-    let prompt = resolve_prompt(&options, None)?;
+    let prefix_text = read_prefix_file(&options)?;
+    let prompt = apply_pinned_prefix(resolve_prompt(&options, None)?, prefix_text.as_deref());
     let params = GenerateParams {
         max_tokens: options.max_tokens.unwrap_or(16),
         temperature: options.temp.unwrap_or(0.0),
         seed: options.seed.unwrap_or(42),
     };
-    let engine = Engine::open(model)?;
+    let (engine, _pinned) = open_engine(model, &options, prefix_text.as_deref())?;
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -243,20 +355,31 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
     let _ = out.flush();
 
     eprintln!(
-        "stats: prompt_tokens={} generated_tokens={} prefill_ms={:.3} decode_ms={:.3} tok_per_s={:.3}",
+        "stats: prompt_tokens={} generated_tokens={} prefill_ms={:.3} decode_ms={:.3} \
+         tok_per_s={:.3} prefix_reused_tokens={} prefix_hit={}",
         result.prompt_tokens,
         result.tokens.len(),
         result.prefill.as_secs_f64() * 1000.0,
         result.decode.as_secs_f64() * 1000.0,
-        result.tokens_per_second()
+        result.tokens_per_second(),
+        result.prefix_reused_tokens,
+        result.prefix_hit,
     );
+    if options.cache_stats {
+        let stats = engine.cache_stats();
+        eprintln!("{}", format_cache_stats(&engine, &stats));
+    }
     Ok(())
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     let model = model_path(args)?;
     let options = parse_options(&args[1..])?;
-    let prompt = resolve_prompt(&options, Some("The capital of France is"))?;
+    let prefix_text = read_prefix_file(&options)?;
+    let prompts: Vec<String> = resolve_prompts(&options, Some("The capital of France is"))?
+        .into_iter()
+        .map(|prompt| apply_pinned_prefix(prompt, prefix_text.as_deref()))
+        .collect();
     let max_tokens = options.max_tokens.unwrap_or(32);
     let runs = options.runs.unwrap_or(3);
     if runs == 0 {
@@ -271,27 +394,61 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     };
 
     let load_start = Instant::now();
-    let engine = Engine::open(model)?;
+    let (engine, pinned_tokens) = open_engine(model, &options, prefix_text.as_deref())?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
     println!("model: {model}");
     println!("load_ms: {load_ms:.3}");
+    println!("kv_quant: {}", engine.kv_quant().name());
+    println!("ctx_limit: {}", engine.ctx_limit());
+    if let Some(path) = &options.prefix_file {
+        println!("prefix_file: {path}");
+    }
+    if let Some(tokens) = pinned_tokens {
+        println!("pinned_prefix_tokens: {tokens}");
+    }
 
-    let mut rates = Vec::with_capacity(runs);
+    let mut rates = Vec::new();
     for run in 1..=runs {
-        let result = engine.generate(&prompt, &params, |_| {})?;
-        let rate = result.tokens_per_second();
-        rates.push(rate);
-        println!(
-            "run {run}: prompt_tokens={} generated_tokens={} prefill_ms={:.3} decode_ms={:.3} tok_per_s={:.3}",
-            result.prompt_tokens,
-            result.tokens.len(),
-            result.prefill.as_secs_f64() * 1000.0,
-            result.decode.as_secs_f64() * 1000.0,
-            rate
-        );
+        for (prompt_index, prompt) in prompts.iter().enumerate() {
+            let result = engine.generate(prompt, &params, |_| {})?;
+            let rate = result.tokens_per_second();
+            rates.push(rate);
+            if prompts.len() == 1 {
+                println!(
+                    "run {run}: prompt_tokens={} generated_tokens={} prefill_ms={:.3} \
+                     decode_ms={:.3} tok_per_s={:.3} prefix_reused_tokens={} prefix_hit={}",
+                    result.prompt_tokens,
+                    result.tokens.len(),
+                    result.prefill.as_secs_f64() * 1000.0,
+                    result.decode.as_secs_f64() * 1000.0,
+                    rate,
+                    result.prefix_reused_tokens,
+                    result.prefix_hit
+                );
+            } else {
+                println!(
+                    "run {run} prompt {}/{}: prompt_tokens={} generated_tokens={} \
+                     prefill_ms={:.3} decode_ms={:.3} tok_per_s={:.3} \
+                     prefix_reused_tokens={} prefix_hit={}",
+                    prompt_index + 1,
+                    prompts.len(),
+                    result.prompt_tokens,
+                    result.tokens.len(),
+                    result.prefill.as_secs_f64() * 1000.0,
+                    result.decode.as_secs_f64() * 1000.0,
+                    rate,
+                    result.prefix_reused_tokens,
+                    result.prefix_hit
+                );
+            }
+        }
     }
     let mean = rates.iter().sum::<f64>() / rates.len() as f64;
     println!("mean_tok_per_s: {mean:.3}");
+    if options.cache_stats {
+        let stats = engine.cache_stats();
+        println!("{}", format_cache_stats(&engine, &stats));
+    }
     if let Some(rss) = peak_rss_kib() {
         println!("peak_rss_kib: {rss}");
     }

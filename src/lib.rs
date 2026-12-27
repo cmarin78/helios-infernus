@@ -4,6 +4,7 @@
 //! the model, tokenizer and broadcast structure. All parsing is fail-closed
 //! and returns [`InferError`] instead of panicking on malformed input.
 
+pub mod dispatcher;
 pub mod error;
 pub mod gguf;
 pub mod kv_arena;
@@ -12,13 +13,16 @@ pub mod model;
 pub mod prefix_cache;
 pub mod quant;
 pub mod sampler;
+pub mod speculative;
 pub mod tokenizer;
 pub mod vulkan;
 
+pub use dispatcher::{SlotKind, SlotSpec, ThroughputDispatcher};
 pub use error::InferError;
 pub use kv_arena::{KvQuant, DEFAULT_CTX_LIMIT, MAX_CTX_LIMIT};
 pub use model::ModelConfig;
 pub use prefix_cache::{CacheStats, PrefixCache};
+pub use speculative::{SpecParams, SpecStats};
 pub use tokenizer::Tokenizer;
 pub use vulkan::{DeviceMode, GpuLayers, DEFAULT_VRAM_BUDGET_BYTES};
 
@@ -419,6 +423,7 @@ impl Engine {
             decode,
             prefix_reused_tokens: reused,
             prefix_hit: reused > 0,
+            spec: None,
         })
     }
 }
@@ -461,6 +466,8 @@ pub struct GenerateResult {
     pub prefix_reused_tokens: usize,
     /// Whether any prompt tokens were served from the prefix cache.
     pub prefix_hit: bool,
+    /// Speculative telemetry when the run used draft/verify decoding.
+    pub spec: Option<SpecStats>,
 }
 
 impl GenerateResult {

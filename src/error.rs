@@ -68,6 +68,8 @@ pub enum InferError {
         budget_bytes: u64,
         context: &'static str,
     },
+    /// The in-process work dispatcher failed or was misconfigured.
+    Dispatcher(String),
 }
 
 impl fmt::Display for InferError {
@@ -151,6 +153,7 @@ impl fmt::Display for InferError {
                 "VRAM budget exceeded ({context}): requested {requested_bytes} bytes, \
                  budget {budget_bytes} bytes"
             ),
+            InferError::Dispatcher(message) => write!(f, "dispatcher error: {message}"),
         }
     }
 }

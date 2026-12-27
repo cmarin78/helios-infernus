@@ -10,6 +10,7 @@ use crate::kv_arena::KvArena;
 use crate::quant::{dequantize_row, Kernel, QuantType};
 use crate::vulkan::{GpuBackend, GpuProgress};
 use std::cell::RefCell;
+use std::sync::mpsc;
 
 /// Model hyperparameters read from GGUF metadata.
 #[derive(Debug, Clone)]
@@ -212,6 +213,116 @@ impl ForwardScratch {
             && self.scores.len() == capacity
             && self.cos.len() == config.head_dim / 2
             && self.sin.len() == config.head_dim / 2
+    }
+}
+
+/// Reusable activation buffers for a batched verification pass.
+///
+/// Buffers use a token-major layout: token `b` occupies
+/// `[b * stride, (b + 1) * stride)`. The batch size is fixed at construction.
+pub struct BatchScratch {
+    batch: usize,
+    vocab_size: usize,
+    x: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    logits: Vec<f32>,
+    scores: Vec<f32>,
+    cos: Vec<f32>,
+    sin: Vec<f32>,
+}
+
+impl BatchScratch {
+    /// Allocate batch buffers for `batch` tokens, `capacity` KV pages.
+    pub fn new(config: &ModelConfig, capacity: usize, batch: usize) -> Result<Self, InferError> {
+        if batch == 0 {
+            return Err(InferError::InvalidConfig(
+                "batch size must be greater than zero".to_string(),
+            ));
+        }
+        let alloc = |len: usize, what: &'static str| -> Result<Vec<f32>, InferError> {
+            let total = len
+                .checked_mul(batch)
+                .ok_or(InferError::Overflow("batch scratch length"))?;
+            let mut v = Vec::new();
+            v.try_reserve_exact(total)
+                .map_err(|_| InferError::InvalidConfig(format!("cannot allocate {what}")))?;
+            v.resize(total, 0.0_f32);
+            Ok(v)
+        };
+        let half = config.head_dim / 2;
+        Ok(Self {
+            batch,
+            vocab_size: config.vocab_size,
+            x: alloc(config.n_embd, "batched residual buffer")?,
+            norm: alloc(config.n_embd, "batched norm buffer")?,
+            q: alloc(config.n_embd, "batched query buffer")?,
+            k: alloc(config.kv_dim, "batched key buffer")?,
+            v: alloc(config.kv_dim, "batched value buffer")?,
+            attn_out: alloc(config.n_embd, "batched attention buffer")?,
+            proj: alloc(config.n_embd, "batched projection buffer")?,
+            gate: alloc(config.n_ff, "batched gate buffer")?,
+            up: alloc(config.n_ff, "batched up buffer")?,
+            logits: alloc(config.vocab_size, "batched logits buffer")?,
+            scores: {
+                let mut v = Vec::new();
+                v.try_reserve_exact(capacity)
+                    .map_err(|_| InferError::InvalidConfig("cannot allocate scores".to_string()))?;
+                v.resize(capacity, 0.0_f32);
+                v
+            },
+            cos: alloc(half, "batched RoPE cos buffer")?,
+            sin: alloc(half, "batched RoPE sin buffer")?,
+        })
+    }
+
+    /// Logits row for token `index` (`vocab_size` values).
+    pub fn logits_row(&self, index: usize) -> Result<&[f32], InferError> {
+        if index >= self.batch {
+            return Err(InferError::InvalidConfig(format!(
+                "logits row {index} exceeds batch size {}",
+                self.batch
+            )));
+        }
+        let start = index * self.vocab_size;
+        Ok(&self.logits[start..start + self.vocab_size])
+    }
+
+    /// Mutable logits row for token `index`.
+    pub(crate) fn logits_row_mut(&mut self, index: usize) -> Result<&mut [f32], InferError> {
+        if index >= self.batch {
+            return Err(InferError::InvalidConfig(format!(
+                "logits row {index} exceeds batch size {}",
+                self.batch
+            )));
+        }
+        let start = index * self.vocab_size;
+        Ok(&mut self.logits[start..start + self.vocab_size])
+    }
+
+    fn matches(&self, config: &ModelConfig, capacity: usize, batch: usize) -> bool {
+        batch >= 1
+            && batch <= self.batch
+            && self.vocab_size == config.vocab_size
+            && self.x.len() == self.batch * config.n_embd
+            && self.norm.len() == self.batch * config.n_embd
+            && self.q.len() == self.batch * config.n_embd
+            && self.k.len() == self.batch * config.kv_dim
+            && self.v.len() == self.batch * config.kv_dim
+            && self.attn_out.len() == self.batch * config.n_embd
+            && self.proj.len() == self.batch * config.n_embd
+            && self.gate.len() == self.batch * config.n_ff
+            && self.up.len() == self.batch * config.n_ff
+            && self.logits.len() == self.batch * config.vocab_size
+            && self.scores.len() == capacity
+            && self.cos.len() == self.batch * (config.head_dim / 2)
+            && self.sin.len() == self.batch * (config.head_dim / 2)
     }
 }
 
@@ -792,6 +903,923 @@ impl Model {
     pub fn logits<'a>(&self, scratch: &'a ForwardScratch) -> &'a [f32] {
         &scratch.logits
     }
+
+    /// CPU batched forward pass for `tokens` starting at logical position
+    /// `start_pos`, writing one logits row per token into `scratch`.
+    ///
+    /// The arithmetic of every per-token dot product, norm, RoPE, attention
+    /// step and activation is identical to [`Self::forward`] (same kernels,
+    /// same reduction order), so greedy verification is token-exact against
+    /// solo decoding. Weight rows are shared across the whole batch: each
+    /// worker reuses an L2-sized weight block for every token in the batch.
+    pub fn forward_batch(
+        &self,
+        bytes: &[u8],
+        arena: &mut KvArena,
+        token_pages: &[u32],
+        scratch: &mut BatchScratch,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<(), InferError> {
+        let config = &self.config;
+        let batch = tokens.len();
+        if arena.n_layers() != config.n_layers || arena.kv_dim() != config.kv_dim {
+            return Err(InferError::InvalidConfig(
+                "KV arena shape does not match the model".to_string(),
+            ));
+        }
+        if !scratch.matches(config, arena.capacity(), batch) {
+            return Err(InferError::InvalidConfig(format!(
+                "batch scratch does not match the model or batch size {batch}"
+            )));
+        }
+        for (offset, &token) in tokens.iter().enumerate() {
+            let pos = start_pos
+                .checked_add(offset)
+                .ok_or(InferError::Overflow("batch position"))?;
+            if pos >= arena.capacity() {
+                return Err(InferError::InvalidConfig(format!(
+                    "position {pos} exceeds KV arena capacity {}",
+                    arena.capacity()
+                )));
+            }
+            if token_pages.len() <= pos {
+                return Err(InferError::InvalidConfig(format!(
+                    "position {pos} has no KV page mapping (sequence has {} pages)",
+                    token_pages.len()
+                )));
+            }
+            if token as usize >= config.vocab_size {
+                return Err(InferError::InvalidArgument(format!(
+                    "token id {token} is outside vocabulary size {}",
+                    config.vocab_size
+                )));
+            }
+        }
+        if batch == 0 {
+            return Ok(());
+        }
+        let n_embd = config.n_embd;
+        let kv_dim = config.kv_dim;
+        let half = config.head_dim / 2;
+        let embd_weights = tensor_slice(bytes, &self.token_embd, "token_embd.weight")?;
+        for (b, &token) in tokens.iter().enumerate() {
+            let token_index = token as usize;
+            let row_start = token_index
+                .checked_mul(self.token_embd.row_bytes)
+                .ok_or(InferError::Overflow("embedding row offset"))?;
+            let row_end = row_start
+                .checked_add(self.token_embd.row_bytes)
+                .ok_or(InferError::Overflow("embedding row end"))?;
+            let row = embd_weights.get(row_start..row_end).ok_or_else(|| {
+                InferError::InvalidTensor(format!(
+                    "embedding row {token} lies outside token_embd.weight"
+                ))
+            })?;
+            dequantize_row(
+                self.token_embd.ty,
+                row,
+                &mut scratch.x[b * n_embd..(b + 1) * n_embd],
+            )?;
+            let pos_f = (start_pos + b) as f32;
+            for i in 0..half {
+                let angle = pos_f * self.rope_inv_freq[i];
+                scratch.cos[b * half + i] = angle.cos();
+                scratch.sin[b * half + i] = angle.sin();
+            }
+        }
+
+        let kernel = self.kernel;
+        let threads = batch_thread_count();
+        let d = config.head_dim;
+        let group = config.n_head / config.n_head_kv;
+        let scale = 1.0_f32 / (d as f32).sqrt();
+        let eps = config.rms_eps;
+
+        std::thread::scope(|scope| -> Result<(), InferError> {
+            let (done_tx, done_rx) = mpsc::channel::<Result<(), InferError>>();
+            let mut senders = Vec::with_capacity(threads);
+            for _ in 0..threads {
+                let (tx, rx) = mpsc::channel::<MatvecTask>();
+                senders.push(tx);
+                let done = done_tx.clone();
+                scope.spawn(move || {
+                    while let Ok(task) = rx.recv() {
+                        let result = run_matvec_task(task);
+                        let _ = done.send(result);
+                    }
+                });
+            }
+            drop(done_tx);
+
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                for b in 0..batch {
+                    rms_norm(
+                        &scratch.x[b * n_embd..(b + 1) * n_embd],
+                        &layer.attn_norm,
+                        eps,
+                        &mut scratch.norm[b * n_embd..(b + 1) * n_embd],
+                    )?;
+                }
+                let w_q = tensor_slice(bytes, &layer.attn_q, "attn_q.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.attn_q.ty,
+                    layer.attn_q.rows,
+                    layer.attn_q.cols,
+                    w_q,
+                    &scratch.norm,
+                    &mut scratch.q,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                if let Some(bias) = &layer.attn_q_bias {
+                    for b in 0..batch {
+                        let q = &mut scratch.q[b * n_embd..(b + 1) * n_embd];
+                        for (v, add) in q.iter_mut().zip(bias.iter()) {
+                            *v += *add;
+                        }
+                    }
+                }
+                let w_k = tensor_slice(bytes, &layer.attn_k, "attn_k.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.attn_k.ty,
+                    layer.attn_k.rows,
+                    layer.attn_k.cols,
+                    w_k,
+                    &scratch.norm,
+                    &mut scratch.k,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                if let Some(bias) = &layer.attn_k_bias {
+                    for b in 0..batch {
+                        let k = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                        for (v, add) in k.iter_mut().zip(bias.iter()) {
+                            *v += *add;
+                        }
+                    }
+                }
+                let w_v = tensor_slice(bytes, &layer.attn_v, "attn_v.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.attn_v.ty,
+                    layer.attn_v.rows,
+                    layer.attn_v.cols,
+                    w_v,
+                    &scratch.norm,
+                    &mut scratch.v,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                if let Some(bias) = &layer.attn_v_bias {
+                    for b in 0..batch {
+                        let v = &mut scratch.v[b * kv_dim..(b + 1) * kv_dim];
+                        for (val, add) in v.iter_mut().zip(bias.iter()) {
+                            *val += *add;
+                        }
+                    }
+                }
+
+                for b in 0..batch {
+                    let pos = start_pos + b;
+                    let cos = &scratch.cos[b * half..(b + 1) * half];
+                    let sin = &scratch.sin[b * half..(b + 1) * half];
+                    let q = &mut scratch.q[b * n_embd..(b + 1) * n_embd];
+                    let k = &mut scratch.k[b * kv_dim..(b + 1) * kv_dim];
+                    let v = &scratch.v[b * kv_dim..(b + 1) * kv_dim];
+                    for head in q.chunks_exact_mut(d) {
+                        apply_rope(head, cos, sin)?;
+                    }
+                    for head in k.chunks_exact_mut(d) {
+                        apply_rope(head, cos, sin)?;
+                    }
+                    let page = token_pages[pos];
+                    arena.write_kv(page, layer_idx, k, v)?;
+                    let attn_out = &mut scratch.attn_out[b * n_embd..(b + 1) * n_embd];
+                    for (head_idx, qh) in q.chunks_exact(d).enumerate() {
+                        let kv_head = head_idx / group;
+                        let kv_offset = kv_head * d;
+                        for (t, &key_page) in token_pages.iter().take(pos + 1).enumerate() {
+                            scratch.scores[t] =
+                                arena.key_dot(key_page, layer_idx, kv_offset, qh, scale)?;
+                        }
+                        softmax_in_place(&mut scratch.scores[..=pos])?;
+                        let out_head = &mut attn_out[head_idx * d..(head_idx + 1) * d];
+                        out_head.fill(0.0_f32);
+                        for (t, &value_page) in token_pages.iter().take(pos + 1).enumerate() {
+                            let weight = scratch.scores[t];
+                            arena.value_axpy(value_page, layer_idx, kv_offset, weight, out_head)?;
+                        }
+                    }
+                }
+
+                let w_o = tensor_slice(bytes, &layer.attn_o, "attn_output.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.attn_o.ty,
+                    layer.attn_o.rows,
+                    layer.attn_o.cols,
+                    w_o,
+                    &scratch.attn_out,
+                    &mut scratch.proj,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                for (x, p) in scratch.x.iter_mut().zip(scratch.proj.iter()) {
+                    *x += *p;
+                }
+
+                for b in 0..batch {
+                    rms_norm(
+                        &scratch.x[b * n_embd..(b + 1) * n_embd],
+                        &layer.ffn_norm,
+                        eps,
+                        &mut scratch.norm[b * n_embd..(b + 1) * n_embd],
+                    )?;
+                }
+                let w_gate = tensor_slice(bytes, &layer.ffn_gate, "ffn_gate.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.ffn_gate.ty,
+                    layer.ffn_gate.rows,
+                    layer.ffn_gate.cols,
+                    w_gate,
+                    &scratch.norm,
+                    &mut scratch.gate,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                let w_up = tensor_slice(bytes, &layer.ffn_up, "ffn_up.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.ffn_up.ty,
+                    layer.ffn_up.rows,
+                    layer.ffn_up.cols,
+                    w_up,
+                    &scratch.norm,
+                    &mut scratch.up,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                swiglu_in_place(&mut scratch.gate, &scratch.up)?;
+                let w_down = tensor_slice(bytes, &layer.ffn_down, "ffn_down.weight")?;
+                matmul_batch(
+                    kernel,
+                    layer.ffn_down.ty,
+                    layer.ffn_down.rows,
+                    layer.ffn_down.cols,
+                    w_down,
+                    &scratch.gate,
+                    &mut scratch.proj,
+                    batch,
+                    &senders,
+                    &done_rx,
+                )?;
+                for (x, p) in scratch.x.iter_mut().zip(scratch.proj.iter()) {
+                    *x += *p;
+                }
+            }
+
+            for b in 0..batch {
+                rms_norm(
+                    &scratch.x[b * n_embd..(b + 1) * n_embd],
+                    &self.output_norm,
+                    eps,
+                    &mut scratch.norm[b * n_embd..(b + 1) * n_embd],
+                )?;
+            }
+            let w_out = tensor_slice(bytes, &self.output, "output.weight")?;
+            matmul_batch(
+                kernel,
+                self.output.ty,
+                self.output.rows,
+                self.output.cols,
+                w_out,
+                &scratch.norm,
+                &mut scratch.logits,
+                batch,
+                &senders,
+                &done_rx,
+            )?;
+            // Dropping `senders` closes every worker channel; the scope joins
+            // all workers before returning.
+            drop(senders);
+            Ok(())
+        })?;
+        Ok(())
+    }
+}
+
+struct MatvecTask {
+    kernel: Kernel,
+    ty: QuantType,
+    cols: usize,
+    batch: usize,
+    y_rows: usize,
+    row_offset: usize,
+    partition_rows: usize,
+    weights: *const u8,
+    xs: *const f32,
+    y: *mut f32,
+}
+
+// SAFETY: the raw pointers refer to buffers owned by the scoped caller; each
+// task writes only to its own disjoint row partition of `y` and the main
+// thread waits for every worker before reading or mutating any buffer.
+unsafe impl Send for MatvecTask {}
+
+fn batch_thread_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn run_matvec_task(task: MatvecTask) -> Result<(), InferError> {
+    let row_bytes = task.ty.row_bytes(task.cols).ok_or_else(|| {
+        InferError::InvalidTensor(format!(
+            "columns {} are not aligned to {} block size {}",
+            task.cols,
+            task.ty.name(),
+            task.ty.block_size()
+        ))
+    })?;
+    let expected = task
+        .partition_rows
+        .checked_mul(row_bytes)
+        .ok_or(InferError::Overflow("batch matvec weights"))?;
+    // SAFETY: the caller validated the partition length before constructing
+    // the task and `weights` points at `expected` live bytes for the scope.
+    let weights = unsafe { std::slice::from_raw_parts(task.weights, expected) };
+    #[cfg(target_arch = "x86_64")]
+    if task.kernel.avx2
+        && matches!(task.ty, QuantType::Q8_0 | QuantType::Q4K | QuantType::Q6K)
+        && task.batch >= 2
+    {
+        let group_count = task.batch.div_ceil(5).max(1);
+        let group_size = task.batch.div_ceil(group_count);
+        for local in 0..task.partition_rows {
+            // SAFETY: `local < partition_rows` and `weights` has
+            // `partition_rows * row_bytes` bytes; AVX2 was detected. Wide
+            // batches are split into balanced groups of at most five tokens
+            // so the register-resident accumulators do not spill; the
+            // weight row stays hot in L1 across groups.
+            unsafe {
+                let row = weights.as_ptr().add(local * row_bytes);
+                let mut group_start = 0usize;
+                while group_start < task.batch {
+                    let count = group_size.min(task.batch - group_start);
+                    match count {
+                        1 => run_batched_row::<1>(
+                            task.ty,
+                            task.cols,
+                            row,
+                            task.xs.add(group_start * task.cols),
+                            task.y,
+                            task.y_rows,
+                            task.row_offset,
+                            local,
+                            group_start,
+                        ),
+                        2 => run_batched_row::<2>(
+                            task.ty,
+                            task.cols,
+                            row,
+                            task.xs.add(group_start * task.cols),
+                            task.y,
+                            task.y_rows,
+                            task.row_offset,
+                            local,
+                            group_start,
+                        ),
+                        3 => run_batched_row::<3>(
+                            task.ty,
+                            task.cols,
+                            row,
+                            task.xs.add(group_start * task.cols),
+                            task.y,
+                            task.y_rows,
+                            task.row_offset,
+                            local,
+                            group_start,
+                        ),
+                        4 => run_batched_row::<4>(
+                            task.ty,
+                            task.cols,
+                            row,
+                            task.xs.add(group_start * task.cols),
+                            task.y,
+                            task.y_rows,
+                            task.row_offset,
+                            local,
+                            group_start,
+                        ),
+                        5 => run_batched_row::<5>(
+                            task.ty,
+                            task.cols,
+                            row,
+                            task.xs.add(group_start * task.cols),
+                            task.y,
+                            task.y_rows,
+                            task.row_offset,
+                            local,
+                            group_start,
+                        ),
+                        _ => unreachable!(),
+                    }
+                    group_start += count;
+                }
+            }
+        }
+        return Ok(());
+    }
+    let block_bytes = 512 * 1024;
+    let block_rows = (block_bytes / row_bytes.max(1))
+        .max(1)
+        .min(task.partition_rows);
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(block_rows).map_err(|_| {
+        InferError::InvalidConfig("cannot allocate matvec block buffer".to_string())
+    })?;
+    scratch.resize(block_rows, 0.0_f32);
+    let mut local = 0usize;
+    while local < task.partition_rows {
+        let count = block_rows.min(task.partition_rows - local);
+        let w_block = &weights[local * row_bytes..(local + count) * row_bytes];
+        for b in 0..task.batch {
+            // SAFETY: `xs` points at `batch * cols` live values for the scope.
+            let x = unsafe { std::slice::from_raw_parts(task.xs.add(b * task.cols), task.cols) };
+            task.kernel
+                .matvec(task.ty, count, task.cols, w_block, x, &mut scratch[..count])?;
+            let offset = b * task.y_rows + task.row_offset + local;
+            // SAFETY: `y` has `batch * y_rows` elements (validated by the
+            // caller); each task owns a disjoint `row_offset..` partition and
+            // the main thread waits for all workers before reading.
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(task.y.add(offset), count);
+                dst.copy_from_slice(&scratch[..count]);
+            }
+        }
+        local += count;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn matmul_batch(
+    kernel: Kernel,
+    ty: QuantType,
+    rows: usize,
+    cols: usize,
+    weights: &[u8],
+    xs: &[f32],
+    ys: &mut [f32],
+    batch: usize,
+    senders: &[mpsc::Sender<MatvecTask>],
+    done_rx: &mpsc::Receiver<Result<(), InferError>>,
+) -> Result<(), InferError> {
+    let row_bytes = ty.row_bytes(cols).ok_or_else(|| {
+        InferError::InvalidTensor(format!(
+            "columns {cols} are not aligned to {} block size {}",
+            ty.name(),
+            ty.block_size()
+        ))
+    })?;
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or(InferError::Overflow("batch matmul weights"))?;
+    if weights.len() != expected {
+        return Err(InferError::InvalidTensor(format!(
+            "batch matmul weights are {} bytes, expected {expected}",
+            weights.len()
+        )));
+    }
+    let expected_x = batch
+        .checked_mul(cols)
+        .ok_or(InferError::Overflow("batch matmul input"))?;
+    if xs.len() < expected_x {
+        return Err(InferError::InvalidTensor(format!(
+            "batch matmul input is {} values, expected at least {expected_x}",
+            xs.len()
+        )));
+    }
+    let expected_y = batch
+        .checked_mul(rows)
+        .ok_or(InferError::Overflow("batch matmul output"))?;
+    if ys.len() < expected_y {
+        return Err(InferError::InvalidTensor(format!(
+            "batch matmul output is {} values, expected at least {expected_y}",
+            ys.len()
+        )));
+    }
+    if senders.is_empty() {
+        return Err(InferError::InvalidConfig(
+            "batch matmul requires at least one worker".to_string(),
+        ));
+    }
+    let workers = senders.len().min(rows.max(1));
+    let chunk = rows.div_ceil(workers);
+    let y = ys.as_mut_ptr();
+    let mut pending = 0usize;
+    for (worker, sender) in senders.iter().enumerate().take(workers) {
+        let row_offset = worker * chunk;
+        if row_offset >= rows {
+            break;
+        }
+        let partition_rows = chunk.min(rows - row_offset);
+        let weights_partition =
+            &weights[row_offset * row_bytes..(row_offset + partition_rows) * row_bytes];
+        let task = MatvecTask {
+            kernel,
+            ty,
+            cols,
+            batch,
+            y_rows: rows,
+            row_offset,
+            partition_rows,
+            weights: weights_partition.as_ptr(),
+            xs: xs.as_ptr(),
+            y,
+        };
+        sender
+            .send(task)
+            .map_err(|_| InferError::Dispatcher("matrix worker channel closed".to_string()))?;
+        pending += 1;
+    }
+    let mut first_error = None;
+    for _ in 0..pending {
+        match done_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                return Err(InferError::Dispatcher(
+                    "matrix worker completion channel closed".to_string(),
+                ));
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn read_f16_local(ptr: *const u8) -> f32 {
+    // SAFETY: callers guarantee two readable bytes at `ptr`.
+    let bits = unsafe { std::ptr::read_unaligned(ptr as *const u16) };
+    crate::quant::f16_to_f32(u16::from_le(bits))
+}
+
+#[inline]
+fn get_scale_min_k4_local(j: usize, q: &[u8; 12]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let d = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+        let m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn hsum256_local(v: std::arch::x86_64::__m256) -> f32 {
+    let mut lanes = [0.0_f32; 8];
+    // SAFETY: two AVX2 intrinsics write all eight lanes.
+    unsafe {
+        std::arch::x86_64::_mm256_storeu_ps(lanes.as_mut_ptr(), v);
+    }
+    (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]) + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]))
+}
+
+/// Batched row runner: compute `N` token dot products for one weight row.
+///
+/// # Safety
+///
+/// `w_row` must point at `cols` quantized values, `xs` at `N * cols` live
+/// `f32` values, `y` at `N * y_rows` valid `f32` slots, and AVX2 must be
+/// enabled on the current CPU.
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_batched_row<const N: usize>(
+    ty: QuantType,
+    cols: usize,
+    w_row: *const u8,
+    xs: *const f32,
+    y: *mut f32,
+    y_rows: usize,
+    row_offset: usize,
+    local: usize,
+    token_offset: usize,
+) {
+    let mut out = [0.0_f32; N];
+    // SAFETY: validated by the caller; AVX2 is enabled.
+    unsafe {
+        match ty {
+            QuantType::Q8_0 => dot_q8_0_batch::<N>(xs, cols, w_row, cols, &mut out),
+            QuantType::Q4K => dot_q4_k_batch::<N>(xs, cols, w_row, cols, &mut out),
+            QuantType::Q6K => dot_q6_k_batch::<N>(xs, cols, w_row, cols, &mut out),
+            QuantType::F32 | QuantType::F16 => unreachable!(),
+        }
+    }
+    for (b, value) in out.iter().enumerate() {
+        // SAFETY: each task owns a disjoint row partition; the offset stays
+        // inside the `batch * y_rows` output buffer.
+        unsafe {
+            *y.add((token_offset + b) * y_rows + row_offset + local) = *value;
+        }
+    }
+}
+
+/// Batched `Q8_0` dot identical in arithmetic order to [`crate::quant::Kernel`].
+///
+/// # Safety
+///
+/// AVX2 must be enabled; `xs` holds `N * x_stride` values, `w` holds
+/// `cols / 32 * 34` bytes and `cols` is a multiple of 32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn dot_q8_0_batch<const N: usize>(
+    xs: *const f32,
+    x_stride: usize,
+    w: *const u8,
+    cols: usize,
+    out: &mut [f32; N],
+) {
+    use std::arch::x86_64::*;
+    let blocks = cols / crate::quant::Q8_0_BLOCK_SIZE;
+    let mut totals = [_mm256_setzero_ps(); N];
+    let mut wp = w;
+    for blk in 0..blocks {
+        // SAFETY: `w` has `blocks * 34` readable bytes; `blk < blocks`.
+        let (d, qs) = unsafe { (read_f16_local(wp), wp.add(2)) };
+        let dv = _mm256_set1_ps(d);
+        let mut qf = [_mm256_setzero_ps(); 4];
+        for (k, slot) in qf.iter_mut().enumerate() {
+            // SAFETY: `qs` holds 32 bytes per block.
+            unsafe {
+                let q8 = _mm_loadl_epi64(qs.add(k * 8) as *const __m128i);
+                let q32 = _mm256_cvtepi8_epi32(q8);
+                *slot = _mm256_cvtepi32_ps(q32);
+            }
+        }
+        for b in 0..N {
+            let mut acc = _mm256_setzero_ps();
+            for k in 0..4 {
+                // SAFETY: `xs` has `N * x_stride` values and `cols` spans the
+                // current block; `k * 8` stays inside the 32-element block.
+                let xv = unsafe {
+                    _mm256_loadu_ps(
+                        xs.add(b * x_stride + blk * crate::quant::Q8_0_BLOCK_SIZE + k * 8),
+                    )
+                };
+                acc = _mm256_add_ps(acc, _mm256_mul_ps(xv, qf[k]));
+            }
+            totals[b] = _mm256_add_ps(totals[b], _mm256_mul_ps(acc, dv));
+        }
+        // SAFETY: one more 34-byte block remains for each iteration.
+        wp = unsafe { wp.add(crate::quant::Q8_0_TYPE_SIZE) };
+    }
+    for (b, total) in totals.iter().enumerate() {
+        // SAFETY: AVX2 is enabled.
+        out[b] = unsafe { hsum256_local(*total) };
+    }
+}
+
+/// Batched `Q4_K` dot identical in arithmetic order to [`crate::quant::Kernel`].
+///
+/// # Safety
+///
+/// AVX2 must be enabled; `xs` holds `N * x_stride` values, `w` holds
+/// `cols / 256 * 144` bytes and `cols` is a multiple of 256.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn dot_q4_k_batch<const N: usize>(
+    xs: *const f32,
+    x_stride: usize,
+    w: *const u8,
+    cols: usize,
+    out: &mut [f32; N],
+) {
+    use std::arch::x86_64::*;
+    let blocks = cols / crate::quant::Q4_K_BLOCK_SIZE;
+    let mut totals = [_mm256_setzero_ps(); N];
+    let mut wp = w;
+    let mask = _mm_set1_epi8(0x0f_i8);
+    for blk in 0..blocks {
+        // SAFETY: `w` has at least `blocks * 144` bytes; `blk < blocks`.
+        let (d, dmin, scales, qs) = unsafe {
+            let d = read_f16_local(wp);
+            let dmin = read_f16_local(wp.add(2));
+            let mut scales = [0u8; 12];
+            std::ptr::copy_nonoverlapping(wp.add(4), scales.as_mut_ptr(), 12);
+            (d, dmin, scales, wp.add(16))
+        };
+        let mut block_acc = [_mm256_setzero_ps(); N];
+        for group in 0..4 {
+            let is = group * 2;
+            let (sc1, m1) = get_scale_min_k4_local(is, &scales);
+            let (sc2, m2) = get_scale_min_k4_local(is + 1, &scales);
+            let d1 = _mm256_set1_ps(d * sc1 as f32);
+            let m1f = _mm256_set1_ps(dmin * m1 as f32);
+            let d2 = _mm256_set1_ps(d * sc2 as f32);
+            let m2f = _mm256_set1_ps(dmin * m2 as f32);
+            let mut acc1 = [_mm256_setzero_ps(); N];
+            let mut acc2 = [_mm256_setzero_ps(); N];
+            let mut sx1 = [_mm256_setzero_ps(); N];
+            let mut sx2 = [_mm256_setzero_ps(); N];
+            for k in 0..4 {
+                // SAFETY: `qs` has 128 bytes per block and each group reads
+                // 32 of them; `k * 8` stays inside the group slice.
+                let (lo_f, hi_f) = unsafe {
+                    let packed = _mm_loadl_epi64(qs.add(group * 32 + k * 8) as *const __m128i);
+                    let lo_bytes = _mm_and_si128(packed, mask);
+                    let hi_bytes = _mm_and_si128(_mm_srli_epi16::<4>(packed), mask);
+                    let lo_f = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo_bytes));
+                    let hi_f = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi_bytes));
+                    (lo_f, hi_f)
+                };
+                for b in 0..N {
+                    // SAFETY: `xs` has `N * x_stride` values; base and both
+                    // 32-element halves lie inside the current 256 block.
+                    let (x1, x2) = unsafe {
+                        let base = xs.add(
+                            b * x_stride + blk * crate::quant::Q4_K_BLOCK_SIZE + group * 64 + k * 8,
+                        );
+                        (_mm256_loadu_ps(base), _mm256_loadu_ps(base.add(32)))
+                    };
+                    acc1[b] = _mm256_add_ps(acc1[b], _mm256_mul_ps(x1, lo_f));
+                    acc2[b] = _mm256_add_ps(acc2[b], _mm256_mul_ps(x2, hi_f));
+                    sx1[b] = _mm256_add_ps(sx1[b], x1);
+                    sx2[b] = _mm256_add_ps(sx2[b], x2);
+                }
+            }
+            for b in 0..N {
+                let mut v = _mm256_mul_ps(acc1[b], d1);
+                v = _mm256_sub_ps(v, _mm256_mul_ps(sx1[b], m1f));
+                v = _mm256_add_ps(v, _mm256_mul_ps(acc2[b], d2));
+                v = _mm256_sub_ps(v, _mm256_mul_ps(sx2[b], m2f));
+                block_acc[b] = _mm256_add_ps(block_acc[b], v);
+            }
+        }
+        for b in 0..N {
+            totals[b] = _mm256_add_ps(totals[b], block_acc[b]);
+        }
+        // SAFETY: one more 144-byte block remains for each iteration.
+        wp = unsafe { wp.add(crate::quant::Q4_K_TYPE_SIZE) };
+    }
+    for (b, total) in totals.iter().enumerate() {
+        // SAFETY: AVX2 is enabled.
+        out[b] = unsafe { hsum256_local(*total) };
+    }
+}
+
+/// Batched `Q6_K` dot identical in arithmetic order to [`crate::quant::Kernel`].
+///
+/// # Safety
+///
+/// AVX2 must be enabled; `xs` holds `N * x_stride` values, `w` holds
+/// `cols / 256 * 210` bytes and `cols` is a multiple of 256.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::needless_range_loop)]
+unsafe fn dot_q6_k_batch<const N: usize>(
+    xs: *const f32,
+    x_stride: usize,
+    w: *const u8,
+    cols: usize,
+    out: &mut [f32; N],
+) {
+    use std::arch::x86_64::*;
+    let blocks = cols / crate::quant::Q6_K_BLOCK_SIZE;
+    let mut totals = [_mm256_setzero_ps(); N];
+    let mut wp = w;
+    let mask_low = _mm256_set1_epi32(0x0f);
+    let mask_two = _mm256_set1_epi32(0x03);
+    let thirty_two = _mm256_set1_ps(32.0);
+    for blk in 0..blocks {
+        // SAFETY: `w` has `blocks * 210` readable bytes and `blk < blocks`.
+        let (d, ql, qh, sc) = unsafe {
+            let base = wp;
+            (
+                read_f16_local(base.add(208)),
+                base,
+                base.add(128),
+                base.add(192),
+            )
+        };
+        let mut block_acc = [_mm256_setzero_ps(); N];
+        for half in 0..2usize {
+            // SAFETY: the half slice lies inside the current 210-byte block.
+            let (ql_half, qh_half, sc_half) =
+                unsafe { (ql.add(half * 64), qh.add(half * 32), sc.add(half * 8)) };
+            for chunk in 0..4usize {
+                let l = chunk * 8;
+                let is = l / 16;
+                // SAFETY: each chunk reads 8 bytes from valid 64/32-byte halves.
+                let (q1, q2, q3, q4) = unsafe {
+                    let ql0 =
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql_half.add(l) as *const __m128i));
+                    let ql1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64(
+                        ql_half.add(l + 32) as *const __m128i
+                    ));
+                    let qhv =
+                        _mm256_cvtepu8_epi32(_mm_loadl_epi64(qh_half.add(l) as *const __m128i));
+                    let lo0 = _mm256_and_si256(ql0, mask_low);
+                    let lo1 = _mm256_and_si256(ql1, mask_low);
+                    let hi0 = _mm256_and_si256(_mm256_srli_epi32::<4>(ql0), mask_low);
+                    let hi1 = _mm256_and_si256(_mm256_srli_epi32::<4>(ql1), mask_low);
+                    let q1 = _mm256_or_si256(
+                        lo0,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(qhv, mask_two)),
+                    );
+                    let q2 = _mm256_or_si256(
+                        lo1,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<2>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    let q3 = _mm256_or_si256(
+                        hi0,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<4>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    let q4 = _mm256_or_si256(
+                        hi1,
+                        _mm256_slli_epi32::<4>(_mm256_and_si256(
+                            _mm256_srli_epi32::<6>(qhv),
+                            mask_two,
+                        )),
+                    );
+                    (
+                        _mm256_sub_ps(_mm256_cvtepi32_ps(q1), thirty_two),
+                        _mm256_sub_ps(_mm256_cvtepi32_ps(q2), thirty_two),
+                        _mm256_sub_ps(_mm256_cvtepi32_ps(q3), thirty_two),
+                        _mm256_sub_ps(_mm256_cvtepi32_ps(q4), thirty_two),
+                    )
+                };
+                // SAFETY: scale bytes lie inside the current block.
+                let (s1, s2, s3, s4) = unsafe {
+                    (
+                        _mm256_set1_ps(*sc_half.add(is) as i8 as f32),
+                        _mm256_set1_ps(*sc_half.add(is + 2) as i8 as f32),
+                        _mm256_set1_ps(*sc_half.add(is + 4) as i8 as f32),
+                        _mm256_set1_ps(*sc_half.add(is + 6) as i8 as f32),
+                    )
+                };
+                for b in 0..N {
+                    // SAFETY: the offsets stay inside the current 128-element
+                    // half of the current 256-element block for token `b`.
+                    let (x1, x2, x3, x4) = unsafe {
+                        let base = xs.add(
+                            b * x_stride + blk * crate::quant::Q6_K_BLOCK_SIZE + half * 128 + l,
+                        );
+                        (
+                            _mm256_loadu_ps(base),
+                            _mm256_loadu_ps(base.add(32)),
+                            _mm256_loadu_ps(base.add(64)),
+                            _mm256_loadu_ps(base.add(96)),
+                        )
+                    };
+                    let mut term = _mm256_mul_ps(_mm256_mul_ps(x1, q1), s1);
+                    term = _mm256_add_ps(term, _mm256_mul_ps(_mm256_mul_ps(x2, q2), s2));
+                    term = _mm256_add_ps(term, _mm256_mul_ps(_mm256_mul_ps(x3, q3), s3));
+                    term = _mm256_add_ps(term, _mm256_mul_ps(_mm256_mul_ps(x4, q4), s4));
+                    block_acc[b] = _mm256_add_ps(block_acc[b], term);
+                }
+            }
+        }
+        let dv = _mm256_set1_ps(d);
+        for b in 0..N {
+            totals[b] = _mm256_add_ps(totals[b], _mm256_mul_ps(block_acc[b], dv));
+        }
+        // SAFETY: one more 210-byte block remains for each iteration.
+        wp = unsafe { wp.add(crate::quant::Q6_K_TYPE_SIZE) };
+    }
+    for (b, total) in totals.iter().enumerate() {
+        // SAFETY: AVX2 is enabled.
+        out[b] = unsafe { hsum256_local(*total) };
+    }
 }
 
 /// RMS normalization: `out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps)`.
@@ -977,5 +2005,91 @@ mod tests {
             softmax_in_place(&mut [f32::NAN]),
             Err(InferError::Numerical(_))
         ));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    #[allow(clippy::chunks_exact_to_as_chunks)]
+    fn batched_quant_kernels_are_bit_exact_with_single_token_kernels() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        const N: usize = 4;
+        const COLS: usize = 256;
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next_byte = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u8
+        };
+        let xs: Vec<f32> = (0..N * COLS).map(|i| ((i as f32) * 0.013).sin()).collect();
+        let x_stride = COLS;
+        for ty in [QuantType::Q8_0, QuantType::Q4K, QuantType::Q6K] {
+            let row_bytes = ty.row_bytes(COLS).expect("row bytes");
+            let mut w: Vec<u8> = (0..row_bytes).map(|_| next_byte()).collect();
+            match ty {
+                QuantType::Q8_0 => {
+                    for block in w.chunks_exact_mut(crate::quant::Q8_0_TYPE_SIZE) {
+                        block[0] = 0x00;
+                        block[1] = 0x3c;
+                    }
+                }
+                QuantType::Q4K => {
+                    for block in w.chunks_exact_mut(crate::quant::Q4_K_TYPE_SIZE) {
+                        block[0] = 0x00;
+                        block[1] = 0x3c;
+                        block[2] = 0x00;
+                        block[3] = 0x38;
+                    }
+                }
+                QuantType::Q6K => {
+                    for block in w.chunks_exact_mut(crate::quant::Q6_K_TYPE_SIZE) {
+                        block[208] = 0x00;
+                        block[209] = 0x3c;
+                        for scale in &mut block[192..208] {
+                            *scale = (*scale as i8).rem_euclid(9) as u8;
+                        }
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let mut out = [0.0_f32; N];
+            // SAFETY: AVX2 was detected, slices match COLS and the weight row
+            // length, and all pointers are live for the call.
+            unsafe {
+                match ty {
+                    QuantType::Q8_0 => {
+                        dot_q8_0_batch::<N>(xs.as_ptr(), x_stride, w.as_ptr(), COLS, &mut out)
+                    }
+                    QuantType::Q4K => {
+                        dot_q4_k_batch::<N>(xs.as_ptr(), x_stride, w.as_ptr(), COLS, &mut out)
+                    }
+                    QuantType::Q6K => {
+                        dot_q6_k_batch::<N>(xs.as_ptr(), x_stride, w.as_ptr(), COLS, &mut out)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            for b in 0..N {
+                let xb = &xs[b * COLS..(b + 1) * COLS];
+                // SAFETY: AVX2 was detected and lengths match the row.
+                let expected = unsafe {
+                    match ty {
+                        QuantType::Q8_0 => crate::quant::dot_q8_0_avx2(xb, &w),
+                        QuantType::Q4K => crate::quant::dot_q4_k_avx2(xb, &w),
+                        QuantType::Q6K => crate::quant::dot_q6_k_avx2(xb, &w),
+                        _ => unreachable!(),
+                    }
+                };
+                assert_eq!(
+                    out[b].to_bits(),
+                    expected.to_bits(),
+                    "{:?} batch token {b} drift: {} vs {expected}",
+                    ty,
+                    out[b]
+                );
+            }
+        }
     }
 }

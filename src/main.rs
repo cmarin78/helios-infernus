@@ -2,7 +2,7 @@
 
 use helios_infer::{
     CacheStats, DeviceMode, Engine, EngineOptions, GenerateParams, GpuLayers, InferError, KvQuant,
-    DEFAULT_CTX_LIMIT, DEFAULT_VRAM_BUDGET_BYTES,
+    SpecParams, DEFAULT_CTX_LIMIT, DEFAULT_VRAM_BUDGET_BYTES,
 };
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -58,10 +58,13 @@ USAGE:
   helios-infer generate <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>]
       [--prefix-file <path>] [--ctx-limit <n>] [--kv-quant q8_0|f16|f32]
       [--device cpu|vulkan|auto] [--gpu-layers <n|auto>] [--cache-stats]
+      [--draft-model <draft.gguf>] [--draft-k <n>] [--draft-device cpu|vulkan|auto]
+      [--spec-stats]
   helios-infer bench <model.gguf> [--prompt <text>]... [--max-tokens <n>] [--temp <f>]
       [--seed <n>] [--runs <n>] [--prefix-file <path>] [--ctx-limit <n>]
       [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
-      [--cache-stats]
+      [--cache-stats] [--draft-model <draft.gguf>] [--draft-k <n>]
+      [--draft-device cpu|vulkan|auto] [--spec-stats]
 
 DEFAULTS:
   generate: max-tokens=16 temp=0 seed=42 ctx-limit=4096 kv-quant=f32
@@ -72,6 +75,13 @@ DEFAULTS:
   --device vulkan forces the dlopen Vulkan backend (fails if unavailable);
   --device auto falls back to CPU when Vulkan is unavailable.
   --gpu-layers auto offloads all layers; <N> offloads the first N layers.
+
+SPECULATIVE DECODING:
+  --draft-model pairs a small draft model with the main target model.
+  --draft-k sets the draft burst length (default 4, range 1..=32).
+  --draft-device selects the draft backend (default: same as --device).
+  --spec-stats prints acceptance telemetry (gamma = accepted / drafted).
+  Greedy (--temp 0) output is token-exact against solo decoding.
 
 PREFIX CACHE:
   --prefix-file pins a shared prefix at slot 0. Prompts that do not already
@@ -92,8 +102,12 @@ struct Options {
     ctx_limit: Option<usize>,
     kv_quant: Option<KvQuant>,
     device: Option<DeviceMode>,
+    draft_device: Option<DeviceMode>,
     gpu_layers: Option<GpuLayers>,
     cache_stats: bool,
+    draft_model: Option<String>,
+    draft_k: Option<usize>,
+    spec_stats: bool,
 }
 
 fn flag_value<'a>(
@@ -162,10 +176,31 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
                 let raw = flag_value(args, &mut index, arg)?;
                 options.device = Some(DeviceMode::parse(raw)?);
             }
+            "--draft-device" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.draft_device = Some(DeviceMode::parse(raw)?);
+            }
             "--gpu-layers" => {
                 let raw = flag_value(args, &mut index, arg)?;
                 options.gpu_layers = Some(GpuLayers::parse(raw)?);
             }
+            "--draft-model" => {
+                options.draft_model = Some(flag_value(args, &mut index, arg)?.to_string());
+            }
+            "--draft-k" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                let k = raw.parse::<usize>().map_err(|_| {
+                    InferError::InvalidArgument(format!("invalid --draft-k `{raw}`"))
+                })?;
+                if k == 0 || k > helios_infer::speculative::MAX_DRAFT_K {
+                    return Err(InferError::InvalidArgument(format!(
+                        "--draft-k must be between 1 and {}",
+                        helios_infer::speculative::MAX_DRAFT_K
+                    )));
+                }
+                options.draft_k = Some(k);
+            }
+            "--spec-stats" => options.spec_stats = true,
             "--cache-stats" => options.cache_stats = true,
             "--help" | "-h" => {
                 print_usage();
@@ -253,6 +288,54 @@ fn open_engine(
     Ok((engine, pinned))
 }
 
+fn open_draft_engine(
+    model: &str,
+    options: &Options,
+    prefix_text: Option<&str>,
+) -> Result<(Engine, Option<usize>), InferError> {
+    let engine_options = EngineOptions {
+        ctx_limit: options.ctx_limit.unwrap_or(DEFAULT_CTX_LIMIT),
+        kv_quant: options.kv_quant.unwrap_or_default(),
+        device: options
+            .draft_device
+            .unwrap_or_else(|| options.device.unwrap_or_default()),
+        gpu_layers: options.gpu_layers.unwrap_or_default(),
+        vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+    };
+    let engine = Engine::open_with_options(model, engine_options)?;
+    let pinned = match prefix_text {
+        Some(text) => Some(engine.pin_prefix(text)?),
+        None => None,
+    };
+    Ok((engine, pinned))
+}
+
+fn validate_spec_flags(options: &Options) -> Result<(), InferError> {
+    if options.draft_k.is_some() && options.draft_model.is_none() {
+        return Err(InferError::InvalidArgument(
+            "--draft-k requires --draft-model".to_string(),
+        ));
+    }
+    if options.draft_device.is_some() && options.draft_model.is_none() {
+        return Err(InferError::InvalidArgument(
+            "--draft-device requires --draft-model".to_string(),
+        ));
+    }
+    if options.spec_stats && options.draft_model.is_none() {
+        return Err(InferError::InvalidArgument(
+            "--spec-stats requires --draft-model".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn spec_params_for(options: &Options) -> SpecParams {
+    SpecParams {
+        draft_k: options.draft_k.unwrap_or(SpecParams::default().draft_k),
+        ..SpecParams::default()
+    }
+}
+
 fn apply_pinned_prefix(prompt: String, prefix_text: Option<&str>) -> String {
     match prefix_text {
         Some(prefix) if !prompt.starts_with(prefix) => format!("{prefix}{prompt}"),
@@ -332,8 +415,12 @@ fn cmd_tokenize(args: &[String]) -> Result<(), InferError> {
         || options.ctx_limit.is_some()
         || options.kv_quant.is_some()
         || options.device.is_some()
+        || options.draft_device.is_some()
         || options.gpu_layers.is_some()
         || options.cache_stats
+        || options.draft_model.is_some()
+        || options.draft_k.is_some()
+        || options.spec_stats
     {
         return Err(InferError::InvalidArgument(
             "tokenize accepts only --prompt".to_string(),
@@ -357,6 +444,7 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
             "generate does not accept --runs".to_string(),
         ));
     }
+    validate_spec_flags(&options)?;
     let prefix_text = read_prefix_file(&options)?;
     let prompt = apply_pinned_prefix(resolve_prompt(&options, None)?, prefix_text.as_deref());
     let params = GenerateParams {
@@ -365,15 +453,32 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
         seed: options.seed.unwrap_or(42),
     };
     let (engine, _pinned) = open_engine(model, &options, prefix_text.as_deref())?;
+    let draft = match &options.draft_model {
+        Some(draft_model) => Some(open_draft_engine(
+            draft_model,
+            &options,
+            prefix_text.as_deref(),
+        )?),
+        None => None,
+    };
 
     let stdout = io::stdout();
     let mut out = stdout.lock();
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
-    let result = engine.generate(&prompt, &params, |piece| {
-        let _ = write!(out, "{piece}");
-        let _ = out.flush();
-    })?;
+    let result = match &draft {
+        Some((draft_engine, _pinned_draft)) => {
+            let spec_params = spec_params_for(&options);
+            engine.generate_speculative(draft_engine, &prompt, &params, &spec_params, |piece| {
+                let _ = write!(out, "{piece}");
+                let _ = out.flush();
+            })?
+        }
+        None => engine.generate(&prompt, &params, |piece| {
+            let _ = write!(out, "{piece}");
+            let _ = out.flush();
+        })?,
+    };
     let _ = writeln!(out);
     let _ = out.flush();
 
@@ -388,6 +493,14 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
         result.prefix_reused_tokens,
         result.prefix_hit,
     );
+    if let Some(draft) = &options.draft_model {
+        eprintln!("draft_model: {draft}");
+    }
+    if options.spec_stats {
+        if let Some(stats) = &result.spec {
+            eprintln!("spec_stats: {}", stats.summary());
+        }
+    }
     if options.cache_stats {
         let stats = engine.cache_stats();
         eprintln!("{}", format_cache_stats(&engine, &stats));
@@ -398,6 +511,7 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
 fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     let model = model_path(args)?;
     let options = parse_options(&args[1..])?;
+    validate_spec_flags(&options)?;
     let prefix_text = read_prefix_file(&options)?;
     let prompts: Vec<String> = resolve_prompts(&options, Some("The capital of France is"))?
         .into_iter()
@@ -419,8 +533,22 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     let load_start = Instant::now();
     let (engine, pinned_tokens) = open_engine(model, &options, prefix_text.as_deref())?;
     let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+    let draft_load_start = Instant::now();
+    let draft = match &options.draft_model {
+        Some(draft_model) => Some(open_draft_engine(
+            draft_model,
+            &options,
+            prefix_text.as_deref(),
+        )?),
+        None => None,
+    };
+    let draft_load_ms = draft_load_start.elapsed().as_secs_f64() * 1000.0;
     println!("model: {model}");
     println!("load_ms: {load_ms:.3}");
+    if let Some(draft_model) = &options.draft_model {
+        println!("draft_model: {draft_model}");
+        println!("draft_load_ms: {draft_load_ms:.3}");
+    }
     let gpu_layers = engine.model().gpu_layers();
     if gpu_layers > 0 {
         println!("device: vulkan");
@@ -450,28 +578,52 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     }
 
     let mut rates = Vec::new();
+    let mut gammas = Vec::new();
+    let spec_params = spec_params_for(&options);
     for run in 1..=runs {
         for (prompt_index, prompt) in prompts.iter().enumerate() {
-            let result = engine.generate(prompt, &params, |_| {})?;
+            let result = match &draft {
+                Some((draft_engine, _pinned_draft)) => engine.generate_speculative(
+                    draft_engine,
+                    prompt,
+                    &params,
+                    &spec_params,
+                    |_| {},
+                )?,
+                None => engine.generate(prompt, &params, |_| {})?,
+            };
             let rate = result.tokens_per_second();
             rates.push(rate);
+            if let Some(stats) = &result.spec {
+                gammas.push(stats.gamma());
+            }
+            let spec_suffix = match &result.spec {
+                Some(stats) => format!(
+                    " spec_gamma={:.4} spec_final_k={} spec_fallback={}",
+                    stats.gamma(),
+                    stats.final_k,
+                    stats.fallback
+                ),
+                None => String::new(),
+            };
             if prompts.len() == 1 {
                 println!(
                     "run {run}: prompt_tokens={} generated_tokens={} prefill_ms={:.3} \
-                     decode_ms={:.3} tok_per_s={:.3} prefix_reused_tokens={} prefix_hit={}",
+                     decode_ms={:.3} tok_per_s={:.3} prefix_reused_tokens={} prefix_hit={}{}",
                     result.prompt_tokens,
                     result.tokens.len(),
                     result.prefill.as_secs_f64() * 1000.0,
                     result.decode.as_secs_f64() * 1000.0,
                     rate,
                     result.prefix_reused_tokens,
-                    result.prefix_hit
+                    result.prefix_hit,
+                    spec_suffix
                 );
             } else {
                 println!(
                     "run {run} prompt {}/{}: prompt_tokens={} generated_tokens={} \
                      prefill_ms={:.3} decode_ms={:.3} tok_per_s={:.3} \
-                     prefix_reused_tokens={} prefix_hit={}",
+                     prefix_reused_tokens={} prefix_hit={}{}",
                     prompt_index + 1,
                     prompts.len(),
                     result.prompt_tokens,
@@ -480,13 +632,23 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
                     result.decode.as_secs_f64() * 1000.0,
                     rate,
                     result.prefix_reused_tokens,
-                    result.prefix_hit
+                    result.prefix_hit,
+                    spec_suffix
                 );
+            }
+            if options.spec_stats {
+                if let Some(stats) = &result.spec {
+                    println!("spec_stats: {}", stats.summary());
+                }
             }
         }
     }
     let mean = rates.iter().sum::<f64>() / rates.len() as f64;
     println!("mean_tok_per_s: {mean:.3}");
+    if !gammas.is_empty() {
+        let mean_gamma = gammas.iter().sum::<f64>() / gammas.len() as f64;
+        println!("mean_spec_gamma: {mean_gamma:.4}");
+    }
     if options.cache_stats {
         let stats = engine.cache_stats();
         println!("{}", format_cache_stats(&engine, &stats));

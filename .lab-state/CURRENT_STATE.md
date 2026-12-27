@@ -15,8 +15,9 @@
 | **Phase 0** — Baseline (`llama.cpp`) | `feat/phase0-baseline` | `../helios-infer-phase0` | [`specs/PHASE_0_BASELINE.md`](../specs/PHASE_0_BASELINE.md) | [`prompts/PHASE_0_DEEPSEEK.md`](../prompts/PHASE_0_DEEPSEEK.md) | `DONE` (merged `566ed31`) |
 | **Phase 1** — GGUF + CPU `Q8_0`/`Q4_K` | `feat/phase1-cpu-core` | `../helios-infer-phase1` | [`specs/PHASE_1_CPU_CORE.md`](../specs/PHASE_1_CPU_CORE.md) | [`prompts/PHASE_1_DEEPSEEK.md`](../prompts/PHASE_1_DEEPSEEK.md) | `DONE` (merged `fd608be`) |
 | **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `DONE` (merged `ef97d14`) |
-| **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `READY_TO_DISPATCH` |
-| **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `QUEUED` (after Phase 3) |
+| **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `DONE` (merged `66236b1`) |
+| **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `QUEUED` (after Phase 3B) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -43,6 +44,15 @@
 - **Exact parity:** `0.000000` max logit drift cached vs cold within each format (`f32`, `f16`, `q8_0`).
 - **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`51 passed, 0 failed`).
 
+## Verified Phase 3 Vulkan Backend (`66236b1`)
+
+- **Stripped binary:** **`745,864 B`** (~729 KiB, `< 5 MB`), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s` (`libvulkan`/`libcudart`/`libcublas` absent).
+- **`0.5B Q8_0` Vulkan (RTX 4060 Ti):** **`255.93 tok/s`** live E2E (`prefill_ms=21.02`, `decode_ms=62.52`); worker bench `241.73 tok/s` (`3.58×` vs `llama.cpp` CPU), `318.84 ms` cold-start, `816 MiB` GPU.
+- **`3B Q8_0` Vulkan (RTX 4060 Ti):** **`49.65 tok/s`** (`4.24×` vs `llama.cpp` CPU `11.71 tok/s`), `1,059.19 ms` cold-start, `3,791 MiB` GPU, prefix cache `21.4×` TTFT (`10,033 → 469 ms`).
+- **GPU vs CPU parity:** `max abs diff = 0.000021` (`0.5B`), `0.000023` partial offload, `0.000000` prefix cache drift, byte-identical greedy on `3B`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`58 passed, 0 failed`).
+- **Blocker discovered cleanly:** `Qwen2.5-7B/14B-Q4_K_M` contain `Q6_K` (GGML type 14) tensors — queued in `Phase 3B`.
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_3_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase3` (opt-in Vulkan compute backend via `dlopen`, zero C link). Note: check whether GPU VRAM is free before running the `7B`/`14B` RTX 4060 Ti benchmark against `llama-server`.
+Dispatch `prompts/PHASE_3B_Q6K_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase3b-q6k` to add `Q6_K` CPU + Vulkan support and benchmark `Qwen2.5-7B/14B-Instruct-Q4_K_M.gguf` on RTX 4060 Ti.

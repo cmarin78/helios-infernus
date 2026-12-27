@@ -18,7 +18,7 @@
 | **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `DONE` (merged `66236b1`) |
 | **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `DONE` (merged `93fad6b`) |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
-| **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -74,6 +74,20 @@
   - `P3` (`tail_2 reasoning`): `1.907 → 9.192 tok/s` (**`4.8×`**, `gamma=0.42`)
 - **Known gap (next frontier):** Vulkan shaders currently only run single-token `matvec` (no batched verify / batched prefill yet), so GPU speculative falls back to sequential early-stop instead of beating solo GPU (`16.44 tok/s` on `7B`).
 
+## Verified Phase 5 Vulkan Batched Matmul + Tuning (`a4e53dd`)
+
+- **Stripped binary:** **`1,068,456 B`** (`1.02 MiB`, `< 1.5 MB` target), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`78 passed, 0 failed`), `spirv-val --target-env vulkan1.0` PASS on all 6 `.spv`.
+- **RTX 4060 Ti Antes (`b00c3ee`) → Después:**
+  - `14B Q4_K_M` solo decode: `8.265 → 21.354 tok/s` (**`2.58×`**), prefill `622.4 → 68.8 ms` (**`9.0×`**).
+  - `7B Q4_K_M` solo decode: `15.996 → 45.689 tok/s` (**`2.86×`**), prefill `321.7 → 37.7 ms` (**`8.5×`**).
+  - `3B Q8_0` cold prefill (477-token Synap prompt): **`10,041.0 → 798.7 ms`** (**`12.6×`**).
+- **GPU Speculative (`0.5B` Vulkan draft → main Vulkan batched verify, `k=4`, byte-identical SHA-256 greedy):**
+  - `7B P1`: `46.11 → 79.32 tok/s` (**`1.72×`**, `gamma=0.75`) · `7B P2`: `46.19 → 56.54 tok/s` (**`1.22×`**)
+  - `14B P1`: `21.60 → 49.84 tok/s` (**`2.31×`**, `gamma=0.78` — **beats `llama.cpp` CUDA `~38 tok/s` by +31%!**)
+  - `14B P2`: `21.53 → 49.11 tok/s` (**`2.28×`**, `gamma=0.82`)
+  - `14B P3`: `21.52 → 38.72 tok/s` (**`1.80×`**, `gamma=0.59`)
+
 ## Next Single Action
 
-Design & execute **Phase 5 (Vulkan Batched Matmul + `Q4_K`/`Q6_K` Bandwidth Tuning)** so prefill TTFT drops from seconds to tens of milliseconds and speculative verify runs batched on RTX 4060 Ti (target: surpass `llama.cpp` CUDA `~38 tok/s` on `14B Q4_K_M`).
+Target achieved! Choose next direction: (a) local HTTP/stdio server mode or Helios integration (`nano-llm` sidecar under `nano-jail`), (b) `14B` `llama.cpp` CUDA apples-to-apples re-run when GPU is idle, or (c) `1.58-bit` ternary / multi-GPU Vulkan split (RTX 4060 Ti + RX 6700 XT).

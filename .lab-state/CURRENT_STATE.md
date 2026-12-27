@@ -13,8 +13,8 @@
 | Phase | Branch | Worktree | Spec | Prompt | Status |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Phase 0** — Baseline (`llama.cpp`) | `feat/phase0-baseline` | `../helios-infer-phase0` | [`specs/PHASE_0_BASELINE.md`](../specs/PHASE_0_BASELINE.md) | [`prompts/PHASE_0_DEEPSEEK.md`](../prompts/PHASE_0_DEEPSEEK.md) | `DONE` (merged `566ed31`) |
-| **Phase 1** — GGUF + CPU `Q8_0`/`Q4_K` | `feat/phase1-cpu-core` | `../helios-infer-phase1` | [`specs/PHASE_1_CPU_CORE.md`](../specs/PHASE_1_CPU_CORE.md) | [`prompts/PHASE_1_DEEPSEEK.md`](../prompts/PHASE_1_DEEPSEEK.md) | `READY_TO_DISPATCH` |
-| **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `QUEUED` (after Phase 1) |
+| **Phase 1** — GGUF + CPU `Q8_0`/`Q4_K` | `feat/phase1-cpu-core` | `../helios-infer-phase1` | [`specs/PHASE_1_CPU_CORE.md`](../specs/PHASE_1_CPU_CORE.md) | [`prompts/PHASE_1_DEEPSEEK.md`](../prompts/PHASE_1_DEEPSEEK.md) | `DONE` (merged `fd608be`) |
+| **Phase 2** — Arena KV + Prefix Cache | `feat/phase2-arena-prefix-cache` | `../helios-infer-phase2` | [`specs/PHASE_2_ARENA_PREFIX_CACHE.md`](../specs/PHASE_2_ARENA_PREFIX_CACHE.md) | [`prompts/PHASE_2_DEEPSEEK.md`](../prompts/PHASE_2_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 | **Phase 3** — Vulkan `dlopen` Backend | `feat/phase3-vulkan-backend` | `../helios-infer-phase3` | [`specs/PHASE_3_VULKAN_BACKEND.md`](../specs/PHASE_3_VULKAN_BACKEND.md) | [`prompts/PHASE_3_DEEPSEEK.md`](../prompts/PHASE_3_DEEPSEEK.md) | `QUEUED` (after Phase 2) |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `QUEUED` (after Phase 3) |
 
@@ -25,6 +25,15 @@
 - `cpu-3b-q8_0`: cold-start `3,436.55 ms`, peak RSS `4,129,912 KB`, cold TTFT `347.84 ms` -> steady `145.07 ms` (`2.40×`, `95.6%` cache hit), decode `11.71 tok/s`.
 - `gpu-14b-q4_k_m`: skipped cleanly (ComfyUI held `120 MiB` VRAM). Re-run once GPU is free before Phase 3 comparison.
 
+## Verified Phase 1 CPU Core (`fd608be`)
+
+- **Zero Cargo dependencies** (`[dependencies]` empty); `ldd` closure = `libc` / `libm` / `libgcc_s` (`~3.41 MiB` vs `1,058.18 MiB` `llama.cpp` + CUDA).
+- **Stripped binary:** **`532,936 B`** (~520 KiB, `lto = "fat"`, `strip = "symbols"`).
+- **Cold-start:** `66.28 ms` (`9.3×` faster than `llama-server` `616.84 ms`).
+- **Peak RSS:** `557,480 KB` (`−51%` vs `llama-server` `1,144,724 KB`).
+- **Decode (`qwen2.5-0.5b-instruct-q8_0.gguf`, single-threaded):** `47.5–48.1 tok/s` (parity verified on 477-token Synap prompt).
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`33 passed, 0 failed`).
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_1_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase1` (rebased onto `main` `566ed31`) and audit the resulting GGUF + CPU `Q8_0`/`Q4_K` crate.
+Dispatch `prompts/PHASE_2_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase2` (bounded Arena KV-cache with `Q8_0`/`f16`/`f32` + byte-identical Prefix Cache).

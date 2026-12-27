@@ -19,6 +19,7 @@
 | **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `DONE` (merged `93fad6b`) |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
+| **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -88,6 +89,11 @@
   - `14B P2`: `21.53 → 49.11 tok/s` (**`2.28×`**, `gamma=0.82`)
   - `14B P3`: `21.52 → 38.72 tok/s` (**`1.80×`**, `gamma=0.59`)
 
+## Verified Apples-to-Apples A/B (`14B Q4_K_M`, RTX 4060 Ti, 64 tok, `temp=0`)
+
+- `llama.cpp` CUDA (`b12284`, `1,058.18 MiB` closure): solo `30.03 tok/s` (P1) / `30.09 tok/s` (P2); prefill `41.84 ms` (5 tok) / `56.98 ms` (13 tok); VRAM `9,341 MiB`.
+- `helios-infer` Vulkan (`1.02 MiB`, `0` C/CUDA deps): solo `20.82 tok/s` (P1) / `20.79 tok/s` (P2); prefill `68.43 ms` / `128.13 ms`; **spec `k=4` `43.29 tok/s` (`+44.2%` vs CUDA) / `45.26 tok/s` (`+50.4%` vs CUDA)**.
+
 ## Next Single Action
 
-Target achieved! Choose next direction: (a) local HTTP/stdio server mode or Helios integration (`nano-llm` sidecar under `nano-jail`), (b) `14B` `llama.cpp` CUDA apples-to-apples re-run when GPU is idle, or (c) `1.58-bit` ternary / multi-GPU Vulkan split (RTX 4060 Ti + RX 6700 XT).
+Dispatch `prompts/PHASE_6_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase6` (Track A: close solo Vulkan gap vs `30.03 tok/s` CUDA + Track B: isolated `1.58-bit` ternary prototype & bandwidth microbench).

@@ -14,7 +14,9 @@
 
 use crate::error::InferError;
 use crate::kv_arena::KvArena;
-use crate::model::{ForwardScratch, LayerWeights, Model, ModelConfig, TensorRef};
+use crate::model::{
+    BatchScratch, ForwardScratch, LayerWeights, Model, ModelConfig, TensorRef, MAX_BATCH_TOKENS,
+};
 use crate::quant::{f16_to_f32, QuantType, Q6_K_BLOCK_SIZE, Q6_K_TYPE_SIZE};
 use crate::vulkan::loader::{self, *};
 use std::ffi::c_void;
@@ -33,6 +35,18 @@ const PUSH_CONSTANT_BYTES: u32 = 64;
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
 /// Word-aligned device stride of one repacked `Q6_K` super-block (`210 -> 212`).
 const Q6_K_DEVICE_BLOCK_SIZE: usize = 212;
+/// `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC` (used by the batched per-token
+/// descriptors so slot offsets ride on `vkCmdBindDescriptorSets`).
+const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: u32 = 9;
+/// Per-token slot alignment for batched activation buffers. Vulkan caps
+/// `minStorageBufferOffsetAlignment` at 256 bytes, so aligning slots to 256
+/// keeps every dynamic descriptor offset valid on every device.
+const BATCH_SLOT_ALIGNMENT: usize = 256;
+
+fn align_slot_bytes(bytes: usize) -> usize {
+    let mask = BATCH_SLOT_ALIGNMENT - 1;
+    bytes.saturating_add(mask) & !mask
+}
 
 /// Raw device-local or host-visible buffer with its bound allocation.
 struct BufferGuard {
@@ -353,10 +367,18 @@ struct DescriptorSetLayoutGuard {
 
 impl DescriptorSetLayoutGuard {
     fn create(device: &DeviceGuard) -> Result<Self, InferError> {
+        Self::create_with_type(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+    }
+
+    fn create_dynamic(device: &DeviceGuard) -> Result<Self, InferError> {
+        Self::create_with_type(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+    }
+
+    fn create_with_type(device: &DeviceGuard, descriptor_type: u32) -> Result<Self, InferError> {
         let bindings: [loader::VkDescriptorSetLayoutBinding; NUM_BINDINGS] =
             std::array::from_fn(|binding| loader::VkDescriptorSetLayoutBinding {
                 binding: binding as u32,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_type,
                 descriptor_count: 1,
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: ptr::null(),
@@ -532,21 +554,38 @@ struct DescriptorPoolGuard {
 }
 
 impl DescriptorPoolGuard {
-    fn create(device: &DeviceGuard, max_sets: u32) -> Result<Self, InferError> {
-        let descriptors = max_sets
-            .checked_mul(NUM_BINDINGS as u32)
-            .ok_or(InferError::Overflow("Vulkan descriptor pool size"))?;
-        let size = loader::VkDescriptorPoolSize {
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: descriptors,
-        };
+    fn create(
+        device: &DeviceGuard,
+        static_sets: u32,
+        dynamic_sets: u32,
+    ) -> Result<Self, InferError> {
+        let mut sizes = Vec::with_capacity(2);
+        if static_sets > 0 {
+            sizes.push(loader::VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: static_sets
+                    .checked_mul(NUM_BINDINGS as u32)
+                    .ok_or(InferError::Overflow("Vulkan descriptor pool size"))?,
+            });
+        }
+        if dynamic_sets > 0 {
+            sizes.push(loader::VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                descriptor_count: dynamic_sets
+                    .checked_mul(NUM_BINDINGS as u32)
+                    .ok_or(InferError::Overflow("Vulkan descriptor pool size"))?,
+            });
+        }
+        let max_sets = static_sets
+            .checked_add(dynamic_sets)
+            .ok_or(InferError::Overflow("Vulkan descriptor pool sets"))?;
         let create = loader::VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
             max_sets,
-            pool_size_count: 1,
-            p_pool_sizes: &size,
+            pool_size_count: sizes.len() as u32,
+            p_pool_sizes: sizes.as_ptr(),
         };
         let mut raw: DescriptorPool = ptr::null_mut();
         // SAFETY: the create info and size are live for the call.
@@ -1062,16 +1101,17 @@ fn allocate_descriptor_set(
     Ok(set)
 }
 
-fn update_descriptor_set(
+fn update_descriptor_set_specs(
     device: &DeviceGuard,
     set: DescriptorSet,
-    buffers: [&BufferGuard; NUM_BINDINGS],
+    descriptor_type: u32,
+    specs: [(&BufferGuard, u64, u64); NUM_BINDINGS],
 ) -> Result<(), InferError> {
     let infos: [loader::VkDescriptorBufferInfo; NUM_BINDINGS] =
         std::array::from_fn(|i| loader::VkDescriptorBufferInfo {
-            buffer: buffers[i].raw,
-            offset: 0,
-            range: buffers[i].size,
+            buffer: specs[i].0.raw,
+            offset: specs[i].1,
+            range: specs[i].2,
         });
     let writes: [loader::VkWriteDescriptorSet; NUM_BINDINGS] =
         std::array::from_fn(|i| loader::VkWriteDescriptorSet {
@@ -1081,7 +1121,7 @@ fn update_descriptor_set(
             dst_binding: i as u32,
             dst_array_element: 0,
             descriptor_count: 1,
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_type,
             p_image_info: ptr::null(),
             p_buffer_info: &infos[i],
             p_texel_buffer_view: ptr::null(),
@@ -1099,13 +1139,25 @@ fn update_descriptor_set(
     Ok(())
 }
 
-fn record_dispatch(
+fn update_descriptor_set(
+    device: &DeviceGuard,
+    set: DescriptorSet,
+    buffers: [&BufferGuard; NUM_BINDINGS],
+) -> Result<(), InferError> {
+    let specs: [(&BufferGuard, u64, u64); NUM_BINDINGS] =
+        std::array::from_fn(|i| (buffers[i], 0, buffers[i].size));
+    update_descriptor_set_specs(device, set, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, specs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_dispatch_inner(
     ctx: &VulkanContext,
     pipeline: &PipelineGuard,
     layout: &PipelineLayoutGuard,
     set: DescriptorSet,
     push_words: &[u32],
     grid: (u32, u32, u32),
+    dynamic_offsets: Option<&[u32; NUM_BINDINGS]>,
     barrier: bool,
 ) -> Result<(), InferError> {
     let sets = [set];
@@ -1117,16 +1169,32 @@ fn record_dispatch(
             VK_PIPELINE_BIND_POINT_COMPUTE,
             pipeline.raw,
         );
-        (ctx.api.cmd_bind_descriptor_sets)(
-            ctx.command_buffer,
-            VK_PIPELINE_BIND_POINT_COMPUTE,
-            layout.raw,
-            0,
-            1,
-            sets.as_ptr(),
-            0,
-            ptr::null(),
-        );
+        match dynamic_offsets {
+            Some(offsets) => {
+                (ctx.api.cmd_bind_descriptor_sets)(
+                    ctx.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    layout.raw,
+                    0,
+                    1,
+                    sets.as_ptr(),
+                    NUM_BINDINGS as u32,
+                    offsets.as_ptr(),
+                );
+            }
+            None => {
+                (ctx.api.cmd_bind_descriptor_sets)(
+                    ctx.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    layout.raw,
+                    0,
+                    1,
+                    sets.as_ptr(),
+                    0,
+                    ptr::null(),
+                );
+            }
+        }
         if !push_words.is_empty() {
             (ctx.api.cmd_push_constants)(
                 ctx.command_buffer,
@@ -1145,11 +1213,49 @@ fn record_dispatch(
     Ok(())
 }
 
+fn record_dispatch(
+    ctx: &VulkanContext,
+    pipeline: &PipelineGuard,
+    layout: &PipelineLayoutGuard,
+    set: DescriptorSet,
+    push_words: &[u32],
+    grid: (u32, u32, u32),
+    barrier: bool,
+) -> Result<(), InferError> {
+    record_dispatch_inner(ctx, pipeline, layout, set, push_words, grid, None, barrier)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_dispatch_dynamic(
+    ctx: &VulkanContext,
+    pipeline: &PipelineGuard,
+    layout: &PipelineLayoutGuard,
+    set: DescriptorSet,
+    push_words: &[u32],
+    grid: (u32, u32, u32),
+    dynamic_offsets: &[u32; NUM_BINDINGS],
+    barrier: bool,
+) -> Result<(), InferError> {
+    record_dispatch_inner(
+        ctx,
+        pipeline,
+        layout,
+        set,
+        push_words,
+        grid,
+        Some(dynamic_offsets),
+        barrier,
+    )
+}
+
 #[allow(dead_code)]
 struct ShaderModules {
     q8_0: ShaderModuleGuard,
     q4_k: ShaderModuleGuard,
     q6_k: ShaderModuleGuard,
+    q8_0_matmul: ShaderModuleGuard,
+    q4_k_matmul: ShaderModuleGuard,
+    q6_k_matmul: ShaderModuleGuard,
     rmsnorm: ShaderModuleGuard,
     rope: ShaderModuleGuard,
     swiglu: ShaderModuleGuard,
@@ -1160,16 +1266,25 @@ struct Pipelines {
     q8_0: PipelineGuard,
     q4_k: PipelineGuard,
     q6_k: PipelineGuard,
+    q8_0_matmul: PipelineGuard,
+    q4_k_matmul: PipelineGuard,
+    q6_k_matmul: PipelineGuard,
     rmsnorm: PipelineGuard,
     rope: PipelineGuard,
     swiglu: PipelineGuard,
     attn: PipelineGuard,
+    /// Token-wise kernels bound with the dynamic-offset descriptor set layout.
+    rmsnorm_b: PipelineGuard,
+    rope_b: PipelineGuard,
+    swiglu_b: PipelineGuard,
+    attn_b: PipelineGuard,
 }
 
 impl Pipelines {
     fn create(
         device: &DeviceGuard,
         layout: &PipelineLayoutGuard,
+        batch_layout: &PipelineLayoutGuard,
     ) -> Result<(ShaderModules, Pipelines), InferError> {
         let q8_0 =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matvec.spv"))?;
@@ -1177,6 +1292,12 @@ impl Pipelines {
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_matvec.spv"))?;
         let q6_k =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q6_k_matvec.spv"))?;
+        let q8_0_matmul =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matmul.spv"))?;
+        let q4_k_matmul =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_matmul.spv"))?;
+        let q6_k_matmul =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q6_k_matmul.spv"))?;
         let rmsnorm_mod =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/rmsnorm.spv"))?;
         let rope_mod = ShaderModuleGuard::create(device, include_bytes!("../../shaders/rope.spv"))?;
@@ -1188,16 +1309,26 @@ impl Pipelines {
             q8_0: PipelineGuard::create(device, layout.raw, q8_0.raw)?,
             q4_k: PipelineGuard::create(device, layout.raw, q4_k.raw)?,
             q6_k: PipelineGuard::create(device, layout.raw, q6_k.raw)?,
+            q8_0_matmul: PipelineGuard::create(device, layout.raw, q8_0_matmul.raw)?,
+            q4_k_matmul: PipelineGuard::create(device, layout.raw, q4_k_matmul.raw)?,
+            q6_k_matmul: PipelineGuard::create(device, layout.raw, q6_k_matmul.raw)?,
             rmsnorm: PipelineGuard::create(device, layout.raw, rmsnorm_mod.raw)?,
             rope: PipelineGuard::create(device, layout.raw, rope_mod.raw)?,
             swiglu: PipelineGuard::create(device, layout.raw, swiglu_mod.raw)?,
             attn: PipelineGuard::create(device, layout.raw, attn_mod.raw)?,
+            rmsnorm_b: PipelineGuard::create(device, batch_layout.raw, rmsnorm_mod.raw)?,
+            rope_b: PipelineGuard::create(device, batch_layout.raw, rope_mod.raw)?,
+            swiglu_b: PipelineGuard::create(device, batch_layout.raw, swiglu_mod.raw)?,
+            attn_b: PipelineGuard::create(device, batch_layout.raw, attn_mod.raw)?,
         };
         Ok((
             ShaderModules {
                 q8_0,
                 q4_k,
                 q6_k,
+                q8_0_matmul,
+                q4_k_matmul,
+                q6_k_matmul,
                 rmsnorm: rmsnorm_mod,
                 rope: rope_mod,
                 swiglu: swiglu_mod,
@@ -1212,6 +1343,14 @@ impl Pipelines {
             MatvecKind::Q8_0 => &self.q8_0,
             MatvecKind::Q4K => &self.q4_k,
             MatvecKind::Q6K => &self.q6_k,
+        }
+    }
+
+    fn matmul(&self, kind: MatvecKind) -> &PipelineGuard {
+        match kind {
+            MatvecKind::Q8_0 => &self.q8_0_matmul,
+            MatvecKind::Q4K => &self.q4_k_matmul,
+            MatvecKind::Q6K => &self.q6_k_matmul,
         }
     }
 }
@@ -1298,6 +1437,98 @@ struct OutputSets {
     matvec: DescriptorSet,
 }
 
+/// Padded per-token byte strides of the persistent batched activation buffers.
+#[derive(Clone, Copy)]
+struct BatchStrides {
+    n_embd: u64,
+    kv_dim: u64,
+    n_ff: u64,
+    vocab: u64,
+    scores: u64,
+    half: u64,
+    kv_staging: u64,
+}
+
+impl BatchStrides {
+    fn new(config: &ModelConfig, capacity: usize, layers: usize) -> Self {
+        let stride = |elems: usize| align_slot_bytes(elems.saturating_mul(4)) as u64;
+        Self {
+            n_embd: stride(config.n_embd),
+            kv_dim: stride(config.kv_dim),
+            n_ff: stride(config.n_ff),
+            vocab: stride(config.vocab_size),
+            scores: stride(config.n_head.saturating_mul(capacity)),
+            half: stride(config.head_dim / 2),
+            kv_staging: stride(layers.saturating_mul(2).saturating_mul(config.kv_dim)),
+        }
+    }
+
+    fn device_bytes(&self) -> u64 {
+        let per_slot = self
+            .n_embd
+            .saturating_mul(4)
+            .saturating_add(self.kv_dim.saturating_mul(2))
+            .saturating_add(self.n_ff.saturating_mul(2))
+            .saturating_add(self.vocab)
+            .saturating_add(self.scores)
+            .saturating_add(self.half.saturating_mul(2))
+            .saturating_add(self.kv_staging);
+        (MAX_BATCH_TOKENS as u64).saturating_mul(per_slot)
+    }
+
+    fn host_bytes(&self) -> u64 {
+        (MAX_BATCH_TOKENS as u64).saturating_mul(self.vocab.saturating_add(self.kv_staging))
+    }
+}
+
+/// Persistent device/host activations for batched (`B` tokens) GPU passes.
+struct BatchActivations {
+    x: BufferGuard,
+    norm: BufferGuard,
+    q: BufferGuard,
+    k: BufferGuard,
+    v: BufferGuard,
+    attn_out: BufferGuard,
+    gate: BufferGuard,
+    up: BufferGuard,
+    logits: BufferGuard,
+    scores: BufferGuard,
+    cos: BufferGuard,
+    sin: BufferGuard,
+    kv_staging: BufferGuard,
+    logits_download: BufferGuard,
+    kv_download: BufferGuard,
+}
+
+/// Per-layer descriptor sets used by the batched path: one dynamic-offset set
+/// per token-wise op (offset = slot * stride) plus one static set per matmul.
+struct BatchLayerSets {
+    rmsnorm_attn: DescriptorSet,
+    rope: DescriptorSet,
+    attn: DescriptorSet,
+    rmsnorm_ffn: DescriptorSet,
+    swiglu: DescriptorSet,
+    q: DescriptorSet,
+    k: DescriptorSet,
+    v: DescriptorSet,
+    o: DescriptorSet,
+    gate: DescriptorSet,
+    up: DescriptorSet,
+    down: DescriptorSet,
+}
+
+struct BatchOutputSets {
+    rmsnorm: DescriptorSet,
+    matmul: DescriptorSet,
+}
+
+struct BatchGpu {
+    strides: BatchStrides,
+    act: BatchActivations,
+    layer_sets: Vec<BatchLayerSets>,
+    output_sets: BatchOutputSets,
+}
+
 /// Outcome of the GPU prefix of one token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuProgress {
@@ -1317,13 +1548,18 @@ pub struct GpuBackend {
     modules: ShaderModules,
     pipeline_layout: PipelineLayoutGuard,
     #[allow(dead_code)]
+    batch_pipeline_layout: PipelineLayoutGuard,
+    #[allow(dead_code)]
     set_layout: DescriptorSetLayoutGuard,
+    #[allow(dead_code)]
+    batch_set_layout: DescriptorSetLayoutGuard,
     #[allow(dead_code)]
     descriptor_pool: DescriptorPoolGuard,
     layers: Vec<GpuLayer>,
     layer_sets: Vec<LayerSets>,
     output: Option<OutputGpu>,
     act: Activations,
+    batch: Option<BatchGpu>,
     #[allow(dead_code)]
     kv_keys: BufferGuard,
     #[allow(dead_code)]
@@ -1474,11 +1710,21 @@ fn host_buffer(
     let size = (len_elems as u64)
         .checked_mul(4)
         .ok_or(InferError::Overflow("Vulkan host buffer bytes"))?;
+    host_buffer_bytes(ctx, size, what)
+}
+
+fn host_buffer_bytes(
+    ctx: &VulkanContext,
+    size: u64,
+    what: &'static str,
+) -> Result<BufferGuard, InferError> {
     BufferGuard::create(
         &ctx.device,
         size,
         true,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         what,
     )
 }
@@ -1492,7 +1738,9 @@ fn device_buffer(
         &ctx.device,
         size,
         false,
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+            | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+            | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
         what,
     )
 }
@@ -1509,16 +1757,54 @@ fn grid_for_rows(rows: usize, local: usize, what: &str) -> Result<(u32, u32, u32
 }
 
 fn grid_for_matvec(
-    kind: MatvecKind,
+    _kind: MatvecKind,
     rows: usize,
     what: &str,
 ) -> Result<(u32, u32, u32), InferError> {
-    let rows_per_workgroup = match kind {
-        MatvecKind::Q8_0 => 4,
-        MatvecKind::Q4K => 8,
-        MatvecKind::Q6K => 8,
+    // Every tuned matvec kernel computes 8 rows per 256-thread workgroup
+    // (one 32-lane warp per row).
+    grid_for_rows(rows, 8, what)
+}
+
+/// Rows per workgroup of the batched matmul shaders, mirroring the shader's
+/// `warps_per_row = next_pow2(ceil(batch / 8))` mapping.
+fn matmul_rows_per_workgroup(batch: usize) -> usize {
+    let warps_per_row = if batch <= 8 {
+        1
+    } else if batch <= 16 {
+        2
+    } else if batch <= 32 {
+        4
+    } else {
+        8
     };
-    grid_for_rows(rows, rows_per_workgroup, what)
+    // Each warp computes 4 consecutive rows.
+    4 * (8 / warps_per_row)
+}
+
+fn grid_for_matmul(
+    _kind: MatvecKind,
+    rows: usize,
+    batch: usize,
+    what: &str,
+) -> Result<(u32, u32, u32), InferError> {
+    let rows_per_wg = matmul_rows_per_workgroup(batch);
+    let workgroups = rows.div_ceil(rows_per_wg);
+    if workgroups == 0 {
+        return Ok((1, 1, 1));
+    }
+    let total =
+        u64::try_from(workgroups).map_err(|_| InferError::Overflow("Vulkan dispatch rows"))?;
+    // Use the 2D grid so large vocabularies (rows_per_wg = 1 at batch 64) stay
+    // below the 65535-per-dimension dispatch limit.
+    let x = total.min(65_535) as u32;
+    let y = total.div_ceil(x as u64);
+    if y > 65_535 {
+        return Err(InferError::Vulkan(format!(
+            "Vulkan: {what} batched matmul dispatch of {y} y-workgroups exceeds the 65535 limit"
+        )));
+    }
+    Ok((x, y as u32, 1))
 }
 
 impl GpuBackend {
@@ -1620,6 +1906,12 @@ impl GpuBackend {
         .map(|&v| (v as u64).saturating_mul(4))
         .fold(16u64, |acc, v| acc.saturating_add(v));
         requested = requested.saturating_add(host_act_bytes);
+        let batch_strides = BatchStrides::new(&config, capacity, layers);
+        if output_on_gpu {
+            requested = requested
+                .saturating_add(batch_strides.device_bytes())
+                .saturating_add(batch_strides.host_bytes());
+        }
 
         let device_budget = if ctx.device.total_device_local_bytes > 0 {
             vram_budget_bytes.min(ctx.device.total_device_local_bytes)
@@ -1637,7 +1929,11 @@ impl GpuBackend {
         // Shared kernel layout and pipelines.
         let set_layout = DescriptorSetLayoutGuard::create(&ctx.device)?;
         let pipeline_layout = PipelineLayoutGuard::create(&ctx.device, set_layout.raw)?;
-        let (modules, pipelines) = Pipelines::create(&ctx.device, &pipeline_layout)?;
+        // Dynamic-offset layout for the batched per-token dispatches.
+        let batch_set_layout = DescriptorSetLayoutGuard::create_dynamic(&ctx.device)?;
+        let batch_pipeline_layout = PipelineLayoutGuard::create(&ctx.device, batch_set_layout.raw)?;
+        let (modules, pipelines) =
+            Pipelines::create(&ctx.device, &pipeline_layout, &batch_pipeline_layout)?;
 
         // Persistent activation buffers.
         let act = Activations {
@@ -1667,6 +1963,36 @@ impl GpuBackend {
             x_download: host_buffer(&ctx, config.n_embd, "x_download")?,
             logits_download: host_buffer(&ctx, config.vocab_size, "logits_download")?,
             kv_download: host_buffer(&ctx, layers * 2 * config.kv_dim, "kv_download")?,
+        };
+
+        // Persistent batched activations (`MAX_BATCH_TOKENS` slots each) are
+        // allocated once for fully offloaded models so batched prefill and
+        // speculative verification never allocate or destroy Vulkan buffers.
+        let batch_act = if output_on_gpu {
+            let slots = MAX_BATCH_TOKENS as u64;
+            let s = batch_strides;
+            let alloc_dev = |bytes_per_slot: u64, what: &'static str| {
+                device_buffer(&ctx, slots * bytes_per_slot, what)
+            };
+            Some(BatchActivations {
+                x: alloc_dev(s.n_embd, "batch x")?,
+                norm: alloc_dev(s.n_embd, "batch norm")?,
+                q: alloc_dev(s.n_embd, "batch q")?,
+                k: alloc_dev(s.kv_dim, "batch k")?,
+                v: alloc_dev(s.kv_dim, "batch v")?,
+                attn_out: alloc_dev(s.n_embd, "batch attn_out")?,
+                gate: alloc_dev(s.n_ff, "batch gate")?,
+                up: alloc_dev(s.n_ff, "batch up")?,
+                logits: alloc_dev(s.vocab, "batch logits")?,
+                scores: alloc_dev(s.scores, "batch scores")?,
+                cos: alloc_dev(s.half, "batch cos")?,
+                sin: alloc_dev(s.half, "batch sin")?,
+                kv_staging: alloc_dev(s.kv_staging, "batch kv_staging")?,
+                logits_download: host_buffer_bytes(&ctx, slots * s.vocab, "batch logits_download")?,
+                kv_download: host_buffer_bytes(&ctx, slots * s.kv_staging, "batch kv_download")?,
+            })
+        } else {
+            None
         };
 
         // GPU KV cache, aligned to the CPU arena capacity and physical pages.
@@ -1762,8 +2088,20 @@ impl GpuBackend {
             None
         };
 
-        let descriptor_sets = layers * 12 + if output_gpu.is_some() { 2 } else { 0 };
-        let descriptor_pool = DescriptorPoolGuard::create(&ctx.device, descriptor_sets as u32)?;
+        let static_sets = layers * 12
+            + if output_gpu.is_some() { 2 } else { 0 }
+            + if batch_act.is_some() {
+                layers * 7 + 1
+            } else {
+                0
+            };
+        let dynamic_sets = if batch_act.is_some() {
+            layers * 5 + 1
+        } else {
+            0
+        };
+        let descriptor_pool =
+            DescriptorPoolGuard::create(&ctx.device, static_sets as u32, dynamic_sets as u32)?;
         let mut layer_sets = Vec::with_capacity(layers);
         let dummy = &act.dummy;
         for layer in &layers_bufs {
@@ -1997,17 +2335,286 @@ impl GpuBackend {
             None => None,
         };
 
+        // Batched descriptor sets (dynamic-offset per-token sets + static
+        // batched matmul sets) referencing the persistent batch buffers.
+        let batch = match batch_act {
+            Some(batch_act) => {
+                let stride = batch_strides;
+                let dummy = &act.dummy;
+                let mut batch_layer_sets = Vec::with_capacity(layers);
+                for layer in &layers_bufs {
+                    let rmsnorm_attn =
+                        allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                    update_descriptor_set_specs(
+                        &ctx.device,
+                        rmsnorm_attn,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                        [
+                            (&batch_act.x, 0, stride.n_embd),
+                            (&layer.attn_norm_gamma, 0, layer.attn_norm_gamma.size),
+                            (&batch_act.norm, 0, stride.n_embd),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                        ],
+                    )?;
+                    let rope =
+                        allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                    update_descriptor_set_specs(
+                        &ctx.device,
+                        rope,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                        [
+                            (&batch_act.q, 0, stride.n_embd),
+                            (&batch_act.k, 0, stride.kv_dim),
+                            (&batch_act.v, 0, stride.kv_dim),
+                            (&batch_act.cos, 0, stride.half),
+                            (&batch_act.sin, 0, stride.half),
+                            (&kv_keys, 0, kv_keys.size),
+                            (&kv_values, 0, kv_values.size),
+                            (&batch_act.kv_staging, 0, stride.kv_staging),
+                        ],
+                    )?;
+                    let attn =
+                        allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                    update_descriptor_set_specs(
+                        &ctx.device,
+                        attn,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                        [
+                            (&batch_act.q, 0, stride.n_embd),
+                            (&kv_keys, 0, kv_keys.size),
+                            (&kv_values, 0, kv_values.size),
+                            (&act.pages, 0, act.pages.size),
+                            (&batch_act.scores, 0, stride.scores),
+                            (&batch_act.attn_out, 0, stride.n_embd),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                        ],
+                    )?;
+                    let rmsnorm_ffn =
+                        allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                    update_descriptor_set_specs(
+                        &ctx.device,
+                        rmsnorm_ffn,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                        [
+                            (&batch_act.x, 0, stride.n_embd),
+                            (&layer.ffn_norm_gamma, 0, layer.ffn_norm_gamma.size),
+                            (&batch_act.norm, 0, stride.n_embd),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                        ],
+                    )?;
+                    let swiglu =
+                        allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                    update_descriptor_set_specs(
+                        &ctx.device,
+                        swiglu,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                        [
+                            (&batch_act.gate, 0, stride.n_ff),
+                            (&batch_act.up, 0, stride.n_ff),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                            (dummy, 0, dummy.size),
+                        ],
+                    )?;
+                    let alloc_static =
+                        || allocate_descriptor_set(&ctx.device, &descriptor_pool, &set_layout);
+                    let q = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        q,
+                        [
+                            &layer.attn_q,
+                            &batch_act.norm,
+                            &batch_act.q,
+                            layer.attn_q_bias.as_ref().unwrap_or(dummy),
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let k = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        k,
+                        [
+                            &layer.attn_k,
+                            &batch_act.norm,
+                            &batch_act.k,
+                            layer.attn_k_bias.as_ref().unwrap_or(dummy),
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let v = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        v,
+                        [
+                            &layer.attn_v,
+                            &batch_act.norm,
+                            &batch_act.v,
+                            layer.attn_v_bias.as_ref().unwrap_or(dummy),
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let o = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        o,
+                        [
+                            &layer.attn_o,
+                            &batch_act.attn_out,
+                            &batch_act.x,
+                            dummy,
+                            &batch_act.x,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let gate = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        gate,
+                        [
+                            &layer.ffn_gate,
+                            &batch_act.norm,
+                            &batch_act.gate,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let up = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        up,
+                        [
+                            &layer.ffn_up,
+                            &batch_act.norm,
+                            &batch_act.up,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    let down = alloc_static()?;
+                    update_descriptor_set(
+                        &ctx.device,
+                        down,
+                        [
+                            &layer.ffn_down,
+                            &batch_act.gate,
+                            &batch_act.x,
+                            dummy,
+                            &batch_act.x,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                    )?;
+                    batch_layer_sets.push(BatchLayerSets {
+                        rmsnorm_attn,
+                        rope,
+                        attn,
+                        rmsnorm_ffn,
+                        swiglu,
+                        q,
+                        k,
+                        v,
+                        o,
+                        gate,
+                        up,
+                        down,
+                    });
+                }
+                let output_gpu = output.as_ref().ok_or_else(|| {
+                    InferError::Vulkan(
+                        "Vulkan: missing batched output projection buffers".to_string(),
+                    )
+                })?;
+                let out_rmsnorm =
+                    allocate_descriptor_set(&ctx.device, &descriptor_pool, &batch_set_layout)?;
+                update_descriptor_set_specs(
+                    &ctx.device,
+                    out_rmsnorm,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+                    [
+                        (&batch_act.x, 0, stride.n_embd),
+                        (&output_gpu.norm_gamma, 0, output_gpu.norm_gamma.size),
+                        (&batch_act.norm, 0, stride.n_embd),
+                        (dummy, 0, dummy.size),
+                        (dummy, 0, dummy.size),
+                        (dummy, 0, dummy.size),
+                        (dummy, 0, dummy.size),
+                        (dummy, 0, dummy.size),
+                    ],
+                )?;
+                let out_matmul =
+                    allocate_descriptor_set(&ctx.device, &descriptor_pool, &set_layout)?;
+                update_descriptor_set(
+                    &ctx.device,
+                    out_matmul,
+                    [
+                        &output_gpu.weight,
+                        &batch_act.norm,
+                        &batch_act.logits,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                        dummy,
+                    ],
+                )?;
+                Some(BatchGpu {
+                    strides: stride,
+                    act: batch_act,
+                    layer_sets: batch_layer_sets,
+                    output_sets: BatchOutputSets {
+                        rmsnorm: out_rmsnorm,
+                        matmul: out_matmul,
+                    },
+                })
+            }
+            None => None,
+        };
+
         let info = ctx.info.clone();
         Ok(Self {
             pipelines,
             modules,
             pipeline_layout,
+            batch_pipeline_layout,
             set_layout,
+            batch_set_layout,
             descriptor_pool,
             layers: layers_bufs,
             layer_sets,
             output,
             act,
+            batch,
             kv_keys,
             kv_values,
             ctx,
@@ -2034,6 +2641,12 @@ impl GpuBackend {
     /// Whether the output projection also runs on the GPU.
     pub fn output_on_gpu(&self) -> bool {
         self.output_on_gpu
+    }
+
+    /// Whether the persistent batched GPU path is available (fully offloaded
+    /// models with a GPU output projection).
+    pub fn supports_batch(&self) -> bool {
+        self.batch.is_some()
     }
 
     /// Total bytes requested from the device (weights + KV cache + activations).
@@ -2359,6 +2972,427 @@ impl GpuBackend {
             Ok(GpuProgress::CpuFromLayer(self.gpu_layers))
         }
     }
+
+    /// Run one batched GPU forward pass for `batch` tokens starting at logical
+    /// position `start_pos`.
+    ///
+    /// The caller has already filled `scratch.x`/`scratch.cos`/`scratch.sin`
+    /// rows `token_offset..token_offset + batch` and validated the token ids
+    /// and KV page mappings. Logits are computed and downloaded only for local
+    /// token indices `logits_from..batch` and written into `scratch.logits`
+    /// rows `token_offset + logits_from..token_offset + batch`. KV vectors for
+    /// every token in the batch are mirrored into the CPU arena.
+    ///
+    /// All device buffers and descriptor sets are persistent; this call only
+    /// records commands into the existing command buffer and submits once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch(
+        &mut self,
+        scratch: &mut BatchScratch,
+        arena: &mut KvArena,
+        token_pages: &[u32],
+        token_offset: usize,
+        batch: usize,
+        start_pos: usize,
+        logits_from: usize,
+    ) -> Result<(), InferError> {
+        if batch == 0 {
+            return Ok(());
+        }
+        if batch > MAX_BATCH_TOKENS {
+            return Err(InferError::InvalidConfig(format!(
+                "Vulkan: batch of {batch} tokens exceeds the batched capacity of {MAX_BATCH_TOKENS}"
+            )));
+        }
+        let end_pos = start_pos
+            .checked_add(batch)
+            .ok_or(InferError::Overflow("batch end position"))?;
+        if end_pos > self.capacity {
+            return Err(InferError::InvalidConfig(format!(
+                "position {} exceeds Vulkan KV capacity {}",
+                end_pos - 1,
+                self.capacity
+            )));
+        }
+        if token_pages.len() < end_pos {
+            return Err(InferError::InvalidConfig(format!(
+                "batch ending at position {} has only {} KV page mappings",
+                end_pos - 1,
+                token_pages.len()
+            )));
+        }
+        for (logical, &page) in token_pages[..end_pos].iter().enumerate() {
+            if page as usize >= self.capacity {
+                return Err(InferError::InvalidConfig(format!(
+                    "KV page of logical position {logical} ({page}) exceeds capacity {}",
+                    self.capacity
+                )));
+            }
+        }
+        if token_offset + batch > scratch.batch {
+            return Err(InferError::InvalidConfig(
+                "batch scratch does not cover the requested token rows".to_string(),
+            ));
+        }
+        let batch_gpu = self.batch.as_ref().ok_or_else(|| {
+            InferError::Vulkan("Vulkan: batched path requested without batch buffers".to_string())
+        })?;
+        let cfg = &self.config;
+        let s = batch_gpu.strides;
+        let act = &batch_gpu.act;
+        let align16 = |value: usize| (value + 15) & !15;
+        let x_bytes = batch * s.n_embd as usize;
+        let half_bytes = batch * s.half as usize;
+        let pages_bytes = end_pos * 4;
+        let off_x = 0usize;
+        let off_cos = align16(off_x + x_bytes);
+        let off_sin = align16(off_cos + half_bytes);
+        let off_pages = align16(off_sin + half_bytes);
+        let staging_need = off_pages + pages_bytes;
+        if staging_need > self.ctx.staging_size {
+            return Err(InferError::Vulkan(format!(
+                "Vulkan: batch upload of {staging_need} bytes exceeds the staging buffer of {} bytes",
+                self.ctx.staging_size
+            )));
+        }
+        let n_embd = cfg.n_embd;
+        let kv_dim = cfg.kv_dim;
+        let half = cfg.head_dim / 2;
+        for slot in 0..batch {
+            let row = token_offset + slot;
+            let x_src = &scratch.x[row * n_embd..(row + 1) * n_embd];
+            self.ctx
+                .staging
+                .write_bytes(off_x + (s.n_embd as usize) * slot, f32_bytes(x_src))?;
+            let cos_src = &scratch.cos[row * half..(row + 1) * half];
+            self.ctx
+                .staging
+                .write_bytes(off_cos + (s.half as usize) * slot, f32_bytes(cos_src))?;
+            let sin_src = &scratch.sin[row * half..(row + 1) * half];
+            self.ctx
+                .staging
+                .write_bytes(off_sin + (s.half as usize) * slot, f32_bytes(sin_src))?;
+        }
+        self.ctx
+            .staging
+            .write_bytes(off_pages, u32_bytes(&token_pages[..end_pos]))?;
+
+        let n_embd32 = u32::try_from(cfg.n_embd).map_err(|_| InferError::Overflow("n_embd"))?;
+        let n_ff32 = u32::try_from(cfg.n_ff).map_err(|_| InferError::Overflow("n_ff"))?;
+        let n_head32 = u32::try_from(cfg.n_head).map_err(|_| InferError::Overflow("n_head"))?;
+        let n_head_kv32 =
+            u32::try_from(cfg.n_head_kv).map_err(|_| InferError::Overflow("n_head_kv"))?;
+        let head_dim32 =
+            u32::try_from(cfg.head_dim).map_err(|_| InferError::Overflow("head_dim"))?;
+        let kv_dim32 = u32::try_from(cfg.kv_dim).map_err(|_| InferError::Overflow("kv_dim"))?;
+        let capacity32 =
+            u32::try_from(self.capacity).map_err(|_| InferError::Overflow("capacity"))?;
+        let vocab32 = u32::try_from(cfg.vocab_size).map_err(|_| InferError::Overflow("vocab"))?;
+        let batch32 = u32::try_from(batch).map_err(|_| InferError::Overflow("batch size"))?;
+        let ne_stride = u32::try_from(s.n_embd / 4).map_err(|_| InferError::Overflow("stride"))?;
+        let kv_stride = u32::try_from(s.kv_dim / 4).map_err(|_| InferError::Overflow("stride"))?;
+        let ff_stride = u32::try_from(s.n_ff / 4).map_err(|_| InferError::Overflow("stride"))?;
+        let vocab_stride =
+            u32::try_from(s.vocab / 4).map_err(|_| InferError::Overflow("stride"))?;
+        let scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
+        let eps_bits = cfg.rms_eps.to_bits();
+        let slot_off =
+            |stride_bytes: u64, slot: usize| -> u32 { (stride_bytes * slot as u64) as u32 };
+
+        self.ctx.begin_command()?;
+        self.ctx
+            .copy_buffer(&self.ctx.staging, off_x as u64, &act.x, 0, x_bytes as u64)?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_cos as u64,
+            &act.cos,
+            0,
+            half_bytes as u64,
+        )?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_sin as u64,
+            &act.sin,
+            0,
+            half_bytes as u64,
+        )?;
+        self.ctx.copy_buffer(
+            &self.ctx.staging,
+            off_pages as u64,
+            &self.act.pages,
+            0,
+            pages_bytes as u64,
+        )?;
+        self.ctx.barrier_transfer_to_compute()?;
+
+        for layer_idx in 0..self.gpu_layers {
+            let layer = &self.layers[layer_idx];
+            let bsets = &batch_gpu.layer_sets[layer_idx];
+            let layer32 =
+                u32::try_from(layer_idx).map_err(|_| InferError::Overflow("layer index"))?;
+            // 1. RMSNorm(attn_norm) per token slot.
+            for slot in 0..batch {
+                let xo = slot_off(s.n_embd, slot);
+                let offsets = [xo, 0, xo, 0, 0, 0, 0, 0];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.rmsnorm_b,
+                    &self.batch_pipeline_layout,
+                    bsets.rmsnorm_attn,
+                    &[n_embd32, eps_bits],
+                    (1, 1, 1),
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            // 2. Batched Q/K/V projections.
+            let q_flags = u32::from(layer.attn_q_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.attn_q_kind),
+                &self.pipeline_layout,
+                bsets.q,
+                &[
+                    n_embd32, n_embd32, q_flags, batch32, ne_stride, ne_stride, 0, 0,
+                ],
+                grid_for_matmul(layer.attn_q_kind, cfg.n_embd, batch, "attn_q")?,
+                false,
+            )?;
+            let k_flags = u32::from(layer.attn_k_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.attn_k_kind),
+                &self.pipeline_layout,
+                bsets.k,
+                &[
+                    kv_dim32, n_embd32, k_flags, batch32, ne_stride, kv_stride, 0, 0,
+                ],
+                grid_for_matmul(layer.attn_k_kind, cfg.kv_dim, batch, "attn_k")?,
+                false,
+            )?;
+            let v_flags = u32::from(layer.attn_v_bias.is_some());
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.attn_v_kind),
+                &self.pipeline_layout,
+                bsets.v,
+                &[
+                    kv_dim32, n_embd32, v_flags, batch32, ne_stride, kv_stride, 0, 0,
+                ],
+                grid_for_matmul(layer.attn_v_kind, cfg.kv_dim, batch, "attn_v")?,
+                true,
+            )?;
+            // 3. RoPE + KV cache store + staging mirror for every token slot.
+            for slot in 0..batch {
+                let page_here = token_pages[start_pos + slot];
+                let offsets = [
+                    slot_off(s.n_embd, slot),
+                    slot_off(s.kv_dim, slot),
+                    slot_off(s.kv_dim, slot),
+                    slot_off(s.half, slot),
+                    slot_off(s.half, slot),
+                    0,
+                    0,
+                    slot_off(s.kv_staging, slot),
+                ];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.rope_b,
+                    &self.batch_pipeline_layout,
+                    bsets.rope,
+                    &[
+                        n_head32,
+                        n_head_kv32,
+                        head_dim32,
+                        layer32,
+                        page_here,
+                        capacity32,
+                        kv_dim32,
+                        0,
+                    ],
+                    grid_for_rows(cfg.n_head * half, 64, "rope")?,
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            // 4. Causal attention per token slot (positions in the same batch
+            //    are already visible in the KV cache, matching causal order).
+            for slot in 0..batch {
+                let pos32 = u32::try_from(start_pos + slot)
+                    .map_err(|_| InferError::Overflow("position"))?;
+                let offsets = [
+                    slot_off(s.n_embd, slot),
+                    0,
+                    0,
+                    0,
+                    slot_off(s.scores, slot),
+                    slot_off(s.n_embd, slot),
+                    0,
+                    0,
+                ];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.attn_b,
+                    &self.batch_pipeline_layout,
+                    bsets.attn,
+                    &[
+                        n_head32,
+                        n_head_kv32,
+                        head_dim32,
+                        kv_dim32,
+                        layer32,
+                        capacity32,
+                        pos32,
+                        scale.to_bits(),
+                    ],
+                    (n_head32, 1, 1),
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            // 5. Batched attention output projection + residual into x.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.attn_o_kind),
+                &self.pipeline_layout,
+                bsets.o,
+                &[n_embd32, n_embd32, 2, batch32, ne_stride, ne_stride, 0, 0],
+                grid_for_matmul(layer.attn_o_kind, cfg.n_embd, batch, "attn_output")?,
+                true,
+            )?;
+            // 6. RMSNorm(ffn_norm) per token slot.
+            for slot in 0..batch {
+                let xo = slot_off(s.n_embd, slot);
+                let offsets = [xo, 0, xo, 0, 0, 0, 0, 0];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.rmsnorm_b,
+                    &self.batch_pipeline_layout,
+                    bsets.rmsnorm_ffn,
+                    &[n_embd32, eps_bits],
+                    (1, 1, 1),
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            // 7. Batched FFN gate/up projections.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.ffn_gate_kind),
+                &self.pipeline_layout,
+                bsets.gate,
+                &[n_ff32, n_embd32, 0, batch32, ne_stride, ff_stride, 0, 0],
+                grid_for_matmul(layer.ffn_gate_kind, cfg.n_ff, batch, "ffn_gate")?,
+                false,
+            )?;
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.ffn_up_kind),
+                &self.pipeline_layout,
+                bsets.up,
+                &[n_ff32, n_embd32, 0, batch32, ne_stride, ff_stride, 0, 0],
+                grid_for_matmul(layer.ffn_up_kind, cfg.n_ff, batch, "ffn_up")?,
+                true,
+            )?;
+            // 8. SwiGLU per token slot.
+            for slot in 0..batch {
+                let fo = slot_off(s.n_ff, slot);
+                let offsets = [fo, fo, 0, 0, 0, 0, 0, 0];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.swiglu_b,
+                    &self.batch_pipeline_layout,
+                    bsets.swiglu,
+                    &[n_ff32],
+                    grid_for_rows(cfg.n_ff, 64, "swiglu")?,
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            // 9. Batched FFN down projection + residual into x.
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(layer.ffn_down_kind),
+                &self.pipeline_layout,
+                bsets.down,
+                &[n_embd32, n_ff32, 2, batch32, ff_stride, ne_stride, 0, 0],
+                grid_for_matmul(layer.ffn_down_kind, cfg.n_embd, batch, "ffn_down")?,
+                true,
+            )?;
+        }
+        if logits_from < batch {
+            let output = self.output.as_ref().ok_or_else(|| {
+                InferError::Vulkan("Vulkan: missing batched output buffers".to_string())
+            })?;
+            for slot in 0..batch {
+                let xo = slot_off(s.n_embd, slot);
+                let offsets = [xo, 0, xo, 0, 0, 0, 0, 0];
+                record_dispatch_dynamic(
+                    &self.ctx,
+                    &self.pipelines.rmsnorm_b,
+                    &self.batch_pipeline_layout,
+                    batch_gpu.output_sets.rmsnorm,
+                    &[n_embd32, eps_bits],
+                    (1, 1, 1),
+                    &offsets,
+                    slot + 1 == batch,
+                )?;
+            }
+            record_dispatch(
+                &self.ctx,
+                self.pipelines.matmul(output.kind),
+                &self.pipeline_layout,
+                batch_gpu.output_sets.matmul,
+                &[vocab32, n_embd32, 0, batch32, ne_stride, vocab_stride, 0, 0],
+                grid_for_matmul(output.kind, cfg.vocab_size, batch, "output")?,
+                true,
+            )?;
+        }
+        self.ctx.barrier_compute_to_transfer()?;
+        if logits_from < batch {
+            let vocab_bytes = (cfg.vocab_size * 4) as u64;
+            for slot in logits_from..batch {
+                let src = (slot as u64) * s.vocab;
+                let dst = ((slot - logits_from) as u64) * s.vocab;
+                self.ctx
+                    .copy_buffer(&act.logits, src, &act.logits_download, dst, vocab_bytes)?;
+            }
+        }
+        self.ctx.copy_buffer(
+            &act.kv_staging,
+            0,
+            &act.kv_download,
+            0,
+            (batch as u64) * s.kv_staging,
+        )?;
+        self.ctx.barrier_transfer_to_host()?;
+        self.ctx.end_submit_wait()?;
+
+        let vocab = cfg.vocab_size;
+        if logits_from < batch {
+            let vocab_stride_elems = (s.vocab / 4) as usize;
+            for slot in logits_from..batch {
+                let j = slot - logits_from;
+                let row = act
+                    .logits_download
+                    .mapped_f32(j * vocab_stride_elems, vocab)?;
+                let target = token_offset + slot;
+                scratch.logits[target * vocab..(target + 1) * vocab].copy_from_slice(row);
+            }
+        }
+        let kv_elems = (s.kv_staging / 4) as usize;
+        for slot in 0..batch {
+            let page = token_pages[start_pos + slot];
+            let slot_base = slot * kv_elems;
+            for layer_idx in 0..self.gpu_layers {
+                let base = slot_base + layer_idx * 2 * kv_dim;
+                let key = act.kv_download.mapped_f32(base, kv_dim)?;
+                let value = act.kv_download.mapped_f32(base + kv_dim, kv_dim)?;
+                arena.write_kv(page, layer_idx, key, value)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2471,7 +3505,7 @@ mod tests {
             )?,
         };
         let pipeline = PipelineGuard::create(&ctx.device, pipeline_layout.raw, module.raw)?;
-        let pool = DescriptorPoolGuard::create(&ctx.device, 1)?;
+        let pool = DescriptorPoolGuard::create(&ctx.device, 1, 0)?;
         let device_weight_size = match kind {
             MatvecKind::Q8_0 => (rows * (cols / 32) * 36) as u64,
             MatvecKind::Q4K => weights.len() as u64,
@@ -2658,5 +3692,182 @@ mod tests {
         }
         println!("q6_k_gpu_vs_cpu_max_abs_diff: {max_diff:.6}");
         assert!(max_diff < 1e-3, "Q6_K GPU vs CPU max abs diff {max_diff}");
+    }
+
+    #[test]
+    fn dynamic_rmsnorm_smoke() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !vulkan_available() {
+            return;
+        }
+        let ctx = VulkanContext::open(None, STAGING_BYTES).unwrap();
+        let layout = DescriptorSetLayoutGuard::create_dynamic(&ctx.device).unwrap();
+        let pipeline_layout = PipelineLayoutGuard::create(&ctx.device, layout.raw).unwrap();
+        let module =
+            ShaderModuleGuard::create(&ctx.device, include_bytes!("../../shaders/rmsnorm.spv"))
+                .unwrap();
+        let pipeline = PipelineGuard::create(&ctx.device, pipeline_layout.raw, module.raw).unwrap();
+        let pool = DescriptorPoolGuard::create(&ctx.device, 0, 1).unwrap();
+        let stride_bytes = 256usize;
+        let n = 16usize;
+        let mut x = vec![0.0_f32; (2 * stride_bytes) / 4];
+        for i in 0..n {
+            x[i] = 1.0 + i as f32 * 0.1;
+            x[stride_bytes / 4 + i] = 2.0 + i as f32 * 0.1;
+        }
+        let weight = vec![1.0_f32; n];
+        let bx = upload_vector(&ctx, &x, "dyn x").unwrap();
+        let bw = upload_vector(&ctx, &weight, "dyn w").unwrap();
+        let bout = host_buffer(&ctx, (2 * stride_bytes) / 4, "dyn out").unwrap();
+        let dummy = host_buffer(&ctx, 4, "dyn dummy").unwrap();
+        let set = allocate_descriptor_set(&ctx.device, &pool, &layout).unwrap();
+        update_descriptor_set_specs(
+            &ctx.device,
+            set,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+            [
+                (&bx, 0, stride_bytes as u64),
+                (&bw, 0, bw.size),
+                (&bout, 0, stride_bytes as u64),
+                (&dummy, 0, dummy.size),
+                (&dummy, 0, dummy.size),
+                (&dummy, 0, dummy.size),
+                (&dummy, 0, dummy.size),
+                (&dummy, 0, dummy.size),
+            ],
+        )
+        .unwrap();
+        ctx.begin_command().unwrap();
+        for slot in 0..2usize {
+            let off = (slot * stride_bytes) as u32;
+            let offsets = [off, 0, off, 0, 0, 0, 0, 0];
+            record_dispatch_dynamic(
+                &ctx,
+                &pipeline,
+                &pipeline_layout,
+                set,
+                &[n as u32, 1e-5_f32.to_bits()],
+                (1, 1, 1),
+                &offsets,
+                slot == 1,
+            )
+            .unwrap();
+        }
+        ctx.end_submit_wait().unwrap();
+        let out = bout.mapped_f32(0, (2 * stride_bytes) / 4).unwrap();
+        let rms0 = (x[..16].iter().map(|v| v * v).sum::<f32>() / 16.0 + 1e-5).sqrt();
+        assert!(
+            (out[0] - x[0] / rms0).abs() < 1e-4,
+            "out={} exp={}",
+            out[0],
+            x[0] / rms0
+        );
+    }
+
+    #[test]
+    fn q8_0_matmul_smoke_batch_matches_cpu() {
+        let _guard = crate::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !vulkan_available() {
+            return;
+        }
+        let mut rng = Lcg(0xdead_beef_1234_5678);
+        let cols = 32 * 4;
+        let rows = 16;
+        let batch = 3usize;
+        let mut weights = Vec::new();
+        for _ in 0..rows {
+            weights.extend_from_slice(&make_q8_0(cols / 32, &mut rng));
+        }
+        let x: Vec<f32> = (0..batch * cols).map(|_| rng.next_f32()).collect();
+        let bias: Vec<f32> = (0..rows).map(|_| rng.next_f32() * 0.1).collect();
+        let residual: Vec<f32> = (0..batch * rows).map(|_| rng.next_f32() * 0.1).collect();
+        let ctx = VulkanContext::open(None, STAGING_BYTES).unwrap();
+        let set_layout = DescriptorSetLayoutGuard::create(&ctx.device).unwrap();
+        let pipeline_layout = PipelineLayoutGuard::create(&ctx.device, set_layout.raw).unwrap();
+        let module =
+            ShaderModuleGuard::create(&ctx.device, include_bytes!("../../shaders/q8_0_matmul.spv"))
+                .unwrap();
+        let pipeline = PipelineGuard::create(&ctx.device, pipeline_layout.raw, module.raw).unwrap();
+        let pool = DescriptorPoolGuard::create(&ctx.device, 1, 0).unwrap();
+        let device_weight = BufferGuard::create(
+            &ctx.device,
+            (rows * (cols / 32) * 36) as u64,
+            false,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            "test batch weights",
+        )
+        .unwrap();
+        ctx.upload_q8_0_repacked(&device_weight, &weights, rows * (cols / 32))
+            .unwrap();
+        let bx = upload_vector(&ctx, &x, "test batch x").unwrap();
+        let by = host_buffer(&ctx, rows * batch, "test batch y").unwrap();
+        let bbias = upload_vector(&ctx, &bias, "test batch bias").unwrap();
+        let bres = upload_vector(&ctx, &residual, "test batch residual").unwrap();
+        let dummy = host_buffer(&ctx, 4, "test batch dummy").unwrap();
+        let set = allocate_descriptor_set(&ctx.device, &pool, &set_layout).unwrap();
+        update_descriptor_set(
+            &ctx.device,
+            set,
+            [
+                &device_weight,
+                &bx,
+                &by,
+                &bbias,
+                &bres,
+                &dummy,
+                &dummy,
+                &dummy,
+            ],
+        )
+        .unwrap();
+        ctx.begin_command().unwrap();
+        record_dispatch(
+            &ctx,
+            &pipeline,
+            &pipeline_layout,
+            set,
+            &[
+                rows as u32,
+                cols as u32,
+                3,
+                batch as u32,
+                cols as u32,
+                rows as u32,
+                0,
+                0,
+            ],
+            grid_for_matmul(MatvecKind::Q8_0, rows, batch, "test batch").unwrap(),
+            true,
+        )
+        .unwrap();
+        ctx.pipeline_barrier_host().unwrap();
+        ctx.end_submit_wait().unwrap();
+        let out = by.mapped_f32(0, rows * batch).unwrap().to_vec();
+        let cpu_kernel = CpuKernel::detect();
+        for b in 0..batch {
+            let mut expected = vec![0.0_f32; rows];
+            cpu_kernel
+                .matvec(
+                    QuantType::Q8_0,
+                    rows,
+                    cols,
+                    &weights,
+                    &x[b * cols..(b + 1) * cols],
+                    &mut expected,
+                )
+                .unwrap();
+            for r in 0..rows {
+                let reference = expected[r] + bias[r] + residual[b * rows + r];
+                assert!(
+                    (out[b * rows + r] - reference).abs() < 1e-3,
+                    "batch token {b} row {r}: {} vs {reference}",
+                    out[b * rows + r]
+                );
+            }
+        }
     }
 }

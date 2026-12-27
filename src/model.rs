@@ -12,6 +12,10 @@ use crate::vulkan::{GpuBackend, GpuProgress};
 use std::cell::RefCell;
 use std::sync::mpsc;
 
+/// Maximum number of tokens processed by one batched GPU dispatch. Larger
+/// batches are chunked by [`Model::forward_batch`] and the Engine prefill.
+pub(crate) const MAX_BATCH_TOKENS: usize = 64;
+
 /// Model hyperparameters read from GGUF metadata.
 #[derive(Debug, Clone)]
 pub struct ModelConfig {
@@ -221,9 +225,9 @@ impl ForwardScratch {
 /// Buffers use a token-major layout: token `b` occupies
 /// `[b * stride, (b + 1) * stride)`. The batch size is fixed at construction.
 pub struct BatchScratch {
-    batch: usize,
+    pub(crate) batch: usize,
     vocab_size: usize,
-    x: Vec<f32>,
+    pub(crate) x: Vec<f32>,
     norm: Vec<f32>,
     q: Vec<f32>,
     k: Vec<f32>,
@@ -232,10 +236,10 @@ pub struct BatchScratch {
     proj: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    logits: Vec<f32>,
+    pub(crate) logits: Vec<f32>,
     scores: Vec<f32>,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
+    pub(crate) cos: Vec<f32>,
+    pub(crate) sin: Vec<f32>,
 }
 
 impl BatchScratch {
@@ -672,6 +676,15 @@ impl Model {
         self.gpu.borrow().as_ref().map(GpuBackend::budget_bytes)
     }
 
+    /// Whether the attached GPU backend can run fully-offloaded batched
+    /// forward passes (all layers + output projection on the device).
+    pub(crate) fn gpu_batch_capable(&self) -> bool {
+        self.gpu
+            .borrow()
+            .as_ref()
+            .is_some_and(GpuBackend::supports_batch)
+    }
+
     fn matvec_into(
         &self,
         bytes: &[u8],
@@ -921,6 +934,23 @@ impl Model {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<(), InferError> {
+        self.forward_batch_inner(bytes, arena, token_pages, scratch, tokens, start_pos, 0)
+    }
+
+    /// Batched forward where only the logits rows `logits_from..tokens.len()`
+    /// are computed/downloaded (used by prefill, which only samples the last
+    /// token). `logits_from >= tokens.len()` skips the output projection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_batch_inner(
+        &self,
+        bytes: &[u8],
+        arena: &mut KvArena,
+        token_pages: &[u32],
+        scratch: &mut BatchScratch,
+        tokens: &[u32],
+        start_pos: usize,
+        logits_from: usize,
+    ) -> Result<(), InferError> {
         let config = &self.config;
         let batch = tokens.len();
         if arena.n_layers() != config.n_layers || arena.kv_dim() != config.kv_dim {
@@ -987,6 +1017,29 @@ impl Model {
                 scratch.cos[b * half + i] = angle.cos();
                 scratch.sin[b * half + i] = angle.sin();
             }
+        }
+
+        if self.gpu_batch_capable() {
+            let mut gpu_ref = self.gpu.borrow_mut();
+            let gpu = gpu_ref
+                .as_mut()
+                .ok_or_else(|| InferError::Vulkan("Vulkan: missing batch backend".to_string()))?;
+            let mut chunk_offset = 0usize;
+            for chunk in tokens.chunks(MAX_BATCH_TOKENS) {
+                let chunk_len = chunk.len();
+                let local_from = logits_from.saturating_sub(chunk_offset).min(chunk_len);
+                gpu.forward_batch(
+                    scratch,
+                    arena,
+                    token_pages,
+                    chunk_offset,
+                    chunk_len,
+                    start_pos + chunk_offset,
+                    local_from,
+                )?;
+                chunk_offset += chunk_len;
+            }
+            return Ok(());
         }
 
         let kernel = self.kernel;

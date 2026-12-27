@@ -4,29 +4,33 @@
 //   word 0      : f32 block scale (converted from the GGUF f16 scale on upload)
 //   words 1..8  : 32 signed 8-bit quants, little-endian byte order
 //
-// Thread mapping: one 64-invocation workgroup computes 4 rows; 16 lanes
-// cooperate on each row (lane `l` processes blocks `l, l+16, ...`), then the 16
-// partial sums are reduced in shared memory. The host launches
-// `ceil(rows / 4)` workgroups.
+// Thread mapping (tuned for coalesced bandwidth): one 256-invocation workgroup
+// computes 8 rows, one 32-lane warp per row. Within a warp, lanes are split
+// into 4 groups of 8 lanes; lane group `sub` (0..3) loads word `w` (0..7) of
+// blocks `sub, sub+4, ...`, so every block's 32 quants are read exactly once
+// per row as 4 coalesced 32-byte word loads and each lane accumulates one
+// 4-element vector dot with `vec4` activation loads. The 32 lane partials are
+// reduced with a shared-memory tree (no subgroup ops, Vulkan 1.0 compatible).
+// The host launches `ceil(rows / 8)` workgroups.
 //
 // Bindings:
 //   0 weights  (u32 words)
-//   1 x        (f32[cols])
+//   1 x        (f32[cols] viewed as vec4)
 //   2 y        (f32[rows])
 //   3 bias     (f32[rows], only read when flags & 1)
 //   4 residual (f32[rows], only read when flags & 2)
 //
 // Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
 //
-// The embedded `q8_0_matvec.spv` is the assembled SPIR-V equivalent of this shader
-// (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
+// The embedded `q8_0_matvec.spv` is the compiled SPIR-V equivalent of this shader
+// (compiled with `glslangValidator -V --target-env vulkan1.0` and verified with
 // `spirv-val --target-env vulkan1.0`).
 #version 450
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
-layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
@@ -38,34 +42,36 @@ layout(push_constant) uniform Params {
     uint pad;
 } p;
 
-shared float partial[64];
+shared float partial[256];
 
 void main() {
-    uint gid = gl_GlobalInvocationID.x;
-    uint row = gid / 16u;
-    uint lane = gid % 16u;
-    uint lid = gid % 64u;
-    float sum = 0.0;
+    uint lid = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
+    uint lane = lid & 31u;
+    float acc = 0.0;
     if (row < p.rows) {
-        uint blocks = p.cols / 32u;
+        uint blocks = p.cols >> 5u;
         uint row_base = row * blocks * 9u;
-        for (uint b = lane; b < blocks; b += 16u) {
+        uint sub = lane >> 3u;
+        uint w = lane & 7u;
+        for (uint b = sub; b < blocks; b += 4u) {
             uint base = row_base + b * 9u;
             float d = uintBitsToFloat(words[base]);
-            uint xbase = b * 32u;
-            float bsum = 0.0;
-            for (uint k = 0u; k < 8u; ++k) {
-                uint qw = words[base + 1u + k];
-                for (uint m = 0u; m < 4u; ++m) {
-                    uint qb = (qw >> (m * 8u)) & 0xffu;
-                    int q = int((qb ^ 128u) - 128u);
-                    bsum += d * float(q) * x[xbase + k * 4u + m];
-                }
-            }
-            sum += bsum;
+            uint qw = words[base + 1u + w];
+            float q0 = float(int((qw & 0xffu) ^ 128u) - 128);
+            float q1 = float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128);
+            float q2 = float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128);
+            float q3 = float(int((qw >> 24u) ^ 128u) - 128);
+            vec4 wq = vec4(q0, q1, q2, q3) * d;
+            vec4 xv = x4[b * 8u + w];
+            acc += dot(wq, xv);
         }
     }
-    partial[lid] = sum;
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) {
+        partial[lid] += partial[lid + 16u];
+    }
     barrier();
     if (lane < 8u) {
         partial[lid] += partial[lid + 8u];
@@ -82,15 +88,14 @@ void main() {
     if (lane < 1u) {
         partial[lid] += partial[lid + 1u];
     }
-    barrier();
-    if (row < p.rows && lane == 0u) {
-        float acc = partial[lid];
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
         if ((p.flags & 1u) != 0u) {
-            acc += bias[row];
+            out_acc += bias[row];
         }
         if ((p.flags & 2u) != 0u) {
-            acc += residual[row];
+            out_acc += residual[row];
         }
-        y[row] = acc;
+        y[row] = out_acc;
     }
 }

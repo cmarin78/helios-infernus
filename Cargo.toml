@@ -1,0 +1,22 @@
+[package]
+name = "helios-infer"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency GGUF loader and CPU quantized inference engine"
+license = "MIT"
+
+[lib]
+name = "helios_infer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "helios-infer"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

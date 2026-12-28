@@ -21,7 +21,7 @@
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
-| **Phase 8** — Batch Fusion + Solo `>30` + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 8** — Batch Fusion + Solo `>30` + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `BLOCKED_REGRESSION` (hold merge — revert batch fusion, keep solo wins) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -124,6 +124,15 @@
   - Spec `k=4`: `P1` **`92.84`** · **`P2` `101.04 tok/s`**
   - Spec `k=6`: `P1` **`88.50`** · **`P2` `109.34 tok/s` (`100+` BROKEN!)**
 
+## Phase 8 r1 Audit Verdict — `BLOCKED_REGRESSION` (do NOT merge as-is)
+
+- **Kept / proven wins:** solo `14B Q4_K_M` improved **`29.65 → 29.85 tok/s`** (`P1`) / **`29.59 → 29.81 tok/s`** (`P2`) (**`99.4%` of `llama.cpp` CUDA `30.03`!**); 128-token `P3` SHA-256 greedy parity confirmed exact on `14B` & `7B`; `0.5B` draft beat `1.5B-coder` (`58.93` vs `37.76 tok/s`, `gamma 0.70` vs `0.57`).
+- **Rejected regression:** `q4_k_ffn_batch` / `q4_k_qkv_batch` recomputed RMSNorm/gamma inside the matmul loop (`~39.4 ms` vs `~29.9 ms` separated), causing:
+  - `14B` prefill `P1` `46.05 → 51.53 ms` (`+11.9%`), `P2` `80.07 → 91.31 ms` (`+14.0%`).
+  - `14B` spec `k=4` `62.61 → 56.37` / `65.53 → 58.81` (`−10%`).
+  - `7B` spec `k=6` `P2` `109.34 → 98.82` (dropped below `100+`).
+  - Binary grew `1.19 → 1.35 MiB` for slower batch code.
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_8_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase8` (batch `x`-tile reuse + fused batch QKV/FFN + beat CUDA solo `30.03` + 128-tok coherence parity).
+Run **Phase 8 r2** inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase8`: drop `q4_k_ffn_batch.{comp,spv}`, `q4_k_qkv_batch.{comp,spv}` and their dispatch wiring from `src/vulkan/kernels.rs`; keep only the winning solo `uvec4` meta + 128-thread `q4_k_qkv`/`q4_k_ffn` + 2D `matvec` grid; re-verify zero regression on `14B` prefill/spec and `7B` spec (`109+`), then merge.

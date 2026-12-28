@@ -31,8 +31,8 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 14_500 * 1024 * 1024;
 /// Number of storage-buffer bindings in the shared descriptor set layout.
 const NUM_BINDINGS: usize = 8;
 /// Number of storage-buffer bindings in the dedicated layout used by the
-/// fused QKV+RoPE kernel (14 live buffers; two spare bindings are unused).
-const FUSED_BINDINGS: usize = 16;
+/// fused QKV+RoPE kernels (15 live buffers plus the Q/K/V uvec4 meta views).
+const FUSED_BINDINGS: usize = 18;
 /// Push-constant range in the shared pipeline layout (the widest shader uses
 /// 32 bytes; 64 bytes leaves headroom).
 const PUSH_CONSTANT_BYTES: u32 = 64;
@@ -40,8 +40,8 @@ const PUSH_CONSTANT_BYTES: u32 = 64;
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
 /// Device bytes per `Q4_K` super-block: the GGUF block (`144` bytes) is
 /// de-interleaved into a `128`-byte `qs` plane and a `16`-byte meta plane
-/// (`f16 d`/`dmin` + the 12 packed scale bytes), so the device footprint equals
-/// the GGUF footprint and every fetched 32-byte sector is fully consumed.
+/// (`f16 d`/`dmin` + the 12 packed scale bytes), so every fetched 32-byte
+/// sector is fully consumed and the device footprint equals the GGUF footprint.
 const Q4_K_DEVICE_BLOCK_SIZE: usize = 144;
 /// Device bytes of the `qs` payload of one `Q4_K` super-block.
 const Q4_K_QS_BYTES: usize = 128;
@@ -2123,7 +2123,17 @@ fn grid_for_matvec(
     // rows per workgroup), doubling the active warp count and cutting SM wave
     // quantization on the narrow weight matrices.
     let rows_per_wg = if kind == MatvecKind::Q8_0 { 8 } else { 4 };
-    grid_for_rows(rows, rows_per_wg, what)
+    let workgroups = rows.div_ceil(rows_per_wg).max(1);
+    let total =
+        u64::try_from(workgroups).map_err(|_| InferError::Overflow("Vulkan dispatch rows"))?;
+    let x = total.min(65_535) as u32;
+    let y = total.div_ceil(x as u64);
+    if y > 65_535 {
+        return Err(InferError::Vulkan(format!(
+            "Vulkan: {what} matvec dispatch of {y} y-workgroups exceeds the 65535 limit"
+        )));
+    }
+    Ok((x, y as u32, 1))
 }
 
 /// Rows per workgroup of the batched matmul shaders.
@@ -2547,7 +2557,7 @@ impl GpuBackend {
                     &act.q,
                     layer.attn_q_bias.as_ref().unwrap_or(dummy),
                     dummy,
-                    dummy,
+                    &layer.attn_q,
                     dummy,
                     dummy,
                 ],
@@ -2562,7 +2572,7 @@ impl GpuBackend {
                     &act.k,
                     layer.attn_k_bias.as_ref().unwrap_or(dummy),
                     dummy,
-                    dummy,
+                    &layer.attn_k,
                     dummy,
                     dummy,
                 ],
@@ -2577,7 +2587,7 @@ impl GpuBackend {
                     &act.v,
                     layer.attn_v_bias.as_ref().unwrap_or(dummy),
                     dummy,
-                    dummy,
+                    &layer.attn_v,
                     dummy,
                     dummy,
                 ],
@@ -2622,7 +2632,7 @@ impl GpuBackend {
                     &act.x,
                     dummy,
                     &act.x,
-                    dummy,
+                    &layer.attn_o,
                     dummy,
                     dummy,
                 ],
@@ -2652,7 +2662,7 @@ impl GpuBackend {
                     &act.gate,
                     dummy,
                     dummy,
-                    dummy,
+                    &layer.ffn_gate,
                     dummy,
                     dummy,
                 ],
@@ -2667,7 +2677,7 @@ impl GpuBackend {
                     &act.up,
                     dummy,
                     dummy,
-                    dummy,
+                    &layer.ffn_up,
                     dummy,
                     dummy,
                 ],
@@ -2688,7 +2698,7 @@ impl GpuBackend {
                     &act.x,
                     dummy,
                     &act.x,
-                    dummy,
+                    &layer.ffn_down,
                     dummy,
                     dummy,
                 ],
@@ -2703,6 +2713,9 @@ impl GpuBackend {
                     &act.gate,
                     &layer.ffn_up,
                     &layer.ffn_norm_gamma,
+                    &layer.ffn_gate,
+                    &layer.ffn_up,
+                    dummy,
                 ],
             )?;
             let qkv_set =
@@ -2726,6 +2739,9 @@ impl GpuBackend {
                     layer.attn_k_bias.as_ref().unwrap_or(dummy),
                     layer.attn_v_bias.as_ref().unwrap_or(dummy),
                     &act.params,
+                    &layer.attn_q,
+                    &layer.attn_k,
+                    &layer.attn_v,
                 ],
             )?;
             layer_sets.push(LayerSets {
@@ -2773,7 +2789,7 @@ impl GpuBackend {
                         &act.logits,
                         dummy,
                         dummy,
-                        dummy,
+                        &weight,
                         dummy,
                         dummy,
                     ],
@@ -2893,7 +2909,7 @@ impl GpuBackend {
                             &batch_act.q,
                             layer.attn_q_bias.as_ref().unwrap_or(dummy),
                             dummy,
-                            dummy,
+                            &layer.attn_q,
                             dummy,
                             dummy,
                         ],
@@ -2908,7 +2924,7 @@ impl GpuBackend {
                             &batch_act.k,
                             layer.attn_k_bias.as_ref().unwrap_or(dummy),
                             dummy,
-                            dummy,
+                            &layer.attn_k,
                             dummy,
                             dummy,
                         ],
@@ -2923,7 +2939,7 @@ impl GpuBackend {
                             &batch_act.v,
                             layer.attn_v_bias.as_ref().unwrap_or(dummy),
                             dummy,
-                            dummy,
+                            &layer.attn_v,
                             dummy,
                             dummy,
                         ],
@@ -2938,7 +2954,7 @@ impl GpuBackend {
                             &batch_act.x,
                             dummy,
                             &batch_act.x,
-                            dummy,
+                            &layer.attn_o,
                             dummy,
                             dummy,
                         ],
@@ -2953,7 +2969,7 @@ impl GpuBackend {
                             &batch_act.gate,
                             dummy,
                             dummy,
-                            dummy,
+                            &layer.ffn_gate,
                             dummy,
                             dummy,
                         ],
@@ -2968,7 +2984,7 @@ impl GpuBackend {
                             &batch_act.up,
                             dummy,
                             dummy,
-                            dummy,
+                            &layer.ffn_up,
                             dummy,
                             dummy,
                         ],
@@ -2983,7 +2999,7 @@ impl GpuBackend {
                             &batch_act.x,
                             dummy,
                             &batch_act.x,
-                            dummy,
+                            &layer.ffn_down,
                             dummy,
                             dummy,
                         ],
@@ -3036,7 +3052,7 @@ impl GpuBackend {
                         &batch_act.logits,
                         dummy,
                         dummy,
-                        dummy,
+                        &output_gpu.weight,
                         dummy,
                         dummy,
                     ],
@@ -3248,6 +3264,12 @@ impl GpuBackend {
                 if let Some(kind) = layer.fused_qkv {
                     let pipeline = self.pipelines.qkv(kind);
                     let bias_flags = q_bias | (k_bias << 1) | (v_bias << 2);
+                    // The Q4_K fused shader runs 4 warps per workgroup; the
+                    // Q8_0 fused shader still runs 8 warps (one pair per warp).
+                    let pairs_per_wg = match kind {
+                        FusedQkvKind::Uniform(MatvecKind::Q8_0) => 8,
+                        _ => 4,
+                    };
                     record_dispatch(
                         &self.ctx,
                         pipeline,
@@ -3263,7 +3285,7 @@ impl GpuBackend {
                             cfg.rms_eps.to_bits(),
                             bias_flags,
                         ],
-                        grid_for_rows(cfg.n_embd / 2 + cfg.kv_dim, 8, "qkv_rope")?,
+                        grid_for_rows(cfg.n_embd / 2 + cfg.kv_dim, pairs_per_wg, "qkv_rope")?,
                         true,
                     )?;
                 } else {
@@ -3351,13 +3373,16 @@ impl GpuBackend {
                     let pipeline = self.pipelines.ffn(kind).ok_or_else(|| {
                         InferError::Vulkan("Vulkan: missing fused FFN pipeline".to_string())
                     })?;
+                    // Q4_K computes 4 output rows per 128-thread workgroup;
+                    // Q8_0 still computes 8 rows per 256-thread workgroup.
+                    let rows_per_wg = if kind == MatvecKind::Q8_0 { 8 } else { 4 };
                     record_dispatch(
                         &self.ctx,
                         pipeline,
                         &self.fused_pipeline_layout,
                         sets.ffn,
                         &[n_ff, n_embd, cfg.rms_eps.to_bits(), 0],
-                        grid_for_rows(cfg.n_ff, 8, "ffn_swiglu")?,
+                        grid_for_rows(cfg.n_ff, rows_per_wg, "ffn_swiglu")?,
                         true,
                     )?;
                 } else {
@@ -4082,7 +4107,7 @@ mod tests {
                 &by,
                 &bbias,
                 &bres,
-                &dummy,
+                &device_weight,
                 &dummy,
                 &dummy,
             ],

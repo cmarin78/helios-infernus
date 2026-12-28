@@ -25,7 +25,8 @@
 // word, exactly as in `q4_k_matvec`.
 //
 // Push constants: rows, cols, flags, batch, x_stride, y_stride, x_offset, pad.
-// Bindings: 0 weights, 1 x (vec4), 2 y (f32), 3 bias, 4 residual.
+// Bindings: 0 weights, 1 x (vec4), 2 y (f32), 3 bias, 4 residual,
+//           5 weight meta view (uvec4).
 //
 // The embedded `q4_k_matmul.spv` is the compiled SPIR-V equivalent of this shader
 // (compiled with `glslangValidator -V --target-env vulkan1.0` and verified with
@@ -42,6 +43,7 @@ layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+layout(std430, binding = 5) readonly buffer Meta { uvec4 meta4[]; };
 
 layout(push_constant) uniform Params {
     uint rows;
@@ -83,12 +85,13 @@ void q4_k_group_scales(
     mn1 = (bits >> 18u) & 63u;
 }
 
-void block_weights(uint qs_base, uint meta, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+void block_weights(uint qs_base, uint meta_idx, uint lane, uint g, out vec4 wlo, out vec4 whi) {
     uint qw = words[qs_base + lane];
-    uint h0 = words[meta];
-    uint m1 = words[meta + 1u];
-    uint m2 = words[meta + 2u];
-    uint m3 = words[meta + 3u];
+    uvec4 m = meta4[meta_idx];
+    uint h0 = m.x;
+    uint m1 = m.y;
+    uint m2 = m.z;
+    uint m3 = m.w;
     float d = unpackHalf2x16(h0).x;
     float dmin = unpackHalf2x16(h0).y;
     uint s0;
@@ -189,7 +192,7 @@ void main() {
         uint row_block1 = (row_base + 1u) * blocks;
         uint row_block2 = (row_base + 2u) * blocks;
         uint row_block3 = (row_base + 3u) * blocks;
-        uint meta_base = p.rows * blocks * 32u;
+        uint meta_base = p.rows * blocks * 8u;
         uint g = lane >> 3u;
         uint w = lane & 7u;
         bool keep1 = row_base + 1u < p.rows;
@@ -200,7 +203,7 @@ void main() {
             vec4 whi0 = vec4(0.0);
             block_weights(
                 (row_block0 + b) * 32u,
-                meta_base + (row_block0 + b) * 4u,
+                meta_base + (row_block0 + b),
                 lane,
                 g,
                 wlo0,
@@ -211,7 +214,7 @@ void main() {
             if (keep1) {
                 block_weights(
                     (row_block1 + b) * 32u,
-                    meta_base + (row_block1 + b) * 4u,
+                    meta_base + (row_block1 + b),
                     lane,
                     g,
                     wlo1,
@@ -226,7 +229,7 @@ void main() {
                 if (keep2) {
                     block_weights(
                         (row_block2 + b) * 32u,
-                        meta_base + (row_block2 + b) * 4u,
+                        meta_base + (row_block2 + b),
                         lane,
                         g,
                         wlo2,
@@ -236,7 +239,7 @@ void main() {
                 if (keep3) {
                     block_weights(
                         (row_block3 + b) * 32u,
-                        meta_base + (row_block3 + b) * 4u,
+                        meta_base + (row_block3 + b),
                         lane,
                         g,
                         wlo3,

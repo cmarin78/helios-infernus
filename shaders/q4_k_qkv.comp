@@ -9,7 +9,7 @@
 // `rope.comp`, so every written Q value, KV cache entry and staging value is
 // bit-identical to the separate sequence.
 //
-// One 256-thread workgroup runs 8 warps; each warp computes one RoPE pair of
+// One 128-thread workgroup runs 4 warps; each warp computes one RoPE pair of
 // rows `(head*half_dim + i, +half_dim)` for Q, K or V:
 //   - Q pairs: `n_embd / 2` warps -> rotated Q written to `q_out`.
 //   - K pairs: `kv_dim / 2` warps -> rotated K written to the KV key cache and
@@ -23,7 +23,7 @@
 // Bindings:
 //   0 q weights, 1 k weights, 2 v weights, 3 x, 4 gamma, 5 q_out,
 //   6 cos, 7 sin, 8 kv_keys, 9 kv_values, 10 kv_staging,
-//   11 bias_q, 12 bias_k, 13 bias_v, 14/15 unused.
+//   11 bias_q, 12 bias_k, 13 bias_v, 14 token params, 15/16/17 q/k/v meta views.
 // Push constants: n_embd, kv_dim, head_dim, layer, page, capacity, eps, bias_flags.
 //
 // The embedded `q4_k_qkv.spv` is the compiled SPIR-V equivalent of this shader
@@ -31,7 +31,7 @@
 // `spirv-val --target-env vulkan1.0`).
 #version 450
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint V_Q6 = 0u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
@@ -49,6 +49,9 @@ layout(std430, binding = 11) readonly buffer BiasQ { float bias_q[]; };
 layout(std430, binding = 12) readonly buffer BiasK { float bias_k[]; };
 layout(std430, binding = 13) readonly buffer BiasV { float bias_v[]; };
 layout(std430, binding = 14) readonly buffer TokenParams { uint params[]; };
+layout(std430, binding = 15) readonly buffer QMeta { uvec4 meta_q4[]; };
+layout(std430, binding = 16) readonly buffer KMeta { uvec4 meta_k4[]; };
+layout(std430, binding = 17) readonly buffer VMeta { uvec4 meta_v4[]; };
 
 layout(push_constant) uniform Params {
     uint n_embd;
@@ -123,39 +126,42 @@ void scales_to_weights(
     whi = qhi * d2 - vec4(m2f);
 }
 
-void decode_q(uint qs_base, uint meta, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+void decode_q(uint qs_base, uint meta4, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+    uvec4 m = meta_q4[meta4];
     scales_to_weights(
         words_q[qs_base + lane],
-        words_q[meta],
-        words_q[meta + 1u],
-        words_q[meta + 2u],
-        words_q[meta + 3u],
+        m.x,
+        m.y,
+        m.z,
+        m.w,
         g,
         wlo,
         whi
     );
 }
 
-void decode_k(uint qs_base, uint meta, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+void decode_k(uint qs_base, uint meta4, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+    uvec4 m = meta_k4[meta4];
     scales_to_weights(
         words_k[qs_base + lane],
-        words_k[meta],
-        words_k[meta + 1u],
-        words_k[meta + 2u],
-        words_k[meta + 3u],
+        m.x,
+        m.y,
+        m.z,
+        m.w,
         g,
         wlo,
         whi
     );
 }
 
-void decode_v(uint qs_base, uint meta, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+void decode_v(uint qs_base, uint meta4, uint lane, uint g, out vec4 wlo, out vec4 whi) {
+    uvec4 m = meta_v4[meta4];
     scales_to_weights(
         words_v[qs_base + lane],
-        words_v[meta],
-        words_v[meta + 1u],
-        words_v[meta + 2u],
-        words_v[meta + 3u],
+        m.x,
+        m.y,
+        m.z,
+        m.w,
         g,
         wlo,
         whi
@@ -237,12 +243,18 @@ void main() {
     uint warp = lid >> 5u;
     uint lane = lid & 31u;
     uint n4 = p.n_embd >> 2u;
-    float sum = 0.0;
+    float sum0 = 0.0;
     for (uint idx = lid; idx < n4; idx += 256u) {
         vec4 v = x4[idx];
-        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        sum0 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
-    partial[lid] = sum;
+    float sum1 = 0.0;
+    for (uint idx = lid + 128u; idx < n4; idx += 256u) {
+        vec4 v = x4[idx];
+        sum1 += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    partial[lid] = sum0;
+    partial[lid + 128u] = sum1;
     barrier();
     if (lid < 32u) {
         uint base = lid * 8u;
@@ -261,7 +273,7 @@ void main() {
     uint page_here = params[0];
     uint total_q = p.n_embd >> 1;
     uint total_kv = p.kv_dim >> 1;
-    uint wpair = gl_WorkGroupID.x * 8u + warp;
+    uint wpair = gl_WorkGroupID.x * 4u + warp;
     bool is_q = wpair < total_q;
     bool is_k = !is_q && wpair < total_q + total_kv;
     bool is_active = wpair < total_q + p.kv_dim;
@@ -278,11 +290,11 @@ void main() {
         uint g = lane >> 3u;
         uint w = lane & 7u;
         if (is_q) {
-            uint meta_base = p.n_embd * blocks * 32u;
+            uint meta_base4 = p.n_embd * blocks * 8u;
             uint rb_a = (row_a * blocks) * 32u;
             uint rb_b = (row_b * blocks) * 32u;
-            uint mb_a = meta_base + (row_a * blocks) * 4u;
-            uint mb_b = meta_base + (row_b * blocks) * 4u;
+            uint mb_a = meta_base4 + row_a * blocks;
+            uint mb_b = meta_base4 + row_b * blocks;
             for (uint b = 0u; b < blocks; ++b) {
                 uint xbase4 = b * 64u + g * 16u + w;
                 vec4 xraw0 = x4[xbase4];
@@ -291,17 +303,17 @@ void main() {
                 vec4 xnorm1 = (xraw1 * inv) * gamma4[xbase4 + 8u];
                 vec4 wlo;
                 vec4 whi;
-                decode_q(rb_a + b * 32u, mb_a + b * 4u, lane, g, wlo, whi);
+                decode_q(rb_a + b * 32u, mb_a + b, lane, g, wlo, whi);
                 acc_a += dot(wlo, xnorm0) + dot(whi, xnorm1);
-                decode_q(rb_b + b * 32u, mb_b + b * 4u, lane, g, wlo, whi);
+                decode_q(rb_b + b * 32u, mb_b + b, lane, g, wlo, whi);
                 acc_b += dot(wlo, xnorm0) + dot(whi, xnorm1);
             }
         } else if (is_k) {
-            uint meta_base = p.kv_dim * blocks * 32u;
+            uint meta_base4 = p.kv_dim * blocks * 8u;
             uint rb_a = (row_a * blocks) * 32u;
             uint rb_b = (row_b * blocks) * 32u;
-            uint mb_a = meta_base + (row_a * blocks) * 4u;
-            uint mb_b = meta_base + (row_b * blocks) * 4u;
+            uint mb_a = meta_base4 + row_a * blocks;
+            uint mb_b = meta_base4 + row_b * blocks;
             for (uint b = 0u; b < blocks; ++b) {
                 uint xbase4 = b * 64u + g * 16u + w;
                 vec4 xraw0 = x4[xbase4];
@@ -310,9 +322,9 @@ void main() {
                 vec4 xnorm1 = (xraw1 * inv) * gamma4[xbase4 + 8u];
                 vec4 wlo;
                 vec4 whi;
-                decode_k(rb_a + b * 32u, mb_a + b * 4u, lane, g, wlo, whi);
+                decode_k(rb_a + b * 32u, mb_a + b, lane, g, wlo, whi);
                 acc_a += dot(wlo, xnorm0) + dot(whi, xnorm1);
-                decode_k(rb_b + b * 32u, mb_b + b * 4u, lane, g, wlo, whi);
+                decode_k(rb_b + b * 32u, mb_b + b, lane, g, wlo, whi);
                 acc_b += dot(wlo, xnorm0) + dot(whi, xnorm1);
             }
         } else if (V_Q6 >= 1u) {
@@ -346,11 +358,11 @@ void main() {
                 }
             }
         } else {
-            uint meta_base = p.kv_dim * blocks * 32u;
+            uint meta_base4 = p.kv_dim * blocks * 8u;
             uint rb_a = (row_a * blocks) * 32u;
             uint rb_b = (row_b * blocks) * 32u;
-            uint mb_a = meta_base + (row_a * blocks) * 4u;
-            uint mb_b = meta_base + (row_b * blocks) * 4u;
+            uint mb_a = meta_base4 + row_a * blocks;
+            uint mb_b = meta_base4 + row_b * blocks;
             for (uint b = 0u; b < blocks; ++b) {
                 uint xbase4 = b * 64u + g * 16u + w;
                 vec4 xraw0 = x4[xbase4];
@@ -359,26 +371,26 @@ void main() {
                 vec4 xnorm1 = (xraw1 * inv) * gamma4[xbase4 + 8u];
                 vec4 wlo;
                 vec4 whi;
-                decode_v(rb_a + b * 32u, mb_a + b * 4u, lane, g, wlo, whi);
+                decode_v(rb_a + b * 32u, mb_a + b, lane, g, wlo, whi);
                 acc_a += dot(wlo, xnorm0) + dot(whi, xnorm1);
-                decode_v(rb_b + b * 32u, mb_b + b * 4u, lane, g, wlo, whi);
+                decode_v(rb_b + b * 32u, mb_b + b, lane, g, wlo, whi);
                 acc_b += dot(wlo, xnorm0) + dot(whi, xnorm1);
             }
         }
     }
     partial[lid] = acc_a;
-    partial[256u + lid] = acc_b;
+    partial[128u + lid] = acc_b;
     barrier();
     for (uint off = 16u; off > 0u; off >>= 1u) {
         if (lane < off) {
             partial[lid] += partial[lid + off];
-            partial[256u + lid] += partial[256u + lid + off];
+            partial[128u + lid] += partial[128u + lid + off];
         }
         barrier();
     }
     if (is_active && lane == 0u) {
         float va = partial[lid];
-        float vb = partial[256u + lid];
+        float vb = partial[128u + lid];
         if (is_q) {
             if ((p.bias_flags & 1u) != 0u) {
                 va += bias_q[row_a];

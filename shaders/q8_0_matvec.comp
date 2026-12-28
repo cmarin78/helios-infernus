@@ -46,7 +46,8 @@ shared float partial[256];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u
+        + (lid >> 5u);
     uint lane = lid & 31u;
     float acc = 0.0;
     if (row < p.rows) {

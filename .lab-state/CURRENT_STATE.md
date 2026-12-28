@@ -22,6 +22,7 @@
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
+| **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -148,4 +149,4 @@
 
 ## Next Single Action
 
-Engine is rock-solid (`1.19 MiB`, `0` C/CUDA deps, `111 tok/s` 7B, `67.3 tok/s` 14B, `29.8 tok/s` solo = `99.3%` CUDA). Ready to wire into **Phase 9: local server mode (`stdio` + OpenAI-compatible HTTP) / `nano-llm` integration for Synap & Helios**.
+Dispatch `prompts/PHASE_9_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase9` (zero-dep OpenAI/`llama.cpp`-compatible HTTP server + `!net` `stdio` JSONL mode).

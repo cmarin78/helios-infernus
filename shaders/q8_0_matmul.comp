@@ -1,29 +1,18 @@
-// Q8_0 batched matmul: y[b][r] = dot(W[r], x[b]) + optional bias[r] + optional residual[b][r].
+// Q8_0 batched matmul: y[t][r] = dot(W[r], x[x_offset + t]) + optional bias[r]
+// + optional residual[t][r].
 //
-// Same 36-byte / 9-word block layout and per-lane reduction order as
-// `q8_0_matvec` (32 lanes per row, four 32-element blocks per warp iteration).
+// Same 36-byte / 9-word block layout and per-lane mapping as `q8_0_matvec`
+// (32 lanes per row, four 32-element blocks per warp iteration).
 //
-// Token/row tiling: each warp computes R = 4 consecutive rows for T = 8
-// tokens simultaneously, keeping 8 vec4 accumulators (component r = row r).
-// The activation vector `x4[t]` is loaded once and reused against all 4 rows'
-// weights, cutting activation (L2) traffic 4x per output element. Weights are
-// decoded once per block and reused across the 8 tokens.
+// Each warp computes R = 4 consecutive rows for T = 8 tokens simultaneously
+// (8 vec4 accumulators, one component per row), decoding each weight block
+// once and reusing it across all 8 tokens. `warps_per_row =
+// next_pow2(ceil(batch / 8))` (clamped 1..8) splits larger batches across
+// warps. Lane partials are reduced through an 8 KiB shared buffer
+// ([warp][lane*8+token]) with no subgroup ops (Vulkan 1.0 compatible).
 //
-// `warps_per_row = next_pow2(ceil(batch / 8))` clamped to 1..8; the 8 warps of
-// a workgroup cover `8 / warps_per_row` row-blocks of 4 rows.
-//
-// Bindings:
-//   0 weights  (u32 words)
-//   1 x        (vec4 tokens: token `b` at `b * x_stride / 4` vec4s)
-//   2 y        (f32 tokens: token `b` at `b * y_stride` floats)
-//   3 bias     (f32[rows], only read when flags & 1)
-//   4 residual (f32 tokens, only read when flags & 2)
-//
-// Push constants: rows, cols, flags, batch, x_stride, y_stride, pad, pad.
-//
-// The embedded `q8_0_matmul.spv` is the compiled SPIR-V equivalent of this
-// shader (compiled with `glslangValidator -V --target-env vulkan1.0` and
-// verified with `spirv-val --target-env vulkan1.0`).
+// Push constants: rows, cols, flags, batch, x_stride, y_stride, x_offset, pad.
+// Bindings: 0 weights, 1 x (vec4), 2 y (f32), 3 bias, 4 residual.
 #version 450
 
 layout(local_size_x = 256) in;
@@ -41,14 +30,11 @@ layout(push_constant) uniform Params {
     uint batch;
     uint x_stride;
     uint y_stride;
-    uint pad0;
+    uint x_offset;
     uint pad1;
 } p;
 
-// One row of 8 tokens per phase = 8 KiB (8 values x 256 lanes);
-// layout [warp][lane][slot] keeps the serial sum bank-conflict free.
 shared float partial[2048];
-
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint warp = lid >> 5u;
@@ -84,189 +70,201 @@ void main() {
         uint row_base3 = row3 * blocks * 9u;
         uint sub = lane >> 3u;
         uint w = lane & 7u;
-        if (token_start + 8u <= p.batch && row0 + 3u < p.rows) {
-            // Straight-line fast path: no per-token/per-row guards inside the
-            // block loop so every accumulator stays in registers.
-            for (uint b = sub; b < blocks; b += 4u) {
-                uint block_off = b * 9u;
-                uint woff = block_off + 1u + w;
+        for (uint b = sub; b < blocks; b += 4u) {
+            uint block_off = b * 9u;
+            uint woff = block_off + 1u + w;
+            vec4 wq0 = vec4(0.0);
+            vec4 wq1 = vec4(0.0);
+            vec4 wq2 = vec4(0.0);
+            vec4 wq3 = vec4(0.0);
+            if (keep0 > 0.5) {
                 float d0 = uintBitsToFloat(words[row_base0 + block_off]);
                 uint qw0 = words[row_base0 + woff];
-                vec4 wq0 = vec4(
+                wq0 = vec4(
                     float(int((qw0 & 0xffu) ^ 128u) - 128),
                     float(int(((qw0 >> 8u) & 0xffu) ^ 128u) - 128),
                     float(int(((qw0 >> 16u) & 0xffu) ^ 128u) - 128),
                     float(int((qw0 >> 24u) ^ 128u) - 128)
                 ) * d0;
+            }
+            if (keep1 > 0.5) {
                 float d1 = uintBitsToFloat(words[row_base1 + block_off]);
                 uint qw1 = words[row_base1 + woff];
-                vec4 wq1 = vec4(
+                wq1 = vec4(
                     float(int((qw1 & 0xffu) ^ 128u) - 128),
                     float(int(((qw1 >> 8u) & 0xffu) ^ 128u) - 128),
                     float(int(((qw1 >> 16u) & 0xffu) ^ 128u) - 128),
                     float(int((qw1 >> 24u) ^ 128u) - 128)
                 ) * d1;
+            }
+            if (keep2 > 0.5) {
                 float d2 = uintBitsToFloat(words[row_base2 + block_off]);
                 uint qw2 = words[row_base2 + woff];
-                vec4 wq2 = vec4(
+                wq2 = vec4(
                     float(int((qw2 & 0xffu) ^ 128u) - 128),
                     float(int(((qw2 >> 8u) & 0xffu) ^ 128u) - 128),
                     float(int(((qw2 >> 16u) & 0xffu) ^ 128u) - 128),
                     float(int((qw2 >> 24u) ^ 128u) - 128)
                 ) * d2;
+            }
+            if (keep3 > 0.5) {
                 float d3 = uintBitsToFloat(words[row_base3 + block_off]);
                 uint qw3 = words[row_base3 + woff];
-                vec4 wq3 = vec4(
+                wq3 = vec4(
                     float(int((qw3 & 0xffu) ^ 128u) - 128),
                     float(int(((qw3 >> 8u) & 0xffu) ^ 128u) - 128),
                     float(int(((qw3 >> 16u) & 0xffu) ^ 128u) - 128),
                     float(int((qw3 >> 24u) ^ 128u) - 128)
                 ) * d3;
-                uint xb = b * 8u + w;
-#define Q8_ACC(ACC, TOFF) \
-                { \
-                    vec4 xv = x4[(token_start + (TOFF)) * x4s + xb]; \
-                    ACC += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv)); \
-                }
-                Q8_ACC(acc0, 0u)
-                Q8_ACC(acc1, 1u)
-                Q8_ACC(acc2, 2u)
-                Q8_ACC(acc3, 3u)
-                Q8_ACC(acc4, 4u)
-                Q8_ACC(acc5, 5u)
-                Q8_ACC(acc6, 6u)
-                Q8_ACC(acc7, 7u)
-#undef Q8_ACC
             }
-        } else {
-            for (uint b = sub; b < blocks; b += 4u) {
-                uint block_off = b * 9u;
-                uint woff = block_off + 1u + w;
-                vec4 wq0 = vec4(0.0);
-                vec4 wq1 = vec4(0.0);
-                vec4 wq2 = vec4(0.0);
-                vec4 wq3 = vec4(0.0);
-                if (keep0 > 0.5) {
-                    uint base = row_base0 + block_off;
-                    float d = uintBitsToFloat(words[base]);
-                    uint qw = words[row_base0 + woff];
-                    wq0 = vec4(
-                        float(int((qw & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128),
-                        float(int((qw >> 24u) ^ 128u) - 128)
-                    ) * d;
-                }
-                if (keep1 > 0.5) {
-                    uint base = row_base1 + block_off;
-                    float d = uintBitsToFloat(words[base]);
-                    uint qw = words[row_base1 + woff];
-                    wq1 = vec4(
-                        float(int((qw & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128),
-                        float(int((qw >> 24u) ^ 128u) - 128)
-                    ) * d;
-                }
-                if (keep2 > 0.5) {
-                    uint base = row_base2 + block_off;
-                    float d = uintBitsToFloat(words[base]);
-                    uint qw = words[row_base2 + woff];
-                    wq2 = vec4(
-                        float(int((qw & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128),
-                        float(int((qw >> 24u) ^ 128u) - 128)
-                    ) * d;
-                }
-                if (keep3 > 0.5) {
-                    uint base = row_base3 + block_off;
-                    float d = uintBitsToFloat(words[base]);
-                    uint qw = words[row_base3 + woff];
-                    wq3 = vec4(
-                        float(int((qw & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128),
-                        float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128),
-                        float(int((qw >> 24u) ^ 128u) - 128)
-                    ) * d;
-                }
-                uint xb = b * 8u + w;
-                uint t = token_start;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc0 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc1 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc2 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc3 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc4 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc5 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc6 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
-                t += 1u;
-                if (t < p.batch) {
-                    vec4 xv = x4[t * x4s + xb];
-                    acc7 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
-                }
+            uint xb = b * 8u + w;
+            if (token_start + 0u < p.batch) {
+                vec4 xv = x4[(token_start + 0u + p.x_offset) * x4s + xb];
+                acc0 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 1u < p.batch) {
+                vec4 xv = x4[(token_start + 1u + p.x_offset) * x4s + xb];
+                acc1 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 2u < p.batch) {
+                vec4 xv = x4[(token_start + 2u + p.x_offset) * x4s + xb];
+                acc2 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 3u < p.batch) {
+                vec4 xv = x4[(token_start + 3u + p.x_offset) * x4s + xb];
+                acc3 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 4u < p.batch) {
+                vec4 xv = x4[(token_start + 4u + p.x_offset) * x4s + xb];
+                acc4 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 5u < p.batch) {
+                vec4 xv = x4[(token_start + 5u + p.x_offset) * x4s + xb];
+                acc5 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 6u < p.batch) {
+                vec4 xv = x4[(token_start + 6u + p.x_offset) * x4s + xb];
+                acc6 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
+            }
+            if (token_start + 7u < p.batch) {
+                vec4 xv = x4[(token_start + 7u + p.x_offset) * x4s + xb];
+                acc7 += vec4(dot(wq0, xv), dot(wq1, xv), dot(wq2, xv), dot(wq3, xv));
             }
         }
     }
-#define STORE_ROW(COMP) \
-    partial[warp * 256u + lane * 8u + 0u] = acc0.COMP; \
-    partial[warp * 256u + lane * 8u + 1u] = acc1.COMP; \
-    partial[warp * 256u + lane * 8u + 2u] = acc2.COMP; \
-    partial[warp * 256u + lane * 8u + 3u] = acc3.COMP; \
-    partial[warp * 256u + lane * 8u + 4u] = acc4.COMP; \
-    partial[warp * 256u + lane * 8u + 5u] = acc5.COMP; \
-    partial[warp * 256u + lane * 8u + 6u] = acc6.COMP; \
-    partial[warp * 256u + lane * 8u + 7u] = acc7.COMP;
-#define WRITE_ROW(ROW) \
-    if (lane < 8u) { \
-        uint tok = token_start + lane; \
-        uint row = row0 + (ROW); \
-        if (tok < p.batch && row < p.rows) { \
-            float val = 0.0; \
-            for (uint k = 0u; k < 32u; ++k) { \
-                val += partial[warp * 256u + k * 8u + lane]; \
-            } \
-            if ((p.flags & 1u) != 0u) { val += bias[row]; } \
-            if ((p.flags & 2u) != 0u) { val += residual[tok * p.y_stride + row]; } \
-            y[tok * p.y_stride + row] = val; \
-        } \
-    } \
+    {
+    partial[warp * 256u + lane * 8u + 0u] = acc0.x;
+    partial[warp * 256u + lane * 8u + 1u] = acc1.x;
+    partial[warp * 256u + lane * 8u + 2u] = acc2.x;
+    partial[warp * 256u + lane * 8u + 3u] = acc3.x;
+    partial[warp * 256u + lane * 8u + 4u] = acc4.x;
+    partial[warp * 256u + lane * 8u + 5u] = acc5.x;
+    partial[warp * 256u + lane * 8u + 6u] = acc6.x;
+    partial[warp * 256u + lane * 8u + 7u] = acc7.x;
+        barrier();
+        if (lane < 8u) {
+            uint tok = token_start + lane;
+            uint row = row0 + 0u;
+            if (tok < p.batch && row < p.rows) {
+                float val = 0.0;
+                for (uint k = 0u; k < 32u; ++k) {
+                    val += partial[warp * 256u + k * 8u + lane];
+                }
+                if ((p.flags & 1u) != 0u) {
+                    val += bias[row];
+                }
+                if ((p.flags & 2u) != 0u) {
+                    val += residual[(tok + p.x_offset) * p.y_stride + row];
+                }
+                y[tok * p.y_stride + row] = val;
+            }
+        }
     barrier();
-#define REDUCE_ROW(COMP, ROW) \
-    STORE_ROW(COMP) \
-    barrier(); \
-    WRITE_ROW(ROW)
-    REDUCE_ROW(x, 0u)
-    REDUCE_ROW(y, 1u)
-    REDUCE_ROW(z, 2u)
-    REDUCE_ROW(w, 3u)
-#undef REDUCE_ROW
-#undef WRITE_ROW
-#undef STORE_ROW
+    }
+    {
+    partial[warp * 256u + lane * 8u + 0u] = acc0.y;
+    partial[warp * 256u + lane * 8u + 1u] = acc1.y;
+    partial[warp * 256u + lane * 8u + 2u] = acc2.y;
+    partial[warp * 256u + lane * 8u + 3u] = acc3.y;
+    partial[warp * 256u + lane * 8u + 4u] = acc4.y;
+    partial[warp * 256u + lane * 8u + 5u] = acc5.y;
+    partial[warp * 256u + lane * 8u + 6u] = acc6.y;
+    partial[warp * 256u + lane * 8u + 7u] = acc7.y;
+        barrier();
+        if (lane < 8u) {
+            uint tok = token_start + lane;
+            uint row = row0 + 1u;
+            if (tok < p.batch && row < p.rows) {
+                float val = 0.0;
+                for (uint k = 0u; k < 32u; ++k) {
+                    val += partial[warp * 256u + k * 8u + lane];
+                }
+                if ((p.flags & 1u) != 0u) {
+                    val += bias[row];
+                }
+                if ((p.flags & 2u) != 0u) {
+                    val += residual[(tok + p.x_offset) * p.y_stride + row];
+                }
+                y[tok * p.y_stride + row] = val;
+            }
+        }
+    barrier();
+    }
+    {
+    partial[warp * 256u + lane * 8u + 0u] = acc0.z;
+    partial[warp * 256u + lane * 8u + 1u] = acc1.z;
+    partial[warp * 256u + lane * 8u + 2u] = acc2.z;
+    partial[warp * 256u + lane * 8u + 3u] = acc3.z;
+    partial[warp * 256u + lane * 8u + 4u] = acc4.z;
+    partial[warp * 256u + lane * 8u + 5u] = acc5.z;
+    partial[warp * 256u + lane * 8u + 6u] = acc6.z;
+    partial[warp * 256u + lane * 8u + 7u] = acc7.z;
+        barrier();
+        if (lane < 8u) {
+            uint tok = token_start + lane;
+            uint row = row0 + 2u;
+            if (tok < p.batch && row < p.rows) {
+                float val = 0.0;
+                for (uint k = 0u; k < 32u; ++k) {
+                    val += partial[warp * 256u + k * 8u + lane];
+                }
+                if ((p.flags & 1u) != 0u) {
+                    val += bias[row];
+                }
+                if ((p.flags & 2u) != 0u) {
+                    val += residual[(tok + p.x_offset) * p.y_stride + row];
+                }
+                y[tok * p.y_stride + row] = val;
+            }
+        }
+    barrier();
+    }
+    {
+    partial[warp * 256u + lane * 8u + 0u] = acc0.w;
+    partial[warp * 256u + lane * 8u + 1u] = acc1.w;
+    partial[warp * 256u + lane * 8u + 2u] = acc2.w;
+    partial[warp * 256u + lane * 8u + 3u] = acc3.w;
+    partial[warp * 256u + lane * 8u + 4u] = acc4.w;
+    partial[warp * 256u + lane * 8u + 5u] = acc5.w;
+    partial[warp * 256u + lane * 8u + 6u] = acc6.w;
+    partial[warp * 256u + lane * 8u + 7u] = acc7.w;
+        barrier();
+        if (lane < 8u) {
+            uint tok = token_start + lane;
+            uint row = row0 + 3u;
+            if (tok < p.batch && row < p.rows) {
+                float val = 0.0;
+                for (uint k = 0u; k < 32u; ++k) {
+                    val += partial[warp * 256u + k * 8u + lane];
+                }
+                if ((p.flags & 1u) != 0u) {
+                    val += bias[row];
+                }
+                if ((p.flags & 2u) != 0u) {
+                    val += residual[(tok + p.x_offset) * p.y_stride + row];
+                }
+                y[tok * p.y_stride + row] = val;
+            }
+        }
+    }
 }

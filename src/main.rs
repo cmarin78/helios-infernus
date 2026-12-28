@@ -1,5 +1,11 @@
 //! `helios-infer` CLI: `info`, `tokenize`, `generate`, `bench`.
 
+use helios_infer::kv_arena::f32_to_f16;
+use helios_infer::quant::{
+    dequantize_row, Kernel, QuantType, Q4_K_BLOCK_SIZE, Q4_K_TYPE_SIZE, Q8_0_BLOCK_SIZE,
+    Q8_0_TYPE_SIZE,
+};
+use helios_infer::ternary::{TernaryMatrix, TernaryScale};
 use helios_infer::{
     CacheStats, DeviceMode, Engine, EngineOptions, GenerateParams, GpuLayers, InferError, KvQuant,
     SpecParams, DEFAULT_CTX_LIMIT, DEFAULT_VRAM_BUDGET_BYTES,
@@ -38,12 +44,13 @@ fn run() -> Result<(), InferError> {
         "tokenize" => cmd_tokenize(rest),
         "generate" => cmd_generate(rest),
         "bench" => cmd_bench(rest),
+        "bench-ternary" => cmd_bench_ternary(rest),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
         }
         other => Err(InferError::InvalidArgument(format!(
-            "unknown subcommand `{other}` (expected info, tokenize, generate or bench)"
+            "unknown subcommand `{other}` (expected info, tokenize, generate, bench or bench-ternary)"
         ))),
     }
 }
@@ -65,6 +72,11 @@ USAGE:
       [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
       [--cache-stats] [--draft-model <draft.gguf>] [--draft-k <n>]
       [--draft-device cpu|vulkan|auto] [--spec-stats]
+  helios-infer bench-ternary [--runs <n>]
+
+bench-ternary runs the isolated 1.58-bit ternary prototype microbenchmark
+against Q8_0 and Q4_K on 4096x4096 and 11008x4096 synthetic matrices
+(bytes/weight, ms/matvec, effective GB/s, numerical accuracy).
 
 DEFAULTS:
   generate: max-tokens=16 temp=0 seed=42 ctx-limit=4096 kv-quant=f32
@@ -655,6 +667,400 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     }
     if let Some(rss) = peak_rss_kib() {
         println!("peak_rss_kib: {rss}");
+    }
+    Ok(())
+}
+
+/// Deterministic synthetic dense weights in `[-1, 1]` for the ternary bench.
+fn synthetic_dense(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed;
+    let count = rows * cols;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = (state >> 40) as f32 / 16_777_216.0_f32;
+        out.push(unit * 2.0_f32 - 1.0_f32);
+    }
+    out
+}
+
+fn synthetic_activation(cols: usize, seed: u64) -> Vec<f32> {
+    let mut state = seed;
+    let mut out = Vec::with_capacity(cols);
+    for _ in 0..cols {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let unit = (state >> 40) as f32 / 16_777_216.0_f32;
+        out.push(unit * 2.0_f32 - 1.0_f32);
+    }
+    out
+}
+
+fn quantize_q8_0_synthetic(weights: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    let blocks = cols / Q8_0_BLOCK_SIZE;
+    let mut out = Vec::with_capacity(rows * blocks * Q8_0_TYPE_SIZE);
+    for row in 0..rows {
+        for block in 0..blocks {
+            let start = row * cols + block * Q8_0_BLOCK_SIZE;
+            let src = &weights[start..start + Q8_0_BLOCK_SIZE];
+            let mut absmax = 0.0_f32;
+            for &value in src {
+                absmax = absmax.max(value.abs());
+            }
+            let scale = if absmax > 0.0_f32 {
+                absmax / 127.0_f32
+            } else {
+                0.0
+            };
+            out.extend_from_slice(&f32_to_f16(scale).to_le_bytes());
+            for &value in src {
+                let quant = if scale > 0.0_f32 {
+                    (value / scale).round().clamp(-127.0_f32, 127.0_f32) as i8
+                } else {
+                    0
+                };
+                out.push(quant as u8);
+            }
+        }
+    }
+    out
+}
+
+fn quantize_q4_k_synthetic(weights: &[f32], rows: usize, cols: usize) -> Vec<u8> {
+    let blocks = cols / Q4_K_BLOCK_SIZE;
+    let mut out = Vec::with_capacity(rows * blocks * Q4_K_TYPE_SIZE);
+    for row in 0..rows {
+        for block in 0..blocks {
+            let base = row * cols + block * Q4_K_BLOCK_SIZE;
+            let mut sub_scales = [0.0_f32; 8];
+            let mut sub_mins = [0.0_f32; 8];
+            for sub in 0..8 {
+                let group = sub / 2;
+                let half = sub % 2;
+                let start = base + group * 64 + half * 32;
+                let mut lo = f32::MAX;
+                let mut hi = f32::MIN;
+                for i in 0..32 {
+                    let value = weights[start + i];
+                    lo = lo.min(value);
+                    hi = hi.max(value);
+                }
+                sub_mins[sub] = lo;
+                sub_scales[sub] = (hi - lo) / 15.0_f32;
+            }
+            let max_scale = sub_scales.iter().fold(0.0_f32, |acc, &v| acc.max(v));
+            let max_min = sub_mins.iter().fold(0.0_f32, |acc, &v| acc.max(-v));
+            let d = if max_scale > 0.0_f32 {
+                max_scale / 63.0_f32
+            } else {
+                0.0
+            };
+            let dmin = if max_min > 0.0_f32 {
+                max_min / 63.0_f32
+            } else {
+                0.0
+            };
+            let mut quants = [[0u8; 32]; 8];
+            let mut scales = [0u8; 8];
+            let mut mins = [0u8; 8];
+            for sub in 0..8 {
+                scales[sub] = if d > 0.0_f32 {
+                    (sub_scales[sub] / d).round().clamp(0.0_f32, 63.0_f32) as u8
+                } else {
+                    0
+                };
+                mins[sub] = if dmin > 0.0_f32 {
+                    ((-sub_mins[sub]).max(0.0_f32) / dmin)
+                        .round()
+                        .clamp(0.0_f32, 63.0_f32) as u8
+                } else {
+                    0
+                };
+                let scale_term = d * f32::from(scales[sub]);
+                let min_term = dmin * f32::from(mins[sub]);
+                let group = sub / 2;
+                let half = sub % 2;
+                let start = base + group * 64 + half * 32;
+                for i in 0..32 {
+                    let value = weights[start + i];
+                    quants[sub][i] = if scale_term > 0.0_f32 {
+                        ((value + min_term) / scale_term)
+                            .round()
+                            .clamp(0.0_f32, 15.0_f32) as u8
+                    } else {
+                        0
+                    };
+                }
+            }
+            out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(dmin).to_le_bytes());
+            let mut packed_scales = [0u8; 12];
+            for j in 0..4 {
+                packed_scales[j] = (scales[j] & 0x3f) | (((scales[j + 4] >> 4) & 3) << 6);
+                packed_scales[j + 4] = (mins[j] & 0x3f) | (((mins[j + 4] >> 4) & 3) << 6);
+                packed_scales[j + 8] = (scales[j + 4] & 0x0f) | ((mins[j + 4] & 0x0f) << 4);
+            }
+            out.extend_from_slice(&packed_scales);
+            for group in 0..4 {
+                for (lo, hi) in quants[group * 2].iter().zip(quants[group * 2 + 1].iter()) {
+                    out.push((lo & 0x0f) | ((hi & 0x0f) << 4));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn reference_dot(weights: &[f32], x: &[f32]) -> f32 {
+    let mut sum = 0.0_f32;
+    for (a, b) in weights.iter().zip(x.iter()) {
+        sum += *a * *b;
+    }
+    sum
+}
+
+fn dense_matvec_reference(weights: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+    let mut y = Vec::with_capacity(rows);
+    for row in 0..rows {
+        y.push(reference_dot(&weights[row * cols..(row + 1) * cols], x));
+    }
+    y
+}
+
+fn quantized_errors(
+    ty: QuantType,
+    packed: &[u8],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    y: &[f32],
+    dense: &[f32],
+) -> Result<(f32, f32), InferError> {
+    let row_bytes = ty
+        .row_bytes(cols)
+        .ok_or_else(|| InferError::InvalidTensor("bench shape misaligned".to_string()))?;
+    let mut dequantized = vec![0.0_f32; cols];
+    let mut err_ref = 0.0_f32;
+    let mut err_dense = 0.0_f32;
+    for row in 0..rows {
+        dequantize_row(
+            ty,
+            &packed[row * row_bytes..(row + 1) * row_bytes],
+            &mut dequantized,
+        )?;
+        let reference = reference_dot(&dequantized, x);
+        err_ref = err_ref.max((y[row] - reference).abs());
+        err_dense = err_dense.max((y[row] - dense[row]).abs());
+    }
+    Ok((err_ref, err_dense))
+}
+
+fn ternary_errors(
+    matrix: &TernaryMatrix,
+    x: &[f32],
+    y: &[f32],
+    dense: &[f32],
+) -> Result<(f32, f32), InferError> {
+    let mut dequantized = vec![0.0_f32; matrix.cols()];
+    let mut err_ref = 0.0_f32;
+    let mut err_dense = 0.0_f32;
+    for row in 0..matrix.rows() {
+        matrix.dequantize_row(row, &mut dequantized)?;
+        let reference = reference_dot(&dequantized, x);
+        err_ref = err_ref.max((y[row] - reference).abs());
+        err_dense = err_dense.max((y[row] - dense[row]).abs());
+    }
+    Ok((err_ref, err_dense))
+}
+
+fn time_best_ms(
+    runs: usize,
+    mut op: impl FnMut() -> Result<(), InferError>,
+) -> Result<f64, InferError> {
+    op()?;
+    let mut best = f64::MAX;
+    for _ in 0..runs.max(1) {
+        let start = Instant::now();
+        op()?;
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        if ms < best {
+            best = ms;
+        }
+    }
+    Ok(best)
+}
+
+fn relative_l2(y: &[f32], dense: &[f32]) -> f32 {
+    let mut diff = 0.0_f32;
+    let mut norm = 0.0_f32;
+    for (a, b) in y.iter().zip(dense.iter()) {
+        let d = a - b;
+        diff += d * d;
+        norm += b * b;
+    }
+    if norm > 0.0_f32 {
+        (diff / norm).sqrt()
+    } else if diff > 0.0_f32 {
+        f32::INFINITY
+    } else {
+        0.0_f32
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_bench_row(
+    name: &str,
+    scale: &str,
+    bytes_per_weight: f32,
+    bytes: usize,
+    ms: f64,
+    err_ref: f32,
+    err_dense: f32,
+    rel_l2: f32,
+) {
+    let gbs = if ms > 0.0 {
+        bytes as f64 / (ms * 1.0e6)
+    } else {
+        0.0
+    };
+    println!(
+        "{name:<22} {scale:<6} {bytes_per_weight:>12.4} {:<10.2} {ms:>10.3} {gbs:>8.1} {err_ref:>19.6} {err_dense:>12.4} {rel_l2:>12.4}",
+        bytes as f64 / 1.0e6,
+    );
+}
+
+fn cmd_bench_ternary(args: &[String]) -> Result<(), InferError> {
+    let mut runs = 3usize;
+    let mut index = 0usize;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--runs" => {
+                let raw = flag_value(args, &mut index, "--runs")?;
+                runs = raw
+                    .parse::<usize>()
+                    .map_err(|_| InferError::InvalidArgument(format!("invalid --runs `{raw}`")))?;
+                if runs == 0 {
+                    return Err(InferError::InvalidArgument(
+                        "--runs must be greater than zero".to_string(),
+                    ));
+                }
+            }
+            other => {
+                return Err(InferError::InvalidArgument(format!(
+                    "unknown bench-ternary argument `{other}`"
+                )));
+            }
+        }
+        index += 1;
+    }
+    let kernel = Kernel::detect();
+    let avx2_available = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::arch::is_x86_feature_detected!("avx2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    };
+    println!("kernel: avx2={avx2_available} runs={runs}");
+    println!(
+        "ternary footprint: f16 scale = {:.6} B/weight, f32 scale = {:.6} B/weight",
+        54.0_f32 / 256.0,
+        56.0_f32 / 256.0
+    );
+    for (rows, cols) in [(4096usize, 4096usize), (11008, 4096)] {
+        println!("shape: {rows}x{cols} (cols={cols}, rows={rows})");
+        println!(
+            "{:<22} {:<6} {:>12} {:<10} {:>10} {:>8} {:>19} {:>12} {:>12}",
+            "format",
+            "scale",
+            "bytes/weight",
+            "bytes_MB",
+            "ms/matvec",
+            "GB/s",
+            "err_vs_quant_ref",
+            "err_vs_dense",
+            "rel_l2_dense"
+        );
+        let weights = synthetic_dense(rows, cols, 0x5eed_1234);
+        let x = synthetic_activation(cols, 0xfeed_beef);
+        let dense = dense_matvec_reference(&weights, rows, cols, &x);
+
+        // Q8_0
+        let q8 = quantize_q8_0_synthetic(&weights, rows, cols);
+        let mut y = vec![0.0_f32; rows];
+        let ms = time_best_ms(runs, || {
+            kernel.matvec(QuantType::Q8_0, rows, cols, &q8, &x, &mut y)
+        })?;
+        let (err_ref, err_dense) =
+            quantized_errors(QuantType::Q8_0, &q8, rows, cols, &x, &y, &dense)?;
+        let bpb = QuantType::Q8_0.type_size() as f32 / QuantType::Q8_0.block_size() as f32;
+        print_bench_row(
+            "Q8_0_avx2",
+            "-",
+            bpb,
+            q8.len(),
+            ms,
+            err_ref,
+            err_dense,
+            relative_l2(&y, &dense),
+        );
+
+        // Q4_K
+        let q4 = quantize_q4_k_synthetic(&weights, rows, cols);
+        let ms = time_best_ms(runs, || {
+            kernel.matvec(QuantType::Q4K, rows, cols, &q4, &x, &mut y)
+        })?;
+        let (err_ref, err_dense) =
+            quantized_errors(QuantType::Q4K, &q4, rows, cols, &x, &y, &dense)?;
+        let bpb = QuantType::Q4K.type_size() as f32 / QuantType::Q4K.block_size() as f32;
+        print_bench_row(
+            "Q4_K_avx2",
+            "-",
+            bpb,
+            q4.len(),
+            ms,
+            err_ref,
+            err_dense,
+            relative_l2(&y, &dense),
+        );
+
+        // 1.58-bit ternary (f16 block scale)
+        let ternary = TernaryMatrix::from_dense(&weights, rows, cols, TernaryScale::F16)?;
+        let mut y_ternary = vec![0.0_f32; rows];
+        let ms = time_best_ms(runs, || ternary.matvec_scalar(&x, &mut y_ternary))?;
+        let (err_ref, err_dense) = ternary_errors(&ternary, &x, &y_ternary, &dense)?;
+        print_bench_row(
+            "ternary_1.58_scalar",
+            "f16",
+            ternary.bytes_per_weight(),
+            ternary.packed_len(),
+            ms,
+            err_ref,
+            err_dense,
+            relative_l2(&y_ternary, &dense),
+        );
+        if avx2_available {
+            let ms = time_best_ms(runs, || ternary.matvec_avx2(&x, &mut y_ternary))?;
+            let (err_ref, err_dense) = ternary_errors(&ternary, &x, &y_ternary, &dense)?;
+            print_bench_row(
+                "ternary_1.58_avx2",
+                "f16",
+                ternary.bytes_per_weight(),
+                ternary.packed_len(),
+                ms,
+                err_ref,
+                err_dense,
+                relative_l2(&y_ternary, &dense),
+            );
+        } else {
+            println!("ternary_1.58_avx2      unavailable (host lacks AVX2)");
+        }
     }
     Ok(())
 }

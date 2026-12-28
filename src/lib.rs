@@ -14,6 +14,7 @@ pub mod prefix_cache;
 pub mod quant;
 pub mod sampler;
 pub mod speculative;
+pub mod ternary;
 pub mod tokenizer;
 pub mod vulkan;
 

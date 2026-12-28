@@ -17,7 +17,9 @@ use crate::kv_arena::KvArena;
 use crate::model::{
     BatchScratch, ForwardScratch, LayerWeights, Model, ModelConfig, TensorRef, MAX_BATCH_TOKENS,
 };
-use crate::quant::{f16_to_f32, QuantType, Q6_K_BLOCK_SIZE, Q6_K_TYPE_SIZE};
+use crate::quant::{
+    f16_to_f32, QuantType, Q4_K_BLOCK_SIZE, Q4_K_TYPE_SIZE, Q6_K_BLOCK_SIZE, Q6_K_TYPE_SIZE,
+};
 use crate::vulkan::loader::{self, *};
 use std::ffi::c_void;
 use std::ptr;
@@ -33,6 +35,10 @@ const NUM_BINDINGS: usize = 8;
 const PUSH_CONSTANT_BYTES: u32 = 64;
 /// Persistent staging buffer used for device uploads.
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
+/// Sector-aligned device stride of one repacked `Q4_K` super-block (`144 -> 160`):
+/// 128 bytes of `qs`, a 4-byte `d`/`dmin` word, four 4-byte sub-block scale
+/// words and 12 bytes of padding.
+const Q4_K_DEVICE_BLOCK_SIZE: usize = 160;
 /// Word-aligned device stride of one repacked `Q6_K` super-block (`210 -> 212`).
 const Q6_K_DEVICE_BLOCK_SIZE: usize = 212;
 /// `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC` (used by the batched per-token
@@ -1029,6 +1035,64 @@ impl VulkanContext {
         Ok(())
     }
 
+    /// Repack GGUF Q4_K blocks (144 bytes: f16 d, f16 dmin, 12 scale bytes,
+    /// 128 qs bytes) into the 160-byte sector-aligned device layout:
+    /// `[qs 128][d/dmin 4][4 group scale words 16][padding 12]`. The 6-bit
+    /// scales and minimums are unpacked once on the host so the shader reads
+    /// four plain bytes instead of a branchy 6-bit bitfield decode.
+    fn upload_q4_k_repacked(
+        &self,
+        destination: &BufferGuard,
+        source: &[u8],
+        total_blocks: usize,
+    ) -> Result<(), InferError> {
+        let blocks_per_chunk = (self.staging_size / Q4_K_DEVICE_BLOCK_SIZE).max(1);
+        let mut done = 0usize;
+        while done < total_blocks {
+            let count = (total_blocks - done).min(blocks_per_chunk);
+            let dst_ptr = self.staging.mapped_ptr()?;
+            for i in 0..count {
+                let src_start = (done + i) * Q4_K_TYPE_SIZE;
+                let block = source
+                    .get(src_start..src_start + Q4_K_TYPE_SIZE)
+                    .ok_or_else(|| {
+                        InferError::InvalidTensor(
+                            "Q4_K weight upload reads past the tensor payload".to_string(),
+                        )
+                    })?;
+                let mut scales = [0u8; 12];
+                scales.copy_from_slice(&block[4..16]);
+                // SAFETY: `dst_ptr` maps the staging allocation and
+                // `i * 160 + 160 <= count * 160 <= staging_size`.
+                unsafe {
+                    let dst = dst_ptr.add(i * Q4_K_DEVICE_BLOCK_SIZE);
+                    ptr::copy_nonoverlapping(block[16..].as_ptr(), dst, 128);
+                    ptr::copy_nonoverlapping(block.as_ptr(), dst.add(128), 4);
+                    for g in 0..4 {
+                        let (s0, m0) = q4_k_scale_min(2 * g, &scales);
+                        let (s1, m1) = q4_k_scale_min(2 * g + 1, &scales);
+                        let word = u32::from_le_bytes([s0, s1, m0, m1]);
+                        ptr::copy_nonoverlapping(
+                            word.to_le_bytes().as_ptr(),
+                            dst.add(132 + g * 4),
+                            4,
+                        );
+                    }
+                    ptr::write_bytes(dst.add(148), 0, 12);
+                }
+            }
+            self.begin_command()?;
+            self.copy_staging_to_device(
+                destination,
+                (done * Q4_K_DEVICE_BLOCK_SIZE) as u64,
+                (count * Q4_K_DEVICE_BLOCK_SIZE) as u64,
+            )?;
+            self.end_submit_wait()?;
+            done += count;
+        }
+        Ok(())
+    }
+
     /// Repack GGUF Q6_K blocks (210 bytes: 128 ql, 64 qh, 16 scales, f16 d)
     /// into the 212-byte word-aligned device layout and upload them.
     fn upload_q6_k_repacked(
@@ -1584,6 +1648,19 @@ fn u32_bytes(values: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) }
 }
 
+/// Decode Q4_K sub-block `j` (0..8) into `(scale, min)` from the 12 packed
+/// GGUF scale bytes, mirroring the reference `Q4_K` layout.
+#[inline]
+fn q4_k_scale_min(j: usize, q: &[u8; 12]) -> (u8, u8) {
+    if j < 4 {
+        (q[j] & 63, q[j + 4] & 63)
+    } else {
+        let scale = (q[j + 4] & 0x0f) | ((q[j - 4] >> 6) << 4);
+        let min = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
+        (scale, min)
+    }
+}
+
 fn tensor_bytes<'a>(
     bytes: &'a [u8],
     tensor: &TensorRef,
@@ -1628,7 +1705,17 @@ fn device_tensor_bytes(tensor: &TensorRef) -> Result<u64, InferError> {
                 .ok_or(InferError::Overflow("Vulkan Q8_0 device bytes"))?;
             u64::try_from(bytes).map_err(|_| InferError::Overflow("Vulkan Q8_0 device bytes"))
         }
-        QuantType::Q4K => Ok(tensor.byte_size as u64),
+        QuantType::Q4K => {
+            let blocks_per_row = tensor.cols / Q4_K_BLOCK_SIZE;
+            let blocks = tensor
+                .rows
+                .checked_mul(blocks_per_row)
+                .ok_or(InferError::Overflow("Vulkan Q4_K block count"))?;
+            let bytes = blocks
+                .checked_mul(Q4_K_DEVICE_BLOCK_SIZE)
+                .ok_or(InferError::Overflow("Vulkan Q4_K device bytes"))?;
+            u64::try_from(bytes).map_err(|_| InferError::Overflow("Vulkan Q4_K device bytes"))
+        }
         QuantType::Q6K => {
             let blocks_per_row = tensor.cols / Q6_K_BLOCK_SIZE;
             let blocks = tensor
@@ -1671,7 +1758,10 @@ fn upload_matrix(
             ctx.upload_q8_0_repacked(&buffer, data, blocks)?;
         }
         MatvecKind::Q4K => {
-            ctx.upload_raw(&buffer, 0, data)?;
+            let blocks = (tensor.cols / Q4_K_BLOCK_SIZE)
+                .checked_mul(tensor.rows)
+                .ok_or(InferError::Overflow("Vulkan Q4_K block count"))?;
+            ctx.upload_q4_k_repacked(&buffer, data, blocks)?;
         }
         MatvecKind::Q6K => {
             let blocks = (tensor.cols / Q6_K_BLOCK_SIZE)
@@ -1766,9 +1856,10 @@ fn grid_for_matvec(
     grid_for_rows(rows, 8, what)
 }
 
-/// Rows per workgroup of the batched matmul shaders, mirroring the shader's
-/// `warps_per_row = next_pow2(ceil(batch / 8))` mapping.
-fn matmul_rows_per_workgroup(batch: usize) -> usize {
+/// Rows per workgroup of the batched matmul shaders, mirroring their
+/// `warps_per_row = next_pow2(ceil(batch / 8))` token tiling and 4 rows per
+/// warp.
+fn matmul_rows_per_workgroup(_kind: MatvecKind, batch: usize) -> usize {
     let warps_per_row = if batch <= 8 {
         1
     } else if batch <= 16 {
@@ -1778,17 +1869,16 @@ fn matmul_rows_per_workgroup(batch: usize) -> usize {
     } else {
         8
     };
-    // Each warp computes 4 consecutive rows.
     4 * (8 / warps_per_row)
 }
 
 fn grid_for_matmul(
-    _kind: MatvecKind,
+    kind: MatvecKind,
     rows: usize,
     batch: usize,
     what: &str,
 ) -> Result<(u32, u32, u32), InferError> {
-    let rows_per_wg = matmul_rows_per_workgroup(batch);
+    let rows_per_wg = matmul_rows_per_workgroup(kind, batch);
     let workgroups = rows.div_ceil(rows_per_wg);
     if workgroups == 0 {
         return Ok((1, 1, 1));
@@ -1835,6 +1925,12 @@ impl GpuBackend {
         if !config.head_dim.is_multiple_of(2) {
             return Err(InferError::InvalidConfig(
                 "Vulkan backend requires an even head_dim for RoPE".to_string(),
+            ));
+        }
+        if !config.n_embd.is_multiple_of(4) {
+            return Err(InferError::InvalidConfig(
+                "Vulkan backend requires n_embd to be a multiple of 4 for vectorized RMSNorm"
+                    .to_string(),
             ));
         }
         let ctx = VulkanContext::open(None, STAGING_BYTES)?;
@@ -3324,7 +3420,15 @@ impl GpuBackend {
             let output = self.output.as_ref().ok_or_else(|| {
                 InferError::Vulkan("Vulkan: missing batched output buffers".to_string())
             })?;
-            for slot in 0..batch {
+            // Only the tokens `logits_from..batch` need logits: normalize those
+            // slots and run the output projection for that token range only
+            // (the shader reads x at `x_offset + t` and writes y at `t`).
+            let logits_batch = batch - logits_from;
+            let logits_batch32 = u32::try_from(logits_batch)
+                .map_err(|_| InferError::Overflow("logits batch size"))?;
+            let x_offset32 = u32::try_from(logits_from)
+                .map_err(|_| InferError::Overflow("logits token offset"))?;
+            for slot in logits_from..batch {
                 let xo = slot_off(s.n_embd, slot);
                 let offsets = [xo, 0, xo, 0, 0, 0, 0, 0];
                 record_dispatch_dynamic(
@@ -3343,8 +3447,17 @@ impl GpuBackend {
                 self.pipelines.matmul(output.kind),
                 &self.pipeline_layout,
                 batch_gpu.output_sets.matmul,
-                &[vocab32, n_embd32, 0, batch32, ne_stride, vocab_stride, 0, 0],
-                grid_for_matmul(output.kind, cfg.vocab_size, batch, "output")?,
+                &[
+                    vocab32,
+                    n_embd32,
+                    0,
+                    logits_batch32,
+                    ne_stride,
+                    vocab_stride,
+                    x_offset32,
+                    0,
+                ],
+                grid_for_matmul(output.kind, cfg.vocab_size, logits_batch, "output")?,
                 true,
             )?;
         }
@@ -3352,8 +3465,9 @@ impl GpuBackend {
         if logits_from < batch {
             let vocab_bytes = (cfg.vocab_size * 4) as u64;
             for slot in logits_from..batch {
-                let src = (slot as u64) * s.vocab;
-                let dst = ((slot - logits_from) as u64) * s.vocab;
+                let j = (slot - logits_from) as u64;
+                let src = j * s.vocab;
+                let dst = j * s.vocab;
                 self.ctx
                     .copy_buffer(&act.logits, src, &act.logits_download, dst, vocab_bytes)?;
             }
@@ -3508,7 +3622,7 @@ mod tests {
         let pool = DescriptorPoolGuard::create(&ctx.device, 1, 0)?;
         let device_weight_size = match kind {
             MatvecKind::Q8_0 => (rows * (cols / 32) * 36) as u64,
-            MatvecKind::Q4K => weights.len() as u64,
+            MatvecKind::Q4K => (rows * (cols / Q4_K_BLOCK_SIZE) * Q4_K_DEVICE_BLOCK_SIZE) as u64,
             MatvecKind::Q6K => (rows * (cols / Q6_K_BLOCK_SIZE) * Q6_K_DEVICE_BLOCK_SIZE) as u64,
         };
         let device_weight = BufferGuard::create(
@@ -3522,7 +3636,9 @@ mod tests {
             MatvecKind::Q8_0 => {
                 ctx.upload_q8_0_repacked(&device_weight, weights, rows * (cols / 32))?;
             }
-            MatvecKind::Q4K => ctx.upload_raw(&device_weight, 0, weights)?,
+            MatvecKind::Q4K => {
+                ctx.upload_q4_k_repacked(&device_weight, weights, rows * (cols / Q4_K_BLOCK_SIZE))?;
+            }
             MatvecKind::Q6K => {
                 ctx.upload_q6_k_repacked(&device_weight, weights, rows * (cols / Q6_K_BLOCK_SIZE))?;
             }

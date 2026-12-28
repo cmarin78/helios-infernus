@@ -1,20 +1,23 @@
 // RMSNorm: out[i] = x[i] * weight[i] / sqrt(mean(x^2) + eps).
 //
-// Bindings: 0 x (f32[n]), 1 weight (f32[n]), 2 out (f32[n]).
-// Push constants: n (u32), eps (f32).
-// One workgroup of 256 invocations computes the whole vector with a shared
-// reduction over partial sums of squares.
+// Bindings: 0 x (f32[n] viewed as vec4), 1 weight (f32[n] viewed as vec4),
+//           2 out (f32[n] viewed as vec4).
+// Push constants: n (u32, must be a multiple of 4), eps (f32).
+// One workgroup of 256 invocations computes the whole vector with a two-stage
+// shared reduction: the 32 lanes of each warp area collapse 8 partials in
+// parallel after one barrier, then every thread sums the 32 group totals after
+// a second barrier. Vectorized `vec4` loads/stores halve memory instructions.
 //
 // The embedded `rmsnorm.spv` is the assembled SPIR-V equivalent of this shader
 // (assembled offline with `spirv-as --target-env vulkan1.0` and verified with
-// `spirv-val --target-env vulkan1.0`).
+// `spirv-val --target-env vulkan1.0`, or compiled with glslangValidator).
 #version 450
 
 layout(local_size_x = 256) in;
 
-layout(std430, binding = 0) readonly buffer X { float x[]; };
-layout(std430, binding = 1) readonly buffer W { float weight[]; };
-layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer W { vec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer Out { vec4 o4[]; };
 
 layout(push_constant) uniform Params {
     uint n;
@@ -22,24 +25,31 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[256];
+shared float sums[32];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
+    uint n4 = p.n >> 2u;
     float sum = 0.0;
-    for (uint i = lid; i < p.n; i += 256u) {
-        float v = x[i];
-        sum += v * v;
+    for (uint i = lid; i < n4; i += 256u) {
+        vec4 v = x4[i];
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     partial[lid] = sum;
     barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            partial[lid] += partial[lid + off];
-        }
-        barrier();
+    if (lid < 32u) {
+        uint base = lid * 8u;
+        sums[lid] = partial[base] + partial[base + 1u] + partial[base + 2u]
+            + partial[base + 3u] + partial[base + 4u] + partial[base + 5u]
+            + partial[base + 6u] + partial[base + 7u];
     }
-    float inv = 1.0 / sqrt(partial[0] / float(p.n) + p.eps);
-    for (uint i = lid; i < p.n; i += 256u) {
-        outv[i] = x[i] * inv * weight[i];
+    barrier();
+    float total = 0.0;
+    for (uint k = 0u; k < 32u; ++k) {
+        total += sums[k];
+    }
+    float inv = 1.0 / sqrt(total / float(p.n) + p.eps);
+    for (uint i = lid; i < n4; i += 256u) {
+        o4[i] = x4[i] * inv * w4[i];
     }
 }

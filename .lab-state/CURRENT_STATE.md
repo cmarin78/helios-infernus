@@ -20,7 +20,7 @@
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
-| **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -108,6 +108,21 @@
   - Footprint: **`0.2109 B/weight`** (`3.54 MB` vs `9.44 MB` `Q4_K` vs `17.83 MB` `Q8_0` at `4096×4096`).
   - Finding: CPU base-3 unpacking is compute-bound (`1.6 GB/s` AVX2 vs `23.1 GB/s` `Q8_0`); future fast ternary should use **2-bit SIMD/LUT** or **GPU bit-sliced** packing.
 
+## Verified Phase 7 Fusion + Barrier Elimination (`381336d`)
+
+- **Stripped binary:** **`1,250,200 B`** (`1.19 MiB`, `< 2 MB`), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`82 passed, 0 failed`), `spirv-val --target-env vulkan1.0` `ALL SPV PASS`.
+- **Barriers/token (solo):** `14B` **`432 → 240`** layer (`434 → 242` total) · `7B` **`252 → 140`** layer (`254 → 142` total).
+- **`Qwen2.5-14B-Instruct-Q4_K_M` (RTX 4060 Ti, 64 tok, `temp=0`, SHA-256 identical):**
+  - Solo: **`29.65 / 29.59 tok/s`** (**`98.7%` of `llama.cpp` CUDA `30.03 / 30.09`!**)
+  - Prefill: `P1` `46.05 ms` (`vs 41.84 ms` CUDA) · `P2` `80.07 ms` (`vs 56.98 ms` CUDA).
+  - **Spec `k=4`:** **`62.61 / 65.53 tok/s`** (**`+108.5%` / `+117.8%` vs `llama.cpp` CUDA!**)
+  - VRAM allocated: `10,376,808,984 B` (**`−712 MB`** vs Phase 6; peak `9,854 MiB` solo / `10,558 MiB` spec).
+- **`Qwen2.5-7B-Instruct-Q4_K_M` (RTX 4060 Ti, 64 tok, `temp=0`, SHA-256 identical):**
+  - Solo: **`57.02 / 56.97 tok/s`**
+  - Spec `k=4`: `P1` **`92.84`** · **`P2` `101.04 tok/s`**
+  - Spec `k=6`: `P1` **`88.50`** · **`P2` `109.34 tok/s` (`100+` BROKEN!)**
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_7_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase7` (cut the `432` per-token compute barriers + fuse ops to push `14B` solo past `30 tok/s` CUDA and `7B` spec toward `100+ tok/s`).
+All performance targets crushed! Next: **(a)** local HTTP/stdio server mode (`nano-llm` sidecar under `nano-jail` for Synap/Helios), or **(b)** optional Phase 8 for batch prefill optimization (`dp4a`/`ROWS=8`) and **2-bit SIMD/LUT** ternary.

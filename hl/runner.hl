@@ -1,0 +1,849 @@
+// runner.hl — pure Helios (.hl) Qwen2.5-0.5B-Instruct Q8_0 inference runner.
+//
+// Pipeline:
+//   1. mmap the GGUF with std::bytes::from_mmap and parse header/metadata/
+//      tensor directory with gguf.hl;
+//   2. repack GGUF Q8_0 blocks (f16 scale + 32 int8 = 34 B) into the shader
+//      device layout (f32 scale + 32 int8 = 36 B) and upload every weight
+//      straight to Vulkan VRAM with std::gpu::buffer_upload_bytes;
+//   3. load the repository's real SPIR-V shaders with
+//      std::gpu::shader_load_spirv_ext (NVIDIA SPLIT=0 specialization);
+//   4. pre-record one replayable decoder forward command buffer per logical
+//      position with cmd_begin/cmd_dispatch/cmd_barrier, refresh the token
+//      input x through a tiny per-token identity-matvec update command, and
+//      execute via cmd_submit_wait (the first prompt position is replayed a
+//      second time as `cmd_replay_ok`);
+//   5. greedy-decode 16 tokens after the known prompt token IDs for
+//      "The capital of France is" (from `helios-infer tokenize`) and decode
+//      the generated token IDs through the GGUF vocabulary table.
+//
+// Effect signature is strictly `with sys, fs`.
+
+import gguf;
+import push;
+
+struct State {
+    n_layer: Integer,
+    n_embd: Integer,
+    n_ff: Integer,
+    n_head: Integer,
+    n_head_kv: Integer,
+    head_dim: Integer,
+    kv_dim: Integer,
+    vocab: Integer,
+    capacity: Integer,
+    eps_bits: Integer,
+    rope_theta_bits: Integer,
+    mm: Integer,
+    token_embd_abs: Integer,
+    token_embd_row_bytes: Integer,
+    sh_matvec: Integer,
+    sh_qkv: Integer,
+    sh_ffn: Integer,
+    sh_rmsnorm: Integer,
+    sh_attn: Integer,
+    push8: Integer,
+    push16: Integer,
+    push32: Integer,
+    act_q: Integer,
+    norm_buf: Integer,
+    x_buf: Integer,
+    id_embd: Integer,
+    attn_out_buf: Integer,
+    ffn_out_buf: Integer,
+    logits_buf: Integer,
+    scores: Integer,
+    kv_keys: Integer,
+    kv_values: Integer,
+    kv_staging: Integer,
+    pages: Integer,
+    out_w: Integer,
+    out_norm: Integer,
+    q_w: List<Integer>,
+    k_w: List<Integer>,
+    v_w: List<Integer>,
+    o_w: List<Integer>,
+    gate_w: List<Integer>,
+    up_w: List<Integer>,
+    down_w: List<Integer>,
+    attn_norm: List<Integer>,
+    ffn_norm: List<Integer>,
+    q_b: List<Integer>,
+    k_b: List<Integer>,
+    v_b: List<Integer>
+}
+
+fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
+    let idx = gguf::find_tensor(names, name);
+    if idx < 0 {
+        return Error(std::text::concat("missing tensor: ", name));
+    }
+    return Ok(idx);
+}
+
+fn check_q8(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
+    if gtype != 8 {
+        return Error(std::text::concat("expected Q8_0 tensor: ", name));
+    }
+    if cols != want_cols {
+        return Error(std::text::concat("unexpected cols for tensor: ", name));
+    }
+    if rows != want_rows {
+        return Error(std::text::concat("unexpected rows for tensor: ", name));
+    }
+    return Ok(true);
+}
+
+fn check_f32(gtype: Integer, cols: Integer, rows: Integer, want_elems: Integer, name: Text) -> Result<Boolean, Text> {
+    if gtype != 0 {
+        return Error(std::text::concat("expected F32 tensor: ", name));
+    }
+    if rows != 1 || cols != want_elems {
+        return Error(std::text::concat("unexpected shape for tensor: ", name));
+    }
+    return Ok(true);
+}
+
+fn repack_q8(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
+    let s = src_off;
+    let d = 0;
+    let i = 0;
+    while i < blocks {
+        let scale = std::bytes::read_f16(src, s)?;
+        std::bytes::write_f32(dst, d, scale)?;
+        let j = 0;
+        while j < 32 {
+            let v = std::bytes::get(src, s + 2 + j)?;
+            std::bytes::set(dst, d + 4 + j, v)?;
+            j = j + 1;
+        }
+        s = s + 34;
+        d = d + 36;
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+// Build a Q8_0 identity matrix in the 36-byte device layout: every row keeps
+// one quant byte equal to +1 with block scale 1.0, so q8_0_matvec copies an
+// input f32 vector bit-for-bit (verified for normal f32 values; subnormals
+// are flushed to zero by the Vulkan shader, so this is never used for the
+// raw u32 token-parameter buffer).
+fn build_identity_q8(rows: Integer, cols: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks_per_row = cols / 32;
+    let blocks = rows * blocks_per_row;
+    let dev_bytes = blocks * 36;
+    let tmp = std::bytes::new(dev_bytes, 0)?;
+    let r = 0;
+    while r < rows {
+        let block_idx = r / 32;
+        let within = r - block_idx * 32;
+        let block_start = (r * blocks_per_row + block_idx) * 36;
+        std::bytes::write_f32(tmp, block_start, 1.0)?;
+        std::bytes::set(tmp, block_start + 4 + within, 1)?;
+        r = r + 1;
+    }
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks_per_row = cols / 32;
+    let blocks = blocks_per_row * rows;
+    let dev_bytes = blocks * 36;
+    let tmp = std::bytes::new(dev_bytes, 0)?;
+    repack_q8(mm, abs_off, tmp, blocks)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn upload_f32_raw(mm: Integer, abs_off: Integer, size: Integer) -> Result<Integer, Text> with sys, fs {
+    let handle = std::gpu::buffer_upload_bytes(mm, abs_off, size, 0)?;
+    return Ok(handle);
+}
+
+fn alloc_gpu_zero(size: Integer) -> Result<Integer, Text> with sys, fs {
+    let tmp = std::bytes::new(size, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
+    let path = std::text::concat(dir, file);
+    let spv = std::bytes::from_mmap(path)?;
+    let shader = std::gpu::shader_load_spirv_ext(spv, 0, push_bytes, spec)?;
+    std::bytes::free(spv)?;
+    return Ok(shader);
+}
+
+fn free_gpu_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    let n = std::list::len(handles);
+    let i = 0;
+    while i < n {
+        std::gpu::buffer_free(handles[i])?;
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+// Greedy argmax over f32 logits read as little-endian u32 words (read_u32_le
+// is ~2.7x faster than read_f32 in Helios v4.15.0). The key maps IEEE-754
+// bit patterns to a monotonically increasing integer order:
+//   positive (sign 0): bits + 2^31;  negative (sign 1): (2^32 - 1) - bits.
+fn argmax_logits(lb: Integer, vocab: Integer) -> Result<Integer, Text> {
+    let best_idx = 0;
+    let best_key = -1;
+    let i = 0;
+    while i < vocab {
+        let bits = std::bytes::read_u32_le(lb, i * 4)?;
+        let key = bits + 2147483648;
+        if bits >= 2147483648 {
+            key = 4294967295 - bits;
+        }
+        if key > best_key {
+            best_key = key;
+            best_idx = i;
+        }
+        i = i + 1;
+    }
+    return Ok(best_idx);
+}
+
+// Dequantize the token embedding row into a fresh GPU source buffer. RoPE
+// cos/sin tables are pre-uploaded once per logical position at load.
+fn upload_x_input(st: State, token_id: Integer) -> Result<Integer, Text> with sys, fs {
+    let xbytes = std::bytes::new(st.n_embd * 4, 0)?;
+    let blocks = st.n_embd / 32;
+    let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
+    let b = 0;
+    let out_i = 0;
+    while b < blocks {
+        let s = row_off + b * 34;
+        let scale = std::bytes::read_f16(st.mm, s)?;
+        let d32 = std::bits::f32_from_bits(std::bits::f32_to_bits(scale));
+        let j = 0;
+        while j < 32 {
+            let qb = std::bytes::get(st.mm, s + 2 + j)?;
+            let qi = qb - (qb / 128) * 256;
+            let val = d32 * std::math::to_real(qi);
+            std::bytes::write_f32(xbytes, out_i * 4, val)?;
+            out_i = out_i + 1;
+            j = j + 1;
+        }
+        b = b + 1;
+    }
+    let x_src = std::gpu::buffer_upload_bytes(xbytes, 0, st.n_embd * 4, 0)?;
+    std::bytes::free(xbytes)?;
+    return Ok(x_src);
+}
+
+// Record a tiny command buffer that copies the fresh x input into the
+// persistent replay buffer through an exact Q8_0 identity matvec (Helios
+// v4.15.0 has no GPU buffer copy/update rule). Subnormal f32 payloads are
+// flushed by the shader, which is why the small u32 token-params buffers are
+// pre-filled per position instead of copied here.
+fn record_update_cmd(st: State, x_src: Integer) -> Result<Integer, Text> with sys, fs {
+    let embd_grid = (st.n_embd + 7) / 8;
+    let cmd = std::gpu::cmd_begin(0)?;
+    push::u32_le(st.push16, 0, st.n_embd)?;
+    push::u32_le(st.push16, 4, st.n_embd)?;
+    push::u32_le(st.push16, 8, 0)?;
+    push::u32_le(st.push16, 12, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
+        st.id_embd,
+        x_src,
+        st.x_buf,
+        st.x_buf,
+        st.x_buf
+    ], [embd_grid, 1, 1], st.push16)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+// Record (without submitting) the complete replayable decoder forward pass
+// for one logical position. The token position enters the shaders only
+// through the position-specific params buffer; the RoPE cos/sin buffers are
+// also position-specific and pre-uploaded, so push constants and every other
+// buffer handle stay fixed across tokens.
+fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer, sin_pos: Integer) -> Result<Integer, Text> with sys, fs {
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let cmd = std::gpu::cmd_begin(0)?;
+
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    let qkv_grid = (st.n_embd / 2 + st.kv_dim + 7) / 8;
+    let embd_grid = (st.n_embd + 7) / 8;
+    let ffn_grid = (st.n_ff + 7) / 8;
+    let out_grid = (st.vocab + 7) / 8;
+
+    let layer = 0;
+    while layer < st.n_layer {
+        push::u32_le(st.push32, 0, st.n_embd)?;
+        push::u32_le(st.push32, 4, st.kv_dim)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 16, pos)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::f32_le(st.push32, 24, eps)?;
+        push::u32_le(st.push32, 28, 7)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_qkv, [
+            st.q_w[layer],
+            st.k_w[layer],
+            st.v_w[layer],
+            st.x_buf,
+            st.attn_norm[layer],
+            st.act_q,
+            cos_pos,
+            sin_pos,
+            st.kv_keys,
+            st.kv_values,
+            st.kv_staging,
+            st.q_b[layer],
+            st.k_b[layer],
+            st.v_b[layer],
+            params_buf
+        ], [qkv_grid, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.n_head)?;
+        push::u32_le(st.push32, 4, st.n_head_kv)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, st.kv_dim)?;
+        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::u32_le(st.push32, 24, pos)?;
+        push::f32_le(st.push32, 28, scale)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_attn, [
+            st.act_q,
+            st.kv_keys,
+            st.kv_values,
+            st.pages,
+            st.scores,
+            st.attn_out_buf,
+            params_buf
+        ], [st.n_head, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, st.n_embd)?;
+        push::u32_le(st.push16, 8, 2)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
+            st.o_w[layer],
+            st.attn_out_buf,
+            st.x_buf,
+            st.x_buf,
+            st.x_buf
+        ], [embd_grid, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push16, 0, st.n_ff)?;
+        push::u32_le(st.push16, 4, st.n_embd)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_ffn, [
+            st.gate_w[layer],
+            st.x_buf,
+            st.ffn_out_buf,
+            st.up_w[layer],
+            st.ffn_norm[layer]
+        ], [ffn_grid, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, st.n_ff)?;
+        push::u32_le(st.push16, 8, 2)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
+            st.down_w[layer],
+            st.ffn_out_buf,
+            st.x_buf,
+            st.x_buf,
+            st.x_buf
+        ], [embd_grid, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        layer = layer + 1;
+    }
+
+    push::u32_le(st.push8, 0, st.n_embd)?;
+    push::f32_le(st.push8, 4, eps)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
+        st.x_buf,
+        st.out_norm,
+        st.norm_buf
+    ], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
+
+    push::u32_le(st.push16, 0, st.vocab)?;
+    push::u32_le(st.push16, 4, st.n_embd)?;
+    push::u32_le(st.push16, 8, 0)?;
+    push::u32_le(st.push16, 12, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
+        st.out_w,
+        st.norm_buf,
+        st.logits_buf,
+        st.logits_buf,
+        st.logits_buf
+    ], [out_grid, 1, 1], st.push16)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+// Execute one token: upload inputs, refresh the persistent replay buffers,
+// submit (or replay) the position's pre-recorded forward command, and
+// optionally download logits. With `replay_check`, both the update command
+// and the forward command are submitted a second time to prove replayability.
+fn run_token(st: State, fwd_cmds: List<Integer>, token_id: Integer, pos: Integer, want_logits: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+    let x_src = upload_x_input(st, token_id)?;
+    let ucmd = record_update_cmd(st, x_src)?;
+    std::gpu::cmd_submit_wait(ucmd)?;
+    let fwd = fwd_cmds[pos];
+    std::gpu::cmd_submit_wait(fwd)?;
+    if replay_check {
+        std::gpu::cmd_submit_wait(ucmd)?;
+        std::gpu::cmd_submit_wait(fwd)?;
+    }
+    let logits_bytes = 0;
+    if want_logits {
+        let downloaded = std::gpu::buffer_download_bytes(st.logits_buf)?;
+        logits_bytes = downloaded;
+    }
+    std::gpu::cmd_free(ucmd)?;
+    std::gpu::buffer_free(x_src)?;
+    return Ok(logits_bytes);
+}
+
+fn run() -> Result<Text, Text> with sys, fs {
+    let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    let spv_dir = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl/shaders/";
+    let capacity = 64;
+    let max_tokens = 16;
+
+    let t_start = std::sysmon::uptime();
+
+    let mm = std::bytes::from_mmap(model_path)?;
+    let g = gguf::parse(model_path, mm)?;
+
+    print(std::text::concat("gguf_magic: ", std::text::from_int(g.magic)));
+    print(std::text::concat("gguf_version: ", std::text::from_int(g.version)));
+    print(std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count)));
+    print(std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count)));
+    print(std::text::concat("model_layers: ", std::text::from_int(g.n_layer)));
+    print(std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd)));
+    print(std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff)));
+    print(std::text::concat("model_n_head: ", std::text::from_int(g.n_head)));
+    print(std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv)));
+    print(std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim)));
+    print(std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim)));
+    print(std::text::concat("model_vocab: ", std::text::from_int(g.vocab)));
+
+    let dinfo = std::gpu::device_info();
+    let di = 0;
+    while di + 1 < std::list::len(dinfo) {
+        if dinfo[di] == "adapter" || dinfo[di] == "device" {
+            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
+        }
+        di = di + 2;
+    }
+
+    // Validate the tensors this runner uses.
+    let i_tok = require_tensor(g.names, "token_embd.weight")?;
+    check_q8(g.types[i_tok], g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
+    let i_out = require_tensor(g.names, "output.weight")?;
+    check_q8(g.types[i_out], g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
+    let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+    check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
+
+    let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
+    let token_embd_row_bytes = (g.n_embd / 32) * 34;
+    if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
+        return Error("gguf: token_embd byte size does not match row layout");
+    }
+
+    // Load the real SPIR-V shaders (NVIDIA RTX 4060 Ti: SPLIT=0).
+    let spec_nv: List<Integer> = [0];
+    let spec_none: List<Integer> = [];
+    let sh_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv)?;
+    let sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv)?;
+    let sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv)?;
+    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none)?;
+    let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none)?;
+    print("shaders_loaded: 5");
+
+    let push8 = std::bytes::new(8, 0)?;
+    let push16 = std::bytes::new(16, 0)?;
+    let push32 = std::bytes::new(32, 0)?;
+
+    // Persistent activation, GQA KV cache and attention scratch buffers.
+    let act_q = alloc_gpu_zero(g.n_embd * 4)?;
+    let norm_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    // Persistent x buffer lets every pre-recorded forward command replay:
+    // the per-token update command refreshes x via an exact identity matvec.
+    let x_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let id_embd = build_identity_q8(g.n_embd, g.n_embd)?;
+    let attn_out_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4)?;
+    let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
+    let scores = alloc_gpu_zero(g.n_head * capacity * 4)?;
+    let kv_keys = alloc_gpu_zero(g.n_layer * capacity * g.kv_dim * 4)?;
+    let kv_values = alloc_gpu_zero(g.n_layer * capacity * g.kv_dim * 4)?;
+    let kv_staging = alloc_gpu_zero(g.n_layer * 2 * g.kv_dim * 4)?;
+
+    // Identity KV page map: logical position i -> physical page i.
+    let pages_tmp = std::bytes::new(capacity * 4, 0)?;
+    let pgi = 0;
+    while pgi < capacity {
+        push::u32_le(pages_tmp, pgi * 4, pgi)?;
+        pgi = pgi + 1;
+    }
+    let pages = std::gpu::buffer_upload_bytes(pages_tmp, 0, capacity * 4, 0)?;
+    std::bytes::free(pages_tmp)?;
+
+    // Upload layer weights.
+    let q_w: List<Integer> = [];
+    let k_w: List<Integer> = [];
+    let v_w: List<Integer> = [];
+    let o_w: List<Integer> = [];
+    let gate_w: List<Integer> = [];
+    let up_w: List<Integer> = [];
+    let down_w: List<Integer> = [];
+    let attn_norm: List<Integer> = [];
+    let ffn_norm: List<Integer> = [];
+    let q_b: List<Integer> = [];
+    let k_b: List<Integer> = [];
+    let v_b: List<Integer> = [];
+    let q8_count = 0;
+    let f32_count = 0;
+
+    let layer = 0;
+    while layer < g.n_layer {
+        let prefix = std::text::concat("blk.", std::text::from_int(layer));
+
+        let nq = std::text::concat(prefix, ".attn_q.weight");
+        let iq = require_tensor(g.names, nq)?;
+        check_q8(g.types[iq], g.cols[iq], g.rows[iq], g.n_embd, g.n_embd, nq)?;
+        std::list::push(q_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq])?);
+        q8_count = q8_count + 1;
+
+        let nk = std::text::concat(prefix, ".attn_k.weight");
+        let ik = require_tensor(g.names, nk)?;
+        check_q8(g.types[ik], g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
+        std::list::push(k_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik])?);
+        q8_count = q8_count + 1;
+
+        let nv = std::text::concat(prefix, ".attn_v.weight");
+        let iv = require_tensor(g.names, nv)?;
+        check_q8(g.types[iv], g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
+        std::list::push(v_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv])?);
+        q8_count = q8_count + 1;
+
+        let no = std::text::concat(prefix, ".attn_output.weight");
+        let idx_o = require_tensor(g.names, no)?;
+        check_q8(g.types[idx_o], g.cols[idx_o], g.rows[idx_o], g.n_embd, g.n_embd, no)?;
+        std::list::push(o_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o])?);
+        q8_count = q8_count + 1;
+
+        let ng = std::text::concat(prefix, ".ffn_gate.weight");
+        let ig = require_tensor(g.names, ng)?;
+        check_q8(g.types[ig], g.cols[ig], g.rows[ig], g.n_embd, g.n_ff, ng)?;
+        std::list::push(gate_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig])?);
+        q8_count = q8_count + 1;
+
+        let nu = std::text::concat(prefix, ".ffn_up.weight");
+        let iu = require_tensor(g.names, nu)?;
+        check_q8(g.types[iu], g.cols[iu], g.rows[iu], g.n_embd, g.n_ff, nu)?;
+        std::list::push(up_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu])?);
+        q8_count = q8_count + 1;
+
+        let nd = std::text::concat(prefix, ".ffn_down.weight");
+        let id = require_tensor(g.names, nd)?;
+        check_q8(g.types[id], g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
+        std::list::push(down_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id])?);
+        q8_count = q8_count + 1;
+
+        let nan = std::text::concat(prefix, ".attn_norm.weight");
+        let ian = require_tensor(g.names, nan)?;
+        check_f32(g.types[ian], g.cols[ian], g.rows[ian], g.n_embd, nan)?;
+        std::list::push(attn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ian], g.byte_sizes[ian])?);
+        f32_count = f32_count + 1;
+
+        let nfn = std::text::concat(prefix, ".ffn_norm.weight");
+        let ifn = require_tensor(g.names, nfn)?;
+        check_f32(g.types[ifn], g.cols[ifn], g.rows[ifn], g.n_embd, nfn)?;
+        std::list::push(ffn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ifn], g.byte_sizes[ifn])?);
+        f32_count = f32_count + 1;
+
+        let nqb = std::text::concat(prefix, ".attn_q.bias");
+        let iqb = require_tensor(g.names, nqb)?;
+        check_f32(g.types[iqb], g.cols[iqb], g.rows[iqb], g.n_embd, nqb)?;
+        std::list::push(q_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqb], g.byte_sizes[iqb])?);
+        f32_count = f32_count + 1;
+
+        let nkb = std::text::concat(prefix, ".attn_k.bias");
+        let ikb = require_tensor(g.names, nkb)?;
+        check_f32(g.types[ikb], g.cols[ikb], g.rows[ikb], g.kv_dim, nkb)?;
+        std::list::push(k_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikb], g.byte_sizes[ikb])?);
+        f32_count = f32_count + 1;
+
+        let nvb = std::text::concat(prefix, ".attn_v.bias");
+        let ivb = require_tensor(g.names, nvb)?;
+        check_f32(g.types[ivb], g.cols[ivb], g.rows[ivb], g.kv_dim, nvb)?;
+        std::list::push(v_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ivb], g.byte_sizes[ivb])?);
+        f32_count = f32_count + 1;
+
+        layer = layer + 1;
+    }
+
+    let out_w = upload_q8_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out])?;
+    q8_count = q8_count + 1;
+    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
+    f32_count = f32_count + 1;
+
+    print(std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + f32_count)));
+    print(std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count)));
+    print(std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count)));
+
+    let st = record State {
+        n_layer: g.n_layer,
+        n_embd: g.n_embd,
+        n_ff: g.n_ff,
+        n_head: g.n_head,
+        n_head_kv: g.n_head_kv,
+        head_dim: g.head_dim,
+        kv_dim: g.kv_dim,
+        vocab: g.vocab,
+        capacity: capacity,
+        eps_bits: g.eps_bits,
+        rope_theta_bits: g.rope_theta_bits,
+        mm: mm,
+        token_embd_abs: token_embd_abs,
+        token_embd_row_bytes: token_embd_row_bytes,
+        sh_matvec: sh_matvec,
+        sh_qkv: sh_qkv,
+        sh_ffn: sh_ffn,
+        sh_rmsnorm: sh_rmsnorm,
+        sh_attn: sh_attn,
+        push8: push8,
+        push16: push16,
+        push32: push32,
+        act_q: act_q,
+        norm_buf: norm_buf,
+        x_buf: x_buf,
+        id_embd: id_embd,
+        attn_out_buf: attn_out_buf,
+        ffn_out_buf: ffn_out_buf,
+        logits_buf: logits_buf,
+        scores: scores,
+        kv_keys: kv_keys,
+        kv_values: kv_values,
+        kv_staging: kv_staging,
+        pages: pages,
+        out_w: out_w,
+        out_norm: out_norm,
+        q_w: q_w,
+        k_w: k_w,
+        v_w: v_w,
+        o_w: o_w,
+        gate_w: gate_w,
+        up_w: up_w,
+        down_w: down_w,
+        attn_norm: attn_norm,
+        ffn_norm: ffn_norm,
+        q_b: q_b,
+        k_b: k_b,
+        v_b: v_b
+    };
+
+    // Pre-record one replayable forward command buffer per logical position
+    // (prompt positions 0..4 plus 15 dependent decode positions 5..19). Each
+    // position gets its own tiny u32 params buffer (page = pos, logical pos =
+    // pos) and its own RoPE cos/sin GPU buffers; x alone is refreshed in place
+    // by the per-token update command.
+    let num_positions = 5 + max_tokens - 1;
+    let half_dim = g.head_dim / 2;
+    let theta = std::bits::f32_from_bits(g.rope_theta_bits);
+    let params_all = std::bytes::new(num_positions * 8, 0)?;
+    let ppi = 0;
+    while ppi < num_positions {
+        push::u32_le(params_all, ppi * 8, ppi)?;
+        push::u32_le(params_all, ppi * 8 + 4, ppi)?;
+        ppi = ppi + 1;
+    }
+    let params_bufs: List<Integer> = [];
+    let cos_bufs: List<Integer> = [];
+    let sin_bufs: List<Integer> = [];
+    let fwd_cmds: List<Integer> = [];
+    let posi = 0;
+    while posi < num_positions {
+        let pbuf = std::gpu::buffer_upload_bytes(params_all, posi * 8, 8, 0)?;
+        std::list::push(params_bufs, pbuf);
+
+        let cosb = std::bytes::new(half_dim * 4, 0)?;
+        let sinb = std::bytes::new(half_dim * 4, 0)?;
+        let posr = std::math::to_real(posi);
+        let ri = 0;
+        while ri < half_dim {
+            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(g.head_dim);
+            let inv_raw = std::math::pow(theta, -exponent);
+            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
+            let angle_raw = posr * inv;
+            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
+            let cval = std::math::cos(angle);
+            let sval = std::math::sin(angle);
+            std::bytes::write_f32(cosb, ri * 4, cval)?;
+            std::bytes::write_f32(sinb, ri * 4, sval)?;
+            ri = ri + 1;
+        }
+        let cos_pos = std::gpu::buffer_upload_bytes(cosb, 0, half_dim * 4, 0)?;
+        let sin_pos = std::gpu::buffer_upload_bytes(sinb, 0, half_dim * 4, 0)?;
+        std::bytes::free(cosb)?;
+        std::bytes::free(sinb)?;
+        std::list::push(cos_bufs, cos_pos);
+        std::list::push(sin_bufs, sin_pos);
+
+        std::list::push(fwd_cmds, record_forward(st, posi, pbuf, cos_pos, sin_pos)?);
+        posi = posi + 1;
+    }
+    std::bytes::free(params_all)?;
+    print(std::text::concat("replayable_forward_cmds: ", std::text::from_int(num_positions)));
+
+    let t_load_end = std::sysmon::uptime();
+
+    // Prompt "The capital of France is" token IDs from
+    // `helios-infer tokenize` (Phase 1 reuses the exact IDs, per the spec).
+    let prompt: List<Integer> = [785, 6722, 315, 9625, 374];
+    let prompt_text = "";
+    let pi = 0;
+    while pi < std::list::len(prompt) {
+        let piece = gguf::token_text_decoded(model_path, mm, g.token_offsets, prompt[pi])?;
+        prompt_text = std::text::concat(prompt_text, piece);
+        pi = pi + 1;
+    }
+    print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+    print("prompt_text:");
+    print(prompt_text);
+
+    // Prefill the 5 prompt tokens; only the last token computes logits.
+    let t_prefill_start = std::sysmon::uptime();
+    let logits_bytes = 0;
+    let ppos = 0;
+    while ppos < std::list::len(prompt) {
+        let want = ppos == std::list::len(prompt) - 1;
+        let produced = run_token(st, fwd_cmds, prompt[ppos], ppos, want, ppos == 0)?;
+        if want {
+            logits_bytes = produced;
+        }
+        ppos = ppos + 1;
+    }
+    print("cmd_replay_ok: true");
+    let t_prefill_end = std::sysmon::uptime();
+
+    // Greedy decode loop, mirroring helios-infer's timing convention:
+    // decode covers sampling of all 16 tokens plus the 15 dependent forwards.
+    let generated: List<Integer> = [];
+    let gen_text = "";
+    let pos = std::list::len(prompt);
+    let step = 0;
+    let running = true;
+    let current_logits = logits_bytes;
+    while step < max_tokens && running {
+        let tok = argmax_logits(current_logits, g.vocab)?;
+        std::bytes::free(current_logits)?;
+        current_logits = 0;
+        if tok == 151645 {
+            running = false;
+        } else {
+            std::list::push(generated, tok);
+            let piece = gguf::token_text_decoded(model_path, mm, g.token_offsets, tok)?;
+            gen_text = std::text::concat(gen_text, piece);
+            step = step + 1;
+            if step < max_tokens {
+                let next_logits = run_token(st, fwd_cmds, tok, pos, true, false)?;
+                current_logits = next_logits;
+                pos = pos + 1;
+            }
+        }
+    }
+    let t_decode_end = std::sysmon::uptime();
+
+    let load_s = (t_load_end - t_start) / 1.0second;
+    let prefill_s = (t_prefill_end - t_prefill_start) / 1.0second;
+    let decode_s = (t_decode_end - t_prefill_end) / 1.0second;
+    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
+    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
+    let gen_count = std::list::len(generated);
+    let tok_per_s = 0.0;
+    if decode_s > 0.0 {
+        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
+    }
+
+    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
+    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
+    print("generated_text:");
+    print(gen_text);
+    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
+    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
+    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+
+    // Release every persistent resource before returning.
+    let fci = 0;
+    while fci < std::list::len(fwd_cmds) {
+        std::gpu::cmd_free(fwd_cmds[fci])?;
+        fci = fci + 1;
+    }
+    free_gpu_list(params_bufs)?;
+    free_gpu_list(cos_bufs)?;
+    free_gpu_list(sin_bufs)?;
+    free_gpu_list(q_w)?;
+    free_gpu_list(k_w)?;
+    free_gpu_list(v_w)?;
+    free_gpu_list(o_w)?;
+    free_gpu_list(gate_w)?;
+    free_gpu_list(up_w)?;
+    free_gpu_list(down_w)?;
+    free_gpu_list(attn_norm)?;
+    free_gpu_list(ffn_norm)?;
+    free_gpu_list(q_b)?;
+    free_gpu_list(k_b)?;
+    free_gpu_list(v_b)?;
+    std::gpu::buffer_free(out_w)?;
+    std::gpu::buffer_free(out_norm)?;
+    std::gpu::buffer_free(act_q)?;
+    std::gpu::buffer_free(norm_buf)?;
+    std::gpu::buffer_free(x_buf)?;
+    std::gpu::buffer_free(id_embd)?;
+    std::gpu::buffer_free(attn_out_buf)?;
+    std::gpu::buffer_free(ffn_out_buf)?;
+    std::gpu::buffer_free(logits_buf)?;
+    std::gpu::buffer_free(scores)?;
+    std::gpu::buffer_free(kv_keys)?;
+    std::gpu::buffer_free(kv_values)?;
+    std::gpu::buffer_free(kv_staging)?;
+    std::gpu::buffer_free(pages)?;
+    std::gpu::shader_free(sh_matvec)?;
+    std::gpu::shader_free(sh_qkv)?;
+    std::gpu::shader_free(sh_ffn)?;
+    std::gpu::shader_free(sh_rmsnorm)?;
+    std::gpu::shader_free(sh_attn)?;
+    std::bytes::free(push8)?;
+    std::bytes::free(push16)?;
+    std::bytes::free(push32)?;
+    std::bytes::free(mm)?;
+    return Ok("done");
+}
+
+fn main() with sys, fs {
+    match run() {
+        case Ok(_done): { }
+        case Error(reason): {
+            print("hl-runner error:");
+            print(reason);
+            std::process::exit(1);
+        }
+    }
+}

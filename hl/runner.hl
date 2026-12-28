@@ -8,11 +8,13 @@
 //      straight to Vulkan VRAM with std::gpu::buffer_upload_bytes;
 //   3. load the repository's real SPIR-V shaders with
 //      std::gpu::shader_load_spirv_ext (NVIDIA SPLIT=0 specialization);
-//   4. pre-record one replayable decoder forward command buffer per logical
-//      position with cmd_begin/cmd_dispatch/cmd_barrier, refresh the token
-//      input x through a tiny per-token identity-matvec update command, and
-//      execute via cmd_submit_wait (the first prompt position is replayed a
-//      second time as `cmd_replay_ok`);
+//   4. pre-record a single replayable decoder forward command buffer with
+//      cmd_begin/cmd_dispatch/cmd_barrier over one persistent params buffer
+//      and persistent x/cos/sin buffers, refresh those inputs in place with
+//      std::gpu::buffer_write_bytes, end each forward with the GPU argmax
+//      shader, execute via cmd_submit_wait (the first prompt position is
+//      replayed a second time as `cmd_replay_ok`), and download only 4 bytes
+//      of argmax output with std::gpu::buffer_download_bytes_into;
 //   5. greedy-decode 16 tokens after the known prompt token IDs for
 //      "The capital of France is" (from `helios-infer tokenize`) and decode
 //      the generated token IDs through the GGUF vocabulary table.
@@ -42,13 +44,22 @@ struct State {
     sh_ffn: Integer,
     sh_rmsnorm: Integer,
     sh_attn: Integer,
+    sh_argmax: Integer,
     push8: Integer,
     push16: Integer,
     push32: Integer,
     act_q: Integer,
     norm_buf: Integer,
     x_buf: Integer,
-    id_embd: Integer,
+    params_buf: Integer,
+    cos_buf: Integer,
+    sin_buf: Integer,
+    argmax_out: Integer,
+    x_host: Integer,
+    params_host: Integer,
+    idx_host: Integer,
+    cos_table: Integer,
+    sin_table: Integer,
     attn_out_buf: Integer,
     ffn_out_buf: Integer,
     logits_buf: Integer,
@@ -105,48 +116,115 @@ fn check_f32(gtype: Integer, cols: Integer, rows: Integer, want_elems: Integer, 
 }
 
 fn repack_q8(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
-    let s = src_off;
+    // Copy the 32 quant bytes of every 34-byte GGUF block into the 36-byte
+    // device block with one native strided repack; gather the 2-byte f16
+    // scales contiguously with a second native repack so the conversion loop
+    // converts two scales per u32 read. The IEEE-754 binary16 -> binary32
+    // conversion is inlined (bit-exact for every finite value, inf and
+    // canonical quiet NaN, matching read_f16 + write_f32 without per-block
+    // rule calls).
+    std::bytes::repack_strided(dst, 4, src, src_off + 2, blocks, 34, 36, 32)?;
+    let scales = std::bytes::new(blocks * 2 + 2, 0)?;
+    std::bytes::repack_strided(scales, 0, src, src_off, blocks, 34, 2, 2)?;
+    let pairs = blocks / 2;
+    let p = 0;
     let d = 0;
-    let i = 0;
-    while i < blocks {
-        let scale = std::bytes::read_f16(src, s)?;
-        std::bytes::write_f32(dst, d, scale)?;
-        let j = 0;
-        while j < 32 {
-            let v = std::bytes::get(src, s + 2 + j)?;
-            std::bytes::set(dst, d + 4 + j, v)?;
-            j = j + 1;
+    while p < pairs {
+        let w = std::bytes::read_u32_le(scales, p * 4)?;
+
+        let h0 = w & 65535;
+        let sign0 = (h0 & 32768) * 65536;
+        let exp0 = (h0 >> 10) & 31;
+        let mant0 = h0 & 1023;
+        let bits0 = 0;
+        if exp0 == 0 {
+            if mant0 == 0 {
+                bits0 = sign0;
+            } else {
+                let m0 = mant0;
+                let k0 = 0;
+                while (m0 & 1024) == 0 {
+                    m0 = m0 * 2;
+                    k0 = k0 + 1;
+                }
+                bits0 = sign0 + (113 - k0) * 8388608 + (m0 & 1023) * 8192;
+            }
+        } else if exp0 == 31 {
+            if mant0 == 0 {
+                bits0 = sign0 + 2139095040;
+            } else {
+                bits0 = sign0 + 2143289344;
+            }
+        } else {
+            bits0 = sign0 + (exp0 + 112) * 8388608 + mant0 * 8192;
         }
-        s = s + 34;
-        d = d + 36;
-        i = i + 1;
+        std::bytes::write_u32_le(dst, d, bits0)?;
+
+        let h1 = (w >> 16) & 65535;
+        let sign1 = (h1 & 32768) * 65536;
+        let exp1 = (h1 >> 10) & 31;
+        let mant1 = h1 & 1023;
+        let bits1 = 0;
+        if exp1 == 0 {
+            if mant1 == 0 {
+                bits1 = sign1;
+            } else {
+                let m1 = mant1;
+                let k1 = 0;
+                while (m1 & 1024) == 0 {
+                    m1 = m1 * 2;
+                    k1 = k1 + 1;
+                }
+                bits1 = sign1 + (113 - k1) * 8388608 + (m1 & 1023) * 8192;
+            }
+        } else if exp1 == 31 {
+            if mant1 == 0 {
+                bits1 = sign1 + 2139095040;
+            } else {
+                bits1 = sign1 + 2143289344;
+            }
+        } else {
+            bits1 = sign1 + (exp1 + 112) * 8388608 + mant1 * 8192;
+        }
+        std::bytes::write_u32_le(dst, d + 36, bits1)?;
+
+        p = p + 1;
+        d = d + 72;
     }
+    if blocks - pairs * 2 == 1 {
+        let w = std::bytes::read_u32_le(scales, pairs * 4)?;
+        let h = w & 65535;
+        let sign = (h & 32768) * 65536;
+        let exp = (h >> 10) & 31;
+        let mant = h & 1023;
+        let bits = 0;
+        if exp == 0 {
+            if mant == 0 {
+                bits = sign;
+            } else {
+                let m = mant;
+                let k = 0;
+                while (m & 1024) == 0 {
+                    m = m * 2;
+                    k = k + 1;
+                }
+                bits = sign + (113 - k) * 8388608 + (m & 1023) * 8192;
+            }
+        } else if exp == 31 {
+            if mant == 0 {
+                bits = sign + 2139095040;
+            } else {
+                bits = sign + 2143289344;
+            }
+        } else {
+            bits = sign + (exp + 112) * 8388608 + mant * 8192;
+        }
+        std::bytes::write_u32_le(dst, d, bits)?;
+    }
+    std::bytes::free(scales)?;
     return Ok(true);
 }
 
-// Build a Q8_0 identity matrix in the 36-byte device layout: every row keeps
-// one quant byte equal to +1 with block scale 1.0, so q8_0_matvec copies an
-// input f32 vector bit-for-bit (verified for normal f32 values; subnormals
-// are flushed to zero by the Vulkan shader, so this is never used for the
-// raw u32 token-parameter buffer).
-fn build_identity_q8(rows: Integer, cols: Integer) -> Result<Integer, Text> with sys, fs {
-    let blocks_per_row = cols / 32;
-    let blocks = rows * blocks_per_row;
-    let dev_bytes = blocks * 36;
-    let tmp = std::bytes::new(dev_bytes, 0)?;
-    let r = 0;
-    while r < rows {
-        let block_idx = r / 32;
-        let within = r - block_idx * 32;
-        let block_start = (r * blocks_per_row + block_idx) * 36;
-        std::bytes::write_f32(tmp, block_start, 1.0)?;
-        std::bytes::set(tmp, block_start + 4 + within, 1)?;
-        r = r + 1;
-    }
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
-    std::bytes::free(tmp)?;
-    return Ok(handle);
-}
 
 fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks_per_row = cols / 32;
@@ -189,33 +267,10 @@ fn free_gpu_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-// Greedy argmax over f32 logits read as little-endian u32 words (read_u32_le
-// is ~2.7x faster than read_f32 in Helios v4.15.0). The key maps IEEE-754
-// bit patterns to a monotonically increasing integer order:
-//   positive (sign 0): bits + 2^31;  negative (sign 1): (2^32 - 1) - bits.
-fn argmax_logits(lb: Integer, vocab: Integer) -> Result<Integer, Text> {
-    let best_idx = 0;
-    let best_key = -1;
-    let i = 0;
-    while i < vocab {
-        let bits = std::bytes::read_u32_le(lb, i * 4)?;
-        let key = bits + 2147483648;
-        if bits >= 2147483648 {
-            key = 4294967295 - bits;
-        }
-        if key > best_key {
-            best_key = key;
-            best_idx = i;
-        }
-        i = i + 1;
-    }
-    return Ok(best_idx);
-}
 
-// Dequantize the token embedding row into a fresh GPU source buffer. RoPE
-// cos/sin tables are pre-uploaded once per logical position at load.
-fn upload_x_input(st: State, token_id: Integer) -> Result<Integer, Text> with sys, fs {
-    let xbytes = std::bytes::new(st.n_embd * 4, 0)?;
+// Dequantize the token embedding row into the persistent host x buffer; the
+// caller copies it into VRAM in place with std::gpu::buffer_write_bytes.
+fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
     let blocks = st.n_embd / 32;
     let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
     let b = 0;
@@ -229,46 +284,22 @@ fn upload_x_input(st: State, token_id: Integer) -> Result<Integer, Text> with sy
             let qb = std::bytes::get(st.mm, s + 2 + j)?;
             let qi = qb - (qb / 128) * 256;
             let val = d32 * std::math::to_real(qi);
-            std::bytes::write_f32(xbytes, out_i * 4, val)?;
+            std::bytes::write_f32(st.x_host, out_i * 4, val)?;
             out_i = out_i + 1;
             j = j + 1;
         }
         b = b + 1;
     }
-    let x_src = std::gpu::buffer_upload_bytes(xbytes, 0, st.n_embd * 4, 0)?;
-    std::bytes::free(xbytes)?;
-    return Ok(x_src);
+    return Ok(true);
 }
 
-// Record a tiny command buffer that copies the fresh x input into the
-// persistent replay buffer through an exact Q8_0 identity matvec (Helios
-// v4.15.0 has no GPU buffer copy/update rule). Subnormal f32 payloads are
-// flushed by the shader, which is why the small u32 token-params buffers are
-// pre-filled per position instead of copied here.
-fn record_update_cmd(st: State, x_src: Integer) -> Result<Integer, Text> with sys, fs {
-    let embd_grid = (st.n_embd + 7) / 8;
-    let cmd = std::gpu::cmd_begin(0)?;
-    push::u32_le(st.push16, 0, st.n_embd)?;
-    push::u32_le(st.push16, 4, st.n_embd)?;
-    push::u32_le(st.push16, 8, 0)?;
-    push::u32_le(st.push16, 12, 0)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
-        st.id_embd,
-        x_src,
-        st.x_buf,
-        st.x_buf,
-        st.x_buf
-    ], [embd_grid, 1, 1], st.push16)?;
-    std::gpu::cmd_barrier(cmd)?;
-    return Ok(cmd);
-}
 
-// Record (without submitting) the complete replayable decoder forward pass
-// for one logical position. The token position enters the shaders only
-// through the position-specific params buffer; the RoPE cos/sin buffers are
-// also position-specific and pre-uploaded, so push constants and every other
-// buffer handle stay fixed across tokens.
-fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer, sin_pos: Integer) -> Result<Integer, Text> with sys, fs {
+// Record (without submitting) the single replayable decoder forward pass.
+// The token position and RoPE cos/sin enter the shaders only through the
+// persistent params/cos/sin buffers, refreshed in place per token with
+// std::gpu::buffer_write_bytes, so every buffer handle and push constant
+// stays fixed across tokens. The final dispatch runs greedy argmax on GPU.
+fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
     let eps = std::bits::f32_from_bits(st.eps_bits);
     let cmd = std::gpu::cmd_begin(0)?;
 
@@ -284,7 +315,7 @@ fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer
         push::u32_le(st.push32, 4, st.kv_dim)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
         push::u32_le(st.push32, 12, layer)?;
-        push::u32_le(st.push32, 16, pos)?;
+        push::u32_le(st.push32, 16, 0)?;
         push::u32_le(st.push32, 20, st.capacity)?;
         push::f32_le(st.push32, 24, eps)?;
         push::u32_le(st.push32, 28, 7)?;
@@ -295,15 +326,15 @@ fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer
             st.x_buf,
             st.attn_norm[layer],
             st.act_q,
-            cos_pos,
-            sin_pos,
+            st.cos_buf,
+            st.sin_buf,
             st.kv_keys,
             st.kv_values,
             st.kv_staging,
             st.q_b[layer],
             st.k_b[layer],
             st.v_b[layer],
-            params_buf
+            st.params_buf
         ], [qkv_grid, 1, 1], st.push32)?;
         std::gpu::cmd_barrier(cmd)?;
 
@@ -313,7 +344,7 @@ fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer
         push::u32_le(st.push32, 12, st.kv_dim)?;
         push::u32_le(st.push32, 16, layer)?;
         push::u32_le(st.push32, 20, st.capacity)?;
-        push::u32_le(st.push32, 24, pos)?;
+        push::u32_le(st.push32, 24, 0)?;
         push::f32_le(st.push32, 28, scale)?;
         std::gpu::cmd_dispatch(cmd, st.sh_attn, [
             st.act_q,
@@ -322,7 +353,7 @@ fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer
             st.pages,
             st.scores,
             st.attn_out_buf,
-            params_buf
+            st.params_buf
         ], [st.n_head, 1, 1], st.push32)?;
         std::gpu::cmd_barrier(cmd)?;
 
@@ -389,43 +420,60 @@ fn record_forward(st: State, pos: Integer, params_buf: Integer, cos_pos: Integer
         st.logits_buf
     ], [out_grid, 1, 1], st.push16)?;
     std::gpu::cmd_barrier(cmd)?;
+
+    push::u32_le(st.push8, 0, st.vocab)?;
+    push::u32_le(st.push8, 4, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_argmax, [
+        st.logits_buf,
+        st.argmax_out
+    ], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
     return Ok(cmd);
 }
 
-// Execute one token: upload inputs, refresh the persistent replay buffers,
-// submit (or replay) the position's pre-recorded forward command, and
-// optionally download logits. With `replay_check`, both the update command
-// and the forward command are submitted a second time to prove replayability.
-fn run_token(st: State, fwd_cmds: List<Integer>, token_id: Integer, pos: Integer, want_logits: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
-    let x_src = upload_x_input(st, token_id)?;
-    let ucmd = record_update_cmd(st, x_src)?;
-    std::gpu::cmd_submit_wait(ucmd)?;
-    let fwd = fwd_cmds[pos];
-    std::gpu::cmd_submit_wait(fwd)?;
+// Execute one token: refresh x, params and RoPE cos/sin in place with
+// std::gpu::buffer_write_bytes, submit (or replay) the single pre-recorded
+// forward command, and optionally download the 4-byte GPU argmax result.
+// With `replay_check`, the forward command is submitted a second time to
+// prove replayability.
+fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+    dequant_embedding(st, token_id)?;
+    push::u32_le(st.params_host, 0, pos)?;
+    push::u32_le(st.params_host, 4, pos)?;
+    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
+    let half_dim = st.head_dim / 2;
+    let rope_off = pos * half_dim * 4;
+    let rope_len = half_dim * 4;
+    std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
+    std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
     if replay_check {
-        std::gpu::cmd_submit_wait(ucmd)?;
-        std::gpu::cmd_submit_wait(fwd)?;
+        // The forward pass overwrites x_buf with its final hidden state, so
+        // re-seed the token input before replaying the same command buffer.
+        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+        std::gpu::cmd_submit_wait(fwd_cmd)?;
     }
-    let logits_bytes = 0;
-    if want_logits {
-        let downloaded = std::gpu::buffer_download_bytes(st.logits_buf)?;
-        logits_bytes = downloaded;
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st.argmax_out, 0, st.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st.idx_host, 0)?;
     }
-    std::gpu::cmd_free(ucmd)?;
-    std::gpu::buffer_free(x_src)?;
-    return Ok(logits_bytes);
+    return Ok(idx);
 }
 
 fn run() -> Result<Text, Text> with sys, fs {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
-    let spv_dir = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl/shaders/";
+    let spv_dir = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-v2/shaders/";
+    let argmax_spv = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-v2/hl/argmax.spv";
     let capacity = 64;
     let max_tokens = 16;
+    let num_positions = 5 + max_tokens - 1;
 
     let t_start = std::sysmon::uptime();
 
     let mm = std::bytes::from_mmap(model_path)?;
-    let g = gguf::parse(model_path, mm)?;
+    let g = gguf::parse(mm)?;
 
     print(std::text::concat("gguf_magic: ", std::text::from_int(g.magic)));
     print(std::text::concat("gguf_version: ", std::text::from_int(g.version)));
@@ -471,7 +519,8 @@ fn run() -> Result<Text, Text> with sys, fs {
     let sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv)?;
     let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none)?;
     let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none)?;
-    print("shaders_loaded: 5");
+    let sh_argmax = load_shader("", argmax_spv, 8, spec_none)?;
+    print("shaders_loaded: 6");
 
     let push8 = std::bytes::new(8, 0)?;
     let push16 = std::bytes::new(16, 0)?;
@@ -480,10 +529,40 @@ fn run() -> Result<Text, Text> with sys, fs {
     // Persistent activation, GQA KV cache and attention scratch buffers.
     let act_q = alloc_gpu_zero(g.n_embd * 4)?;
     let norm_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    // Persistent x buffer lets every pre-recorded forward command replay:
-    // the per-token update command refreshes x via an exact identity matvec.
+    // Persistent x/params/cos/sin and argmax output: the single pre-recorded
+    // forward command replays across tokens while buffer_write_bytes refreshes
+    // these inputs in place and the GPU writes the 4-byte winning token index.
+    let half_dim = g.head_dim / 2;
+    let rope_len = half_dim * 4;
     let x_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    let id_embd = build_identity_q8(g.n_embd, g.n_embd)?;
+    let params_buf = alloc_gpu_zero(8)?;
+    let cos_buf = alloc_gpu_zero(rope_len)?;
+    let sin_buf = alloc_gpu_zero(rope_len)?;
+    let argmax_out = alloc_gpu_zero(4)?;
+    let x_host = std::bytes::new(g.n_embd * 4, 0)?;
+    let params_host = std::bytes::new(8, 0)?;
+    let idx_host = std::bytes::new(4, 0)?;
+    let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
+    let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
+    let theta = std::bits::f32_from_bits(g.rope_theta_bits);
+    let posi = 0;
+    while posi < num_positions {
+        let posr = std::math::to_real(posi);
+        let ri = 0;
+        while ri < half_dim {
+            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(g.head_dim);
+            let inv_raw = std::math::pow(theta, -exponent);
+            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
+            let angle_raw = posr * inv;
+            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
+            let cval = std::math::cos(angle);
+            let sval = std::math::sin(angle);
+            std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, cval)?;
+            std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, sval)?;
+            ri = ri + 1;
+        }
+        posi = posi + 1;
+    }
     let attn_out_buf = alloc_gpu_zero(g.n_embd * 4)?;
     let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4)?;
     let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
@@ -626,13 +705,22 @@ fn run() -> Result<Text, Text> with sys, fs {
         sh_ffn: sh_ffn,
         sh_rmsnorm: sh_rmsnorm,
         sh_attn: sh_attn,
+        sh_argmax: sh_argmax,
         push8: push8,
         push16: push16,
         push32: push32,
         act_q: act_q,
         norm_buf: norm_buf,
         x_buf: x_buf,
-        id_embd: id_embd,
+        params_buf: params_buf,
+        cos_buf: cos_buf,
+        sin_buf: sin_buf,
+        argmax_out: argmax_out,
+        x_host: x_host,
+        params_host: params_host,
+        idx_host: idx_host,
+        cos_table: cos_table,
+        sin_table: sin_table,
         attn_out_buf: attn_out_buf,
         ffn_out_buf: ffn_out_buf,
         logits_buf: logits_buf,
@@ -657,58 +745,10 @@ fn run() -> Result<Text, Text> with sys, fs {
         v_b: v_b
     };
 
-    // Pre-record one replayable forward command buffer per logical position
-    // (prompt positions 0..4 plus 15 dependent decode positions 5..19). Each
-    // position gets its own tiny u32 params buffer (page = pos, logical pos =
-    // pos) and its own RoPE cos/sin GPU buffers; x alone is refreshed in place
-    // by the per-token update command.
-    let num_positions = 5 + max_tokens - 1;
-    let half_dim = g.head_dim / 2;
-    let theta = std::bits::f32_from_bits(g.rope_theta_bits);
-    let params_all = std::bytes::new(num_positions * 8, 0)?;
-    let ppi = 0;
-    while ppi < num_positions {
-        push::u32_le(params_all, ppi * 8, ppi)?;
-        push::u32_le(params_all, ppi * 8 + 4, ppi)?;
-        ppi = ppi + 1;
-    }
-    let params_bufs: List<Integer> = [];
-    let cos_bufs: List<Integer> = [];
-    let sin_bufs: List<Integer> = [];
-    let fwd_cmds: List<Integer> = [];
-    let posi = 0;
-    while posi < num_positions {
-        let pbuf = std::gpu::buffer_upload_bytes(params_all, posi * 8, 8, 0)?;
-        std::list::push(params_bufs, pbuf);
-
-        let cosb = std::bytes::new(half_dim * 4, 0)?;
-        let sinb = std::bytes::new(half_dim * 4, 0)?;
-        let posr = std::math::to_real(posi);
-        let ri = 0;
-        while ri < half_dim {
-            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(g.head_dim);
-            let inv_raw = std::math::pow(theta, -exponent);
-            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
-            let angle_raw = posr * inv;
-            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
-            let cval = std::math::cos(angle);
-            let sval = std::math::sin(angle);
-            std::bytes::write_f32(cosb, ri * 4, cval)?;
-            std::bytes::write_f32(sinb, ri * 4, sval)?;
-            ri = ri + 1;
-        }
-        let cos_pos = std::gpu::buffer_upload_bytes(cosb, 0, half_dim * 4, 0)?;
-        let sin_pos = std::gpu::buffer_upload_bytes(sinb, 0, half_dim * 4, 0)?;
-        std::bytes::free(cosb)?;
-        std::bytes::free(sinb)?;
-        std::list::push(cos_bufs, cos_pos);
-        std::list::push(sin_bufs, sin_pos);
-
-        std::list::push(fwd_cmds, record_forward(st, posi, pbuf, cos_pos, sin_pos)?);
-        posi = posi + 1;
-    }
-    std::bytes::free(params_all)?;
-    print(std::text::concat("replayable_forward_cmds: ", std::text::from_int(num_positions)));
+    // Record the single replayable decoder forward command; token position
+    // and RoPE cos/sin live in persistent buffers refreshed in place.
+    let fwd_cmd = record_forward(st)?;
+    print("replayable_forward_cmds: 1");
 
     let t_load_end = std::sysmon::uptime();
 
@@ -718,7 +758,7 @@ fn run() -> Result<Text, Text> with sys, fs {
     let prompt_text = "";
     let pi = 0;
     while pi < std::list::len(prompt) {
-        let piece = gguf::token_text_decoded(model_path, mm, g.token_offsets, prompt[pi])?;
+        let piece = gguf::token_text_decoded(mm, g.token_offsets, prompt[pi])?;
         prompt_text = std::text::concat(prompt_text, piece);
         pi = pi + 1;
     }
@@ -726,15 +766,15 @@ fn run() -> Result<Text, Text> with sys, fs {
     print("prompt_text:");
     print(prompt_text);
 
-    // Prefill the 5 prompt tokens; only the last token computes logits.
+    // Prefill the 5 prompt tokens; only the last token downloads the argmax.
     let t_prefill_start = std::sysmon::uptime();
-    let logits_bytes = 0;
+    let first_index = -1;
     let ppos = 0;
     while ppos < std::list::len(prompt) {
         let want = ppos == std::list::len(prompt) - 1;
-        let produced = run_token(st, fwd_cmds, prompt[ppos], ppos, want, ppos == 0)?;
+        let produced = run_token(st, fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
         if want {
-            logits_bytes = produced;
+            first_index = produced;
         }
         ppos = ppos + 1;
     }
@@ -748,21 +788,19 @@ fn run() -> Result<Text, Text> with sys, fs {
     let pos = std::list::len(prompt);
     let step = 0;
     let running = true;
-    let current_logits = logits_bytes;
+    let current_index = first_index;
     while step < max_tokens && running {
-        let tok = argmax_logits(current_logits, g.vocab)?;
-        std::bytes::free(current_logits)?;
-        current_logits = 0;
+        let tok = current_index;
         if tok == 151645 {
             running = false;
         } else {
             std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(model_path, mm, g.token_offsets, tok)?;
+            let piece = gguf::token_text_decoded(mm, g.token_offsets, tok)?;
             gen_text = std::text::concat(gen_text, piece);
             step = step + 1;
             if step < max_tokens {
-                let next_logits = run_token(st, fwd_cmds, tok, pos, true, false)?;
-                current_logits = next_logits;
+                let next_index = run_token(st, fwd_cmd, tok, pos, true, false)?;
+                current_index = next_index;
                 pos = pos + 1;
             }
         }
@@ -791,14 +829,7 @@ fn run() -> Result<Text, Text> with sys, fs {
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
 
     // Release every persistent resource before returning.
-    let fci = 0;
-    while fci < std::list::len(fwd_cmds) {
-        std::gpu::cmd_free(fwd_cmds[fci])?;
-        fci = fci + 1;
-    }
-    free_gpu_list(params_bufs)?;
-    free_gpu_list(cos_bufs)?;
-    free_gpu_list(sin_bufs)?;
+    std::gpu::cmd_free(fwd_cmd)?;
     free_gpu_list(q_w)?;
     free_gpu_list(k_w)?;
     free_gpu_list(v_w)?;
@@ -816,7 +847,10 @@ fn run() -> Result<Text, Text> with sys, fs {
     std::gpu::buffer_free(act_q)?;
     std::gpu::buffer_free(norm_buf)?;
     std::gpu::buffer_free(x_buf)?;
-    std::gpu::buffer_free(id_embd)?;
+    std::gpu::buffer_free(params_buf)?;
+    std::gpu::buffer_free(cos_buf)?;
+    std::gpu::buffer_free(sin_buf)?;
+    std::gpu::buffer_free(argmax_out)?;
     std::gpu::buffer_free(attn_out_buf)?;
     std::gpu::buffer_free(ffn_out_buf)?;
     std::gpu::buffer_free(logits_buf)?;
@@ -830,6 +864,12 @@ fn run() -> Result<Text, Text> with sys, fs {
     std::gpu::shader_free(sh_ffn)?;
     std::gpu::shader_free(sh_rmsnorm)?;
     std::gpu::shader_free(sh_attn)?;
+    std::gpu::shader_free(sh_argmax)?;
+    std::bytes::free(x_host)?;
+    std::bytes::free(params_host)?;
+    std::bytes::free(idx_host)?;
+    std::bytes::free(cos_table)?;
+    std::bytes::free(sin_table)?;
     std::bytes::free(push8)?;
     std::bytes::free(push16)?;
     std::bytes::free(push32)?;

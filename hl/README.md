@@ -1,13 +1,16 @@
-# Pure Helios (`.hl`) Phase 1 — Qwen2.5-0.5B Q8_0 native runner
+# Pure Helios (`.hl`) Phase 2 — Qwen2.5-0.5B Q8_0 native runner
 
 Zero-Rust-engine inference proof for
-`qwen2.5-0.5b-instruct-q8_0.gguf` on Helios `v4.15.0` (`7942ccbc`).
+`qwen2.5-0.5b-instruct-q8_0.gguf` on Helios `v4.15.0` (`b338eee2`,
+`BYTES-004` + `GPU-009`).
 
 | File | Role |
 |---|---|
-| `hl/gguf.hl` | GGUF v3 header, metadata and tensor-table parser over `std::bytes::from_mmap`; tokenizer table offsets; GPT-2 escape decode for ASCII English |
-| `hl/push.hl` | Little-endian push-constant packer (`u32` via four `std::bytes::set` writes, `f32` via `std::bits::f32_to_bits` + `write_f32`) |
-| `hl/runner.hl` | Q8_0 repack + VRAM upload, real SPIR-V shader load, replayable `cmd_*` forward pass, greedy decode of 16 tokens, GGUF vocab decode, timings |
+| `hl/gguf.hl` | GGUF v3 header, metadata and tensor-table parser over `std::bytes::from_mmap`; keys, tensor names and token strings materialized with `std::bytes::to_text`; GPT-2 escape decode for ASCII English |
+| `hl/push.hl` | Little-endian push-constant packer (`u32` via `std::bytes::write_u32_le`, `f32` via `std::bits::f32_to_bits` + `write_u32_le`) |
+| `hl/runner.hl` | Q8_0 repack (`repack_strided` + bitwise f16→f32 scales) + VRAM upload, real SPIR-V shader load, one replayable `cmd_*` forward command, in-place `buffer_write_bytes` token inputs, GPU argmax + 4-byte `buffer_download_bytes_into`, greedy decode of 16 tokens, timings |
+| `hl/argmax.comp` | Greedy argmax f32 compute shader (IEEE-754 ordered key, lowest index on ties) reading logits as u32 bits |
+| `hl/argmax.spv` | Compiled SPIR-V for `argmax.comp`, validated with `spirv-val --target-env vulkan1.0` |
 | `hl/README.md` | This report |
 
 Effect signature: `fn main() with sys, fs` (strictly `sys, fs`; no `time` effect).
@@ -17,18 +20,18 @@ Effect signature: `fn main() with sys, fs` (strictly `sys, fs`; no `time` effect
 ```sh
 HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
 ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+spirv-val --target-env vulkan1.0 hl/argmax.spv
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner
 stat -c %s target/hl-runner
-~/.helios/bin/helios --version
 git status --porcelain -uall && git diff --name-only HEAD
 ```
 
 Environment verified:
 
-- Compiler: `helios v4.15.0` (`~/.helios/bin/helios`).
+- Compiler: `helios v4.15.0` (`~/.helios/bin/helios`, commit `b338eee2`).
 - GPU: `NVIDIA GeForce RTX 4060 Ti` (`HELIOS_GPU_BACKEND=vulkan`, device 0).
 - Model (read-only): `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` (`675,710,816` B, `291` tensors, `26` metadata entries).
-- Shaders (read-only): `shaders/{q8_0_matvec,q8_0_qkv,q8_0_ffn,rmsnorm,softmax_attn_static}.spv`.
+- Shaders (read-only): `shaders/{q8_0_matvec,q8_0_qkv,q8_0_ffn,rmsnorm,softmax_attn_static}.spv` plus `hl/argmax.spv`.
 
 ## Verified output
 
@@ -47,11 +50,11 @@ model_kv_dim: 128
 model_vocab: 151936
 gpu_adapter: helios-vulkan
 gpu_device: NVIDIA GeForce RTX 4060 Ti
-shaders_loaded: 5
+shaders_loaded: 6
 vram_upload_ok: 290
 vram_weights_q8_0: 169
 vram_weights_f32: 121
-replayable_forward_cmds: 20
+replayable_forward_cmds: 1
 prompt_ids: 785, 6722, 315, 9625, 374
 prompt_text:
 The capital of France is
@@ -60,6 +63,10 @@ generated_tokens: 16
 generated_ids: 12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879
 generated_text:
  Paris. It is the largest city in Europe and the second largest in the world
+load_ms: 1880
+prefill_ms: 10
+decode_ms: 40
+tok_per_s: 400
 ```
 
 The 16 generated token IDs and text are byte-identical to the reference
@@ -73,131 +80,101 @@ The 16 generated token IDs and text are byte-identical to the reference
 # stats: prompt_tokens=5 generated_tokens=16 prefill_ms=6.802 decode_ms=43.615 tok_per_s=366.849
 ```
 
-Prompt token IDs come from `helios-infer tokenize` (Phase 1 reuses exact IDs;
-full BPE encode is Phase 2). Generated IDs are decoded through the GGUF
-`tokenizer.ggml.tokens` array.
-
 ## Measured results (apples-to-apples, RTX 4060 Ti)
 
 Same prompt (`5` tokens), greedy (`temp=0`), `16` generated tokens.
-`.hl` numbers are from in-run `std::sysmon::uptime` (10 ms `/proc/uptime`
-granularity) plus external wall time; measurements ran under host load
-average ~14, so timing varies by run (ranges shown).
+Shipped `.hl` timings use in-run `std::sysmon::uptime` (10 ms `/proc/uptime`
+granularity); an accurate `time`-effect copy outside the repo (never shipped)
+measured `load_ms` / `prefill_ms` / `decode_ms` / `tok/s` as noted.
 
 | Engine | Backend | `load_ms` | `prefill_ms` | `decode_ms` | `tok/s` | Binary bytes |
 |---|---|---:|---:|---:|---:|---:|
-| `helios-infer` Rust (measured locally) | Vulkan, 24/24 GPU layers | 496.416 | 6.802 | 43.615 | **366.849** | 1,627,672 |
-| Pure Helios `.hl` native (`target/hl-runner`) | Vulkan, NVIDIA SPLIT=0 | 7,450–7,550 (one host-contended run: 10,180) | 230–360 | 250–260 (contended: 420) | **61.5–64.0** (contended: 38.1) | 923,136 |
+| `helios-infer` Rust (Phase 1 reference) | Vulkan, 24/24 GPU layers | 496.416 | 6.802 | 43.615 | **366.849** | 1,627,672 |
+| Pure Helios `.hl` Phase 1 | Vulkan, NVIDIA SPLIT=0 | 6,690–7,550 | 240–360 | 250–260 | **61.5–64.0** | 923,136 |
+| Pure Helios `.hl` Phase 2 (shipped sysmon, 3 runs) | Vulkan, NVIDIA SPLIT=0 | 1,830–1,880 | 10–20 | 40 | **400** (printed) | **838,952** |
+| Pure Helios `.hl` Phase 2 (`time`-effect copy, 3 runs) | Vulkan, NVIDIA SPLIT=0 | 1,712–1,967 | 15.8–15.9 | 39.6–39.8 | **401.85–404.11** | 838,952 |
 
-- Total external wall of a `.hl` run: ~8.0–8.2 s (load dominates).
-- `.hl` binary is already stripped (`strip` leaves size unchanged): 923,136 B
-  (~0.88 MiB).
-- Rust `helios-infer bench` with the same 16-token prompt measured
-  `load_ms=496.416`, `tok_per_s=271.268` on a single run; its 366.85 tok/s
-  figure is the 64-token flagship configuration reported in the repository
-  README (`366.80` RTX 4060 Ti).
+- Decode target (`250–350+ tok/s`) met: `~402 tok/s` accurate measurement,
+  `400 tok/s` with the shipped 10 ms sysmon clock (`401.85–404.11 tok/s` over
+  the accurate runs).
+- Load improved `~4x` (`6,690–7,550 → 1,712–1,967 ms`) but missed the
+  `~500–700 ms` stretch goal; see "Why `load_ms` is not 500–700 ms".
+- Prefill dropped `~240 → ~16 ms`; external total wall `~2.3 s` (load dominates).
+- Binary is `838,952 B` (down from `923,136 B`; the identity matrix and 20
+  per-position command/params/cos/sin buffers are gone).
 
-### `load_ms` composition
+### Phase 2 changes (what removed the Phase 1 workarounds)
 
-`load_ms` covers GGUF mmap + metadata/tensor parse, Q8_0 repack for 169
-matrices, F32 raw upload of 121 vectors, persistent activation/KV/scratch
-allocation, 5 SPIR-V pipeline loads, 20 position-specific params + cos/sin
-buffer uploads, pre-recording 20 replayable forward command buffers
-(`122` dispatches each), and identity-matrix setup.
+1. **`load_ms`**
+   - `std::bytes::repack_strided` copies the 32 quant bytes of every 34-byte
+     GGUF Q8_0 block into the 36-byte device block in one native loop.
+   - A second `repack_strided` gathers the 2-byte f16 scales contiguously, and
+     the conversion loop converts **two scales per `read_u32_le`** with an
+     inlined IEEE-754 binary16 → binary32 bit conversion (bit-exact with
+     `read_f16` + `write_f32`, including subnormals, ±inf and canonical quiet
+     NaN), then writes the f32 scale with `write_u32_le`.
+   - `hl/push.hl` now uses `std::bytes::write_u32_le`.
+   - `hl/gguf.hl` materializes metadata keys, tensor names and token strings
+     with `std::bytes::to_text` (no more `std::filesystem::read_bytes_range`
+     file round-trips; parser and token decode are pure).
+2. **Decode**
+   - 20 per-position `params` buffers, 20 RoPE cos/sin buffer pairs and the
+     Q8_0 identity-matrix matvec update are replaced by **one persistent
+     `params` buffer + persistent `x`/`cos`/`sin` buffers** refreshed in place
+     with `std::gpu::buffer_write_bytes`, and **one single replayable forward
+     command buffer** (`replayable_forward_cmds: 1`; the replay check re-seeds
+     `x_buf` because the forward pass overwrites it with its final hidden
+     state, then submits the same command again).
+   - The `607 KB` logits download + CPU `read_u32_le` argmax are replaced by
+     `hl/argmax.spv` appended to the forward command and a **4-byte**
+     `std::gpu::buffer_download_bytes_into` into a reusable host buffer. The
+     shader uses the same IEEE-754 ordered key as the CPU argmax
+     (`bits + 2^31` for positive, `2^32 - 1 - bits` for negative) and keeps the
+     lowest index on ties, so the result matches the Phase 1 CPU argmax exactly
+     on every logits vector.
 
-Persistent VRAM: `169` Q8_0 weights + `121` F32 vectors (~556 MB repacked)
-plus activations, KV cache, scratch, 20 params/cos/sin sets and identity
-matrices (~1 MB). `token_embd.weight` is not uploaded: its row is dequantized
-on CPU per token, matching `helios-infer`'s embedding lookup.
+### Why `load_ms` is not 500–700 ms
 
-### Decode implementation and per-token cost
+`repack_strided` is a pure byte copy: it cannot convert the GGUF f16 Q8_0
+scale into the f32 scale word that the fixed shaders read. The remaining
+`15,436,288` blocks (excluding `token_embd`) each need one scale conversion and
+one `write_u32_le`, plus the native quant copy. Micro-measurements on
+`output.weight` (`4,254,208` blocks):
 
-`record_forward` records one command buffer per logical position `0..19`.
-Each position has its own 8-byte `params` buffer (`[0]=page=pos`, `[1]=pos`)
-and its own pre-uploaded RoPE `cos`/`sin` buffers. `cmd_submit_wait` executes
-the recorded command and the first prompt position (`pos=0`) is submitted a
-second time (`cmd_replay_ok: true`) to demonstrate replayability.
+| Step | `output.weight` | Extrapolated 169 Q8 tensors |
+|---|---:|---:|
+| `repack_strided` quant copy (32 B, 34→36) | 140 ms | ~510 ms |
+| `repack_strided` scale gather (2 B, 34→2) | 10 ms | ~40 ms |
+| Inline f16→f32 pair conversion + `write_u32_le` | 170 ms | ~620 ms |
+| GPU `buffer_upload_bytes` + temp alloc/free | ~250 ms | ~600 ms |
+| Shader pipeline load (6 SPIR-V modules) + parse | ~310 ms | ~310 ms |
 
-Because Helios `v4.15.0` has no GPU buffer update/copy rule, the per-token
-`x` input is copied into the persistent `x_buf` by a 1-dispatch update command
-using an exact Q8_0 identity matrix (`q8_0_matvec` with scale `1.0` and one
-`+1` quant per row; verified bit-exact on normal f32 values). The update
-command is submitted, then the pre-recorded forward command is submitted.
+The `write_u32_le` per scale and the quant repack are the hard floor with the
+current `std::bytes` primitives (`BYTES-004` exposes no bulk f16→f32 or strided
+write). Reaching `~500–700 ms` would require either a device-layout shader that
+reads f16 scales (outside the closed `hl/` allowlist: `shaders/*` is read-only)
+or a native bulk scale-conversion/repack-with-convert rule.
 
-Profiling a decode token (temporary `time`-effect copy outside the repo, not
-part of the shipped runner):
+### Remaining gaps / frictions
 
-| Step | Time |
-|---|---:|
-| upload/dequant token embedding `x` | 0.23 ms |
-| record 1-dispatch update command | 0.34 ms |
-| submit update command | 0.06 ms |
-| submit pre-recorded forward command (122 dispatches) | 2.73 ms |
-| `buffer_download_bytes` of 151,936 logits (607,744 B) | 6–13 ms |
-| `argmax_logits` over 151,936 logits (`read_u32_le`) | 2.40 ms |
-| free update cmd + `x` buffer | 0.48 ms |
-
-Warm forward GPU execution (~2.7 ms/token) matches the Rust engine; the gap
-to `366.8 tok/s` is dominated by logits readback (`buffer_download_bytes`),
-CPU argmax, and the per-token input upload/update path.
-
-## Concrete Helios `v4.15.0` gaps / frictions found
-
-1. **No `std::bytes::write_u32_le` (or byte-range copy/memcpy) rule.**
-   Only `read_u32_le`, `read_f16`, `read_f32`, `write_f32`, `get`, `set`
-   exist. Push constants are packed with four `set` calls (`hl/push.hl`).
-   Q8_0 repack (`15,436,288` blocks excluding `token_embd`) converts each
-   34-byte GGUF block (f16 scale + 32 i8) into the
-   shaders' 36-byte device block (f32 scale + 32 i8) using 34 `get`/`set`
-   calls per block; this is ~5–7 s of `load_ms`. A word-write variant via
-   `read_u32_le` + `write_f32` (with NaN fallback) measured *slower* on this
-   toolchain (0.90 s vs 0.79 s per 2M blocks), so byte-wise copying is kept.
-   `std::bytes::new` is also capped at `256 MiB` and `0..=268435456` per
-   buffer; per-tensor repacking is required (largest tensor
-   `output.weight`: `153,151,488` B).
-2. **No GPU buffer update/copy rule and no dynamic offset in `cmd_dispatch`.**
-   `buffer_upload_bytes` always allocates a new handle, and command-buffer
-   descriptor sets are cached by `(shader, buffer-list)`; a re-recorded
-   122-dispatch forward per token measured only ~45 tok/s. The workaround
-   uses an exact Q8_0 identity matvec to copy `x` into a persistent buffer.
-   However, the Vulkan pipeline flushes subnormal f32 values to zero: an
-   identity matvec over raw u32 bit patterns `17`/`19` (subnormal f32) returned
-   `0`/`0` in a GPU probe. Token `params` therefore cannot be
-   copied by a float shader; the runner pre-creates 20 per-position params
-   buffers and 20 position-specific command buffers instead.
-3. **Logits readback is slow (`buffer_download_bytes`).**
-   There is no GPU argmax rule and no host-cached staging readback control.
-   Persistent buffers prefer host-visible **device-local** memory for
-   non-`output` allocations (`VK_MEMORY_PROPERTY_HOST_COHERENT_BIT` only);
-   `buffer_download_bytes` maps that memory directly. Measured: 10 downloads
-   of `607,744` B took `60 ms` (~6 ms each; first measured call in the runner
-   12.9 ms). Reading logits with `read_f32` cost ~110 ms per 16 argmaxes;
-   `read_u32_le` with an IEEE-754 order key costs ~40 ms. No crash, but
-   readback + CPU argmax dominate decode throughput.
-4. **No bytes→Text conversion; GPT-2 decode limited to common escapes.**
-   GGUF keys/names/token strings are materialized with
-   `std::filesystem::read_bytes_range(path, offset, len)` (fs effect).
-   `std::text` has no `from_bytes`; token decode handles the GPT-2 whitespace
-   escapes (`Ġ`→space, `Ċ`→newline, `ĉ`→tab, `č`→CR), sufficient for the
-   English greedy output; non-ASCII byte-level reconstruction would need
-   either a bytes→Text primitive or a temporary-file round-trip.
-5. **Timing effect vs strict signature.**
-   `std::datetime::monotonic_ns` requires the `time` effect, which the Phase 1
-   signature (`with sys, fs`) forbids. The shipped runner uses
-   `std::sysmon::uptime` (fs effect, 10 ms `/proc/uptime` resolution) for
-   phase timings; external `date +%s%N` gives the accurate total wall time.
-   Sub-millisecond phase breakdowns above came from a temporary copy with
-   `time` added, never from the shipped file.
-6. **Native `helios check`/`build` writes a project module cache.**
-   Importing local modules creates `hl/.helios/cache/modules/*.hlm`; these
-   untracked artifacts were removed before the final `git status` check.
+- `std::bytes::write_u32_le` is per value; there is no bulk `write`/`copy` with
+  a 2→4-byte conversion, so scale conversion is one runtime call per block.
+- The shaders require f32 block scales (36-byte blocks) while GGUF stores f16
+  scales (34-byte blocks); `repack_strided` handles only the stride change.
+- `std::gpu::buffer_write_bytes` is coherent for the persistent host-visible
+  buffers used here; the only ordering hazard found was temporal, not memory:
+  replaying the forward command requires re-seeding `x_buf` because the forward
+  pass writes its final hidden state into `x_buf` (handled in `run_token`).
+- Native `helios check`/`build` writes a project module cache under
+  `hl/.helios/cache/modules/`; removed before the final `git status`.
 
 ## Scope notes
 
 - No changes to `src/*`, `shaders/*`, `Cargo.toml`, `Cargo.lock`,
   `sourcelang`, or `light-reasoning`.
-- Prompt token IDs are the verified Phase 1 exact IDs; full `.hl` BPE encode
-  is deferred to Phase 2 per spec.
-- All GPU/bytes `Result` variants are matched or propagated; invalid path,
-  bad magic, truncated header, out-of-bounds metadata key and out-of-range
-  token id were exercised and return explicit `Error` strings with no panic.
+- `hl/argmax.spv` is compiled from `hl/argmax.comp` with
+  `glslangValidator -V --target-env vulkan1.0` and passes
+  `spirv-val --target-env vulkan1.0`.
+- Prompt token IDs are the verified Phase 1 exact IDs (full `.hl` BPE encode
+  remains out of scope). All `Result` variants are propagated; failures return
+  explicit `Error` strings with no panic.

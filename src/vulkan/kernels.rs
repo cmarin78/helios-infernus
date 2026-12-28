@@ -2201,15 +2201,21 @@ fn grid_for_matmul(
 impl GpuBackend {
     /// Build the Vulkan backend for up to `gpu_layers` transformer layers.
     ///
-    /// Fails closed with [`InferError::VramBudgetExceeded`] when the requested
-    /// weights, KV cache and activation buffers exceed `vram_budget_bytes`
-    /// (or the device-local memory reported by the driver).
+    /// `device_selector` picks a physical device by index or case-insensitive
+    /// name substring (`None` resolves the `HELIOS_GPU_DEVICE` environment
+    /// variable or the default discrete GPU). Fails closed with
+    /// [`InferError::VramBudgetExceeded`] when the requested weights, KV cache
+    /// and activation buffers exceed `vram_budget_bytes` (or the device-local
+    /// memory reported by the driver), and with [`InferError::Vulkan`] when
+    /// the selector matches no usable device.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: &Model,
         bytes: &[u8],
         capacity: usize,
         gpu_layers: usize,
         vram_budget_bytes: u64,
+        device_selector: Option<&str>,
     ) -> Result<Self, InferError> {
         let config = model.config.clone();
         if capacity == 0 || config.kv_dim == 0 || config.n_layers == 0 {
@@ -2234,7 +2240,7 @@ impl GpuBackend {
                     .to_string(),
             ));
         }
-        let ctx = VulkanContext::open(None, STAGING_BYTES)?;
+        let ctx = VulkanContext::open(device_selector, STAGING_BYTES)?;
         let output_on_gpu = layers == config.n_layers
             && matches!(
                 model.output.ty,

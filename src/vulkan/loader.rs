@@ -1239,3 +1239,84 @@ pub fn probe_devices() -> Result<Vec<DeviceInfo>, InferError> {
     let devices = physical_devices(api, instance.raw)?;
     Ok(devices.into_iter().map(|device| device.info).collect())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_device(index: usize, name: &str, device_type: u32, is_software: bool) -> RawDevice {
+        RawDevice {
+            handle: ptr::null_mut(),
+            info: DeviceInfo {
+                index,
+                name: name.to_string(),
+                vendor_id: if name.contains("NVIDIA") {
+                    0x10de
+                } else {
+                    0x1002
+                },
+                device_id: 0,
+                device_type,
+                api_version: 0,
+                is_software,
+                compute_queue_family: Some(0),
+                total_device_local_bytes: 1024,
+            },
+            memory_types: vec![0],
+        }
+    }
+
+    fn pair() -> Vec<RawDevice> {
+        vec![
+            fake_device(0, "NVIDIA GeForce RTX 4060 Ti", 2, false),
+            fake_device(1, "AMD Radeon RX 6700 XT (RADV NAVI22)", 2, false),
+        ]
+    }
+
+    #[test]
+    fn device_selector_resolves_index_and_substring() {
+        let devices = pair();
+        assert_eq!(choose_device(&devices, Some("0")).expect("index 0"), 0);
+        assert_eq!(choose_device(&devices, Some("1")).expect("index 1"), 1);
+        assert_eq!(
+            choose_device(&devices, Some("radeon")).expect("substring"),
+            1
+        );
+        assert_eq!(
+            choose_device(&devices, Some("4060")).expect("name number"),
+            0
+        );
+        assert_eq!(choose_device(&devices, None).expect("default"), 0);
+    }
+
+    #[test]
+    fn device_selector_fails_closed_on_unknown_or_out_of_range() {
+        let devices = pair();
+        for selector in ["2", "99", "missing-gpu"] {
+            assert!(
+                matches!(
+                    choose_device(&devices, Some(selector)),
+                    Err(InferError::Vulkan(_))
+                ),
+                "selector {selector:?} must fail closed"
+            );
+        }
+        assert!(matches!(
+            choose_device(&[], Some("0")),
+            Err(InferError::Vulkan(_))
+        ));
+    }
+
+    #[test]
+    fn software_only_devices_need_an_explicit_selector() {
+        let devices = vec![fake_device(0, "llvmpipe", 4, true)];
+        assert!(matches!(
+            choose_device(&devices, None),
+            Err(InferError::Vulkan(_))
+        ));
+        assert_eq!(
+            choose_device(&devices, Some("llvmpipe")).expect("explicit software"),
+            0
+        );
+    }
+}

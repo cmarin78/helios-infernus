@@ -90,7 +90,7 @@ struct Runtime {
 }
 
 /// Options controlling the bounded KV arena, prefix cache and compute backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineOptions {
     /// Token capacity of the pre-allocated KV arena (`1..=32768`).
     pub ctx_limit: usize,
@@ -102,6 +102,10 @@ pub struct EngineOptions {
     pub gpu_layers: GpuLayers,
     /// Soft VRAM budget enforced by the Vulkan backend.
     pub vram_budget_bytes: u64,
+    /// Optional Vulkan physical-device selector (numeric index or
+    /// case-insensitive name substring). When set, backend failures never
+    /// fall back to CPU.
+    pub gpu_device: Option<String>,
 }
 
 impl Default for EngineOptions {
@@ -112,6 +116,7 @@ impl Default for EngineOptions {
             device: DeviceMode::Cpu,
             gpu_layers: GpuLayers::Auto,
             vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+            gpu_device: None,
         }
     }
 }
@@ -144,9 +149,19 @@ impl Engine {
         let arena = KvArena::new(&model.config, options.ctx_limit, options.kv_quant)?;
         let prefix = PrefixCache::new(arena.capacity(), arena.total_bytes(), arena.page_bytes())?;
         let scratch = ForwardScratch::new(&model.config, arena.capacity())?;
+        if options.gpu_device.is_some() && options.device == DeviceMode::Cpu {
+            return Err(InferError::InvalidArgument(
+                "gpu device selector requires --device vulkan or auto".to_string(),
+            ));
+        }
         let mut backend_note = None;
         if options.device != DeviceMode::Cpu {
             let layers = options.gpu_layers.resolve(model.config.n_layers);
+            if layers == 0 && options.gpu_device.is_some() {
+                return Err(InferError::InvalidArgument(
+                    "gpu device selector requires at least one offloaded layer".to_string(),
+                ));
+            }
             if layers > 0 {
                 match vulkan::GpuBackend::new(
                     &model,
@@ -154,11 +169,13 @@ impl Engine {
                     arena.capacity(),
                     layers,
                     options.vram_budget_bytes,
+                    options.gpu_device.as_deref(),
                 ) {
                     Ok(gpu) => model.attach_gpu(gpu),
                     Err(error) => {
                         if matches!(&error, InferError::VramBudgetExceeded { .. })
                             || options.device == DeviceMode::Vulkan
+                            || options.gpu_device.is_some()
                         {
                             return Err(error);
                         }
@@ -779,7 +796,8 @@ mod tests {
                 kv_quant: quant,
                 ..EngineOptions::default()
             };
-            let cached = Engine::open_with_options(REAL_MODEL, options).expect("open cached");
+            let cached =
+                Engine::open_with_options(REAL_MODEL, options.clone()).expect("open cached");
             let pinned = cached.pin_prefix(prefix).expect("pin prefix");
             if quant == KvQuant::F32 {
                 let fixture_prefix = include_str!("../benches/prompts/fixed_prefix.txt");
@@ -802,7 +820,8 @@ mod tests {
                 pinned
             );
             for (tail_index, tail) in tails.iter().enumerate() {
-                let cold = Engine::open_with_options(REAL_MODEL, options).expect("open cold");
+                let cold =
+                    Engine::open_with_options(REAL_MODEL, options.clone()).expect("open cold");
                 let prompt = format!("{prefix}{tail}");
                 let prompt_ids = cold.tokenize(&prompt).expect("tokenize prompt");
                 assert!(prompt_ids.len() < ctx_limit);
@@ -1135,7 +1154,8 @@ mod tests {
             device: DeviceMode::Cpu,
             ..EngineOptions::default()
         };
-        let cpu = Engine::open_with_options(REAL_MODEL, options).expect("open CPU reference");
+        let cpu =
+            Engine::open_with_options(REAL_MODEL, options.clone()).expect("open CPU reference");
         let gpu = Engine::open_with_options(
             REAL_MODEL,
             EngineOptions {
@@ -1274,6 +1294,7 @@ mod tests {
                     device,
                     gpu_layers: GpuLayers::Auto,
                     vram_budget_bytes: 1024 * 1024,
+                    gpu_device: None,
                 },
             );
             match result {

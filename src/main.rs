@@ -36,7 +36,8 @@ fn run() -> Result<(), InferError> {
     let Some(command) = args.first().map(String::as_str) else {
         print_usage();
         return Err(InferError::InvalidArgument(
-            "missing subcommand (expected serve, stdio, info, tokenize, generate or bench)"
+            "missing subcommand (expected serve, stdio, info, tokenize, generate, bench \
+             or devices)"
                 .to_string(),
         ));
     };
@@ -48,6 +49,7 @@ fn run() -> Result<(), InferError> {
         "tokenize" => cmd_tokenize(rest),
         "generate" => cmd_generate(rest),
         "bench" => cmd_bench(rest),
+        "devices" => cmd_devices(rest),
         "bench-ternary" => cmd_bench_ternary(rest),
         "help" | "--help" | "-h" => {
             print_usage();
@@ -55,7 +57,7 @@ fn run() -> Result<(), InferError> {
         }
         other => Err(InferError::InvalidArgument(format!(
             "unknown subcommand `{other}` (expected serve, stdio, info, tokenize, generate, \
-             bench or bench-ternary)"
+             bench, devices or bench-ternary)"
         ))),
     }
 }
@@ -67,23 +69,27 @@ fn print_usage() {
 USAGE:
   helios-infer serve <model.gguf> [--host <addr>] [--port <n>] [--prefix-file <path>]
       [--ctx-limit <n>] [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto]
-      [--gpu-layers <n|auto>] [--draft-model <draft.gguf>] [--draft-k <n>]
-      [--draft-device cpu|vulkan|auto]
+      [--gpu-layers <n|auto>] [--gpu-device <idx|substring>]
+      [--draft-model <draft.gguf>] [--draft-k <n>] [--draft-device cpu|vulkan|auto]
+      [--draft-gpu <idx|substring>]
   helios-infer stdio <model.gguf> [--prefix-file <path>] [--ctx-limit <n>]
       [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
-      [--draft-model <draft.gguf>] [--draft-k <n>] [--draft-device cpu|vulkan|auto]
+      [--gpu-device <idx|substring>] [--draft-model <draft.gguf>] [--draft-k <n>]
+      [--draft-device cpu|vulkan|auto] [--draft-gpu <idx|substring>]
   helios-infer info <model.gguf>
   helios-infer tokenize <model.gguf> [--prompt <text> | <text>...]
   helios-infer generate <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>]
       [--prefix-file <path>] [--ctx-limit <n>] [--kv-quant q8_0|f16|f32]
-      [--device cpu|vulkan|auto] [--gpu-layers <n|auto>] [--cache-stats]
-      [--draft-model <draft.gguf>] [--draft-k <n>] [--draft-device cpu|vulkan|auto]
-      [--spec-stats]
+      [--device cpu|vulkan|auto] [--gpu-layers <n|auto>] [--gpu-device <idx|substring>]
+      [--cache-stats] [--draft-model <draft.gguf>] [--draft-k <n>]
+      [--draft-device cpu|vulkan|auto] [--draft-gpu <idx|substring>] [--spec-stats]
   helios-infer bench <model.gguf> [--prompt <text>]... [--max-tokens <n>] [--temp <f>]
       [--seed <n>] [--runs <n>] [--prefix-file <path>] [--ctx-limit <n>]
       [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
-      [--cache-stats] [--draft-model <draft.gguf>] [--draft-k <n>]
-      [--draft-device cpu|vulkan|auto] [--spec-stats]
+      [--gpu-device <idx|substring>] [--cache-stats] [--draft-model <draft.gguf>]
+      [--draft-k <n>] [--draft-device cpu|vulkan|auto] [--draft-gpu <idx|substring>]
+      [--spec-stats]
+  helios-infer devices
   helios-infer bench-ternary [--runs <n>]
 
 bench-ternary runs the isolated 1.58-bit ternary prototype microbenchmark
@@ -100,6 +106,12 @@ DEFAULTS:
   --device vulkan forces the dlopen Vulkan backend (fails if unavailable);
   --device auto falls back to CPU when Vulkan is unavailable.
   --gpu-layers auto offloads all layers; <N> offloads the first N layers.
+  --gpu-device selects a Vulkan physical device for the main engine by index
+  or case-insensitive name substring (fails closed on unknown/invalid device).
+  --draft-gpu selects a Vulkan physical device for the draft engine; the
+  default stays the main device (independent Vulkan contexts per engine).
+  devices lists every Vulkan physical device (index, name, type, vendor and
+  device-local VRAM) without loading a model.
 
 SPECULATIVE DECODING:
   --draft-model pairs a small draft model with the main target model.
@@ -133,6 +145,8 @@ struct Options {
     kv_quant: Option<KvQuant>,
     device: Option<DeviceMode>,
     draft_device: Option<DeviceMode>,
+    gpu_device: Option<String>,
+    draft_gpu: Option<String>,
     gpu_layers: Option<GpuLayers>,
     cache_stats: bool,
     draft_model: Option<String>,
@@ -211,6 +225,26 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
             "--draft-device" => {
                 let raw = flag_value(args, &mut index, arg)?;
                 options.draft_device = Some(DeviceMode::parse(raw)?);
+            }
+            "--gpu-device" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                let selector = raw.trim();
+                if selector.is_empty() {
+                    return Err(InferError::InvalidArgument(
+                        "--gpu-device must not be empty".to_string(),
+                    ));
+                }
+                options.gpu_device = Some(selector.to_string());
+            }
+            "--draft-gpu" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                let selector = raw.trim();
+                if selector.is_empty() {
+                    return Err(InferError::InvalidArgument(
+                        "--draft-gpu must not be empty".to_string(),
+                    ));
+                }
+                options.draft_gpu = Some(selector.to_string());
             }
             "--gpu-layers" => {
                 let raw = flag_value(args, &mut index, arg)?;
@@ -316,6 +350,24 @@ fn read_prefix_file(options: &Options) -> Result<Option<String>, InferError> {
     }
 }
 
+fn main_device_mode(options: &Options) -> DeviceMode {
+    if options.gpu_device.is_some() {
+        DeviceMode::Vulkan
+    } else {
+        options.device.unwrap_or_default()
+    }
+}
+
+fn draft_device_mode(options: &Options) -> DeviceMode {
+    if options.draft_gpu.is_some() {
+        DeviceMode::Vulkan
+    } else {
+        options
+            .draft_device
+            .unwrap_or_else(|| main_device_mode(options))
+    }
+}
+
 fn open_engine(
     model: &str,
     options: &Options,
@@ -324,9 +376,10 @@ fn open_engine(
     let engine_options = EngineOptions {
         ctx_limit: options.ctx_limit.unwrap_or(DEFAULT_CTX_LIMIT),
         kv_quant: options.kv_quant.unwrap_or_default(),
-        device: options.device.unwrap_or_default(),
+        device: main_device_mode(options),
         gpu_layers: options.gpu_layers.unwrap_or_default(),
         vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+        gpu_device: options.gpu_device.clone(),
     };
     let engine = Engine::open_with_options(model, engine_options)?;
     let pinned = match prefix_text {
@@ -341,14 +394,19 @@ fn open_draft_engine(
     options: &Options,
     prefix_text: Option<&str>,
 ) -> Result<(Engine, Option<usize>), InferError> {
+    let device = draft_device_mode(options);
+    let gpu_device = match (&options.draft_gpu, device) {
+        (Some(selector), _) => Some(selector.clone()),
+        (None, DeviceMode::Cpu) => None,
+        (None, _) => options.gpu_device.clone(),
+    };
     let engine_options = EngineOptions {
         ctx_limit: options.ctx_limit.unwrap_or(DEFAULT_CTX_LIMIT),
         kv_quant: options.kv_quant.unwrap_or_default(),
-        device: options
-            .draft_device
-            .unwrap_or_else(|| options.device.unwrap_or_default()),
+        device,
         gpu_layers: options.gpu_layers.unwrap_or_default(),
         vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
+        gpu_device,
     };
     let engine = Engine::open_with_options(model, engine_options)?;
     let pinned = match prefix_text {
@@ -367,6 +425,21 @@ fn validate_spec_flags(options: &Options) -> Result<(), InferError> {
     if options.draft_device.is_some() && options.draft_model.is_none() {
         return Err(InferError::InvalidArgument(
             "--draft-device requires --draft-model".to_string(),
+        ));
+    }
+    if options.draft_gpu.is_some() && options.draft_model.is_none() {
+        return Err(InferError::InvalidArgument(
+            "--draft-gpu requires --draft-model".to_string(),
+        ));
+    }
+    if options.gpu_device.is_some() && options.device == Some(DeviceMode::Cpu) {
+        return Err(InferError::InvalidArgument(
+            "--gpu-device conflicts with --device cpu".to_string(),
+        ));
+    }
+    if options.draft_gpu.is_some() && options.draft_device == Some(DeviceMode::Cpu) {
+        return Err(InferError::InvalidArgument(
+            "--draft-gpu conflicts with --draft-device cpu".to_string(),
         ));
     }
     if options.spec_stats && options.draft_model.is_none() {
@@ -410,6 +483,37 @@ fn format_cache_stats(engine: &Engine, stats: &CacheStats) -> String {
         stats.resident_pages,
         stats.free_pages,
     )
+}
+
+fn cmd_devices(args: &[String]) -> Result<(), InferError> {
+    if !args.is_empty() {
+        return Err(InferError::InvalidArgument(
+            "devices takes no arguments".to_string(),
+        ));
+    }
+    let devices = helios_infer::vulkan::probe_devices()?;
+    println!("devices: {}", devices.len());
+    for device in &devices {
+        println!("device {}:", device.index);
+        println!("  name: {}", device.name);
+        println!("  type: {}", device.device_type_name());
+        println!("  vendor_id: 0x{:04x}", device.vendor_id);
+        println!("  device_id: 0x{:04x}", device.device_id);
+        println!(
+            "  compute_queue_family: {}",
+            device
+                .compute_queue_family
+                .map(|family| family.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        );
+        println!("  software: {}", device.is_software);
+        println!(
+            "  vram_total_mib: {}",
+            device.total_device_local_bytes / (1024 * 1024)
+        );
+        println!("  vram_total_bytes: {}", device.total_device_local_bytes);
+    }
+    Ok(())
 }
 
 fn cmd_info(args: &[String]) -> Result<(), InferError> {
@@ -464,6 +568,8 @@ fn cmd_tokenize(args: &[String]) -> Result<(), InferError> {
         || options.kv_quant.is_some()
         || options.device.is_some()
         || options.draft_device.is_some()
+        || options.gpu_device.is_some()
+        || options.draft_gpu.is_some()
         || options.gpu_layers.is_some()
         || options.cache_stats
         || options.draft_model.is_some()
@@ -680,6 +786,27 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     if let Some(draft_model) = &options.draft_model {
         println!("draft_model: {draft_model}");
         println!("draft_load_ms: {draft_load_ms:.3}");
+    }
+    if let Some((draft_engine, _)) = &draft {
+        if draft_engine.model().gpu_layers() > 0 {
+            println!("draft_device: vulkan");
+            if let Some(name) = draft_engine.model().gpu_device_name() {
+                println!("draft_gpu_device: {name}");
+            }
+            println!(
+                "draft_gpu_layers: {}/{}",
+                draft_engine.model().gpu_layers(),
+                draft_engine.config().n_layers
+            );
+            if let Some(bytes) = draft_engine.model().gpu_allocated_bytes() {
+                println!("draft_vram_allocated_bytes: {bytes}");
+            }
+            if let Some(budget) = draft_engine.model().gpu_budget_bytes() {
+                println!("draft_vram_budget_bytes: {budget}");
+            }
+        } else {
+            println!("draft_device: cpu");
+        }
     }
     let gpu_layers = engine.model().gpu_layers();
     if gpu_layers > 0 {

@@ -1,0 +1,103 @@
+// Fused RMSNorm + SwiGLU FFN for one token (Q8_0 gate/up weights).
+// Same structure and bit-exact arithmetic as `q4_k_ffn.comp`: one workgroup of
+// 256 threads computes inv_rms once, then each of the 8 warps computes one
+// gate row and the matching up row using the `q8_0_matvec` lane mapping.
+//
+// Bindings:
+//   0 gate weights (36-byte blocks: f32 scale + 32 quants), 1 x, 2 out,
+//   3 up weights, 4 gamma.
+// Push constants: rows, cols, eps (f32), pad.
+//
+// The embedded `q8_0_ffn.spv` is the compiled SPIR-V equivalent of this shader
+// (compiled with `glslangValidator -V --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer GateWeights { uint words_g[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 3) readonly buffer UpWeights { uint words_u[]; };
+layout(std430, binding = 4) readonly buffer Gamma { vec4 gamma4[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    float eps;
+    uint pad;
+} p;
+
+shared float partial[512];
+
+vec4 decode_q8(uint qw, float d) {
+    return vec4(
+        float(int((qw & 0xffu) ^ 128u) - 128),
+        float(int(((qw >> 8u) & 0xffu) ^ 128u) - 128),
+        float(int(((qw >> 16u) & 0xffu) ^ 128u) - 128),
+        float(int((qw >> 24u) ^ 128u) - 128)
+    ) * d;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint n4 = p.cols >> 2u;
+    float sum = 0.0;
+    for (uint i = lid; i < n4; i += 256u) {
+        vec4 v = x4[i];
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    partial[lid] = sum;
+    barrier();
+    if (lid < 32u) {
+        uint base = lid * 8u;
+        partial[256u + lid] = partial[base] + partial[base + 1u]
+            + partial[base + 2u] + partial[base + 3u] + partial[base + 4u]
+            + partial[base + 5u] + partial[base + 6u] + partial[base + 7u];
+    }
+    barrier();
+    float total = 0.0;
+    for (uint k = 0u; k < 32u; ++k) {
+        total += partial[256u + k];
+    }
+    float inv = 1.0 / sqrt(total / float(p.cols) + p.eps);
+    barrier();
+
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    bool keep = row < p.rows;
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    uint blocks = p.cols >> 5u;
+    uint sub = lane >> 3u;
+    uint w = lane & 7u;
+    uint row_stride = blocks * 9u;
+    uint row_base = row * row_stride;
+    for (uint b = sub; b < blocks; b += 4u) {
+        uint xidx = b * 8u + w;
+        vec4 xraw = x4[xidx];
+        vec4 xnorm = (xraw * inv) * gamma4[xidx];
+        if (keep) {
+            uint base = row_base + b * 9u;
+            acc_g += dot(decode_q8(words_g[base + 1u + w], uintBitsToFloat(words_g[base])), xnorm);
+            acc_u += dot(decode_q8(words_u[base + 1u + w], uintBitsToFloat(words_u[base])), xnorm);
+        }
+    }
+    partial[lid * 2u] = acc_g;
+    partial[lid * 2u + 1u] = acc_u;
+    barrier();
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            partial[lid * 2u] += partial[(lid + off) * 2u];
+            partial[lid * 2u + 1u] += partial[(lid + off) * 2u + 1u];
+        }
+        barrier();
+    }
+    if (lane == 0u && keep) {
+        float gv = partial[lid * 2u];
+        float uv = partial[lid * 2u + 1u];
+        float silu = gv / (1.0 + exp(-gv));
+        outv[row] = silu * uv;
+    }
+}

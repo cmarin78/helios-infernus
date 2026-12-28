@@ -1032,6 +1032,7 @@ mod tests {
             .expect("GPU generate");
         assert_eq!(gpu_result.tokens, cpu_result.tokens);
         assert_eq!(gpu_result.text, cpu_result.text);
+        assert_eq!(gpu_engine.model().gpu_last_compute_barriers(), Some(122));
 
         let partial_engine = Engine::open_with_options(
             REAL_MODEL,

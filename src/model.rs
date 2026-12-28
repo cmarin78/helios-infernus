@@ -676,6 +676,14 @@ impl Model {
         self.gpu.borrow().as_ref().map(GpuBackend::budget_bytes)
     }
 
+    /// Compute barriers recorded by the most recent GPU forward pass.
+    pub fn gpu_last_compute_barriers(&self) -> Option<u64> {
+        self.gpu
+            .borrow()
+            .as_ref()
+            .map(GpuBackend::last_compute_barriers)
+    }
+
     /// Whether the attached GPU backend can run fully-offloaded batched
     /// forward passes (all layers + output projection on the device).
     pub(crate) fn gpu_batch_capable(&self) -> bool {

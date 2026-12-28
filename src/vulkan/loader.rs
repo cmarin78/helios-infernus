@@ -167,6 +167,21 @@ pub(crate) struct VkShaderModuleCreateInfo {
 }
 
 #[repr(C)]
+pub(crate) struct VkSpecializationMapEntry {
+    pub constant_id: u32,
+    pub offset: u32,
+    pub size: usize,
+}
+
+#[repr(C)]
+pub(crate) struct VkSpecializationInfo {
+    pub map_entry_count: u32,
+    pub p_map_entries: *const VkSpecializationMapEntry,
+    pub data_size: usize,
+    pub p_data: *const c_void,
+}
+
+#[repr(C)]
 pub(crate) struct VkDescriptorSetLayoutBinding {
     pub binding: u32,
     pub descriptor_type: u32,

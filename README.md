@@ -1,9 +1,7 @@
 <div align="center">
-  <img src="assets/logo.svg" alt="helios-infer logo" width="140" />
+  <img src="assets/banner.svg" alt="Helios Infer — 976 KiB Pure-Helios LLM Engine" width="100%" />
 
-  <h1>helios-infer</h1>
-
-  <p><strong>A 976 KiB, pure-Helios (<code>.hl</code>) + Vulkan SPIR-V local LLM inference engine.</strong></p>
+  <p><strong>Part of the <a href="https://github.com/cmarin78/helios-lang">Helios Ecosystem</a> · Pure Helios (<code>.hl</code>) + Vulkan SPIR-V local LLM inference.</strong></p>
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />

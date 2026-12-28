@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="Helios Infer — Pure-Helios Vulkan LLM Inference Engine">
+  <defs>
+    <radialGradient id="bannerBg" cx="28%" cy="50%" r="75%">
+      <stop offset="0%" stop-color="#131B25"/>
+      <stop offset="55%" stop-color="#0D1219"/>
+      <stop offset="100%" stop-color="#090D12"/>
+    </radialGradient>
+    <radialGradient id="sunHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#E7B75C" stop-opacity="0.20"/>
+      <stop offset="60%" stop-color="#B8822E" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0B1016" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="goldText" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8DC88"/>
+      <stop offset="48%" stop-color="#D9A34A"/>
+      <stop offset="100%" stop-color="#9A6820"/>
+    </linearGradient>
+    <linearGradient id="goldRay" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBE094"/>
+      <stop offset="55%" stop-color="#D29D48"/>
+      <stop offset="100%" stop-color="#8A5C1C"/>
+    </linearGradient>
+    <linearGradient id="goldRay2" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F2CC6E"/>
+      <stop offset="100%" stop-color="#8A5C1C"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1280" height="340" fill="url(#bannerBg)"/>
+  <circle cx="290" cy="170" r="190" fill="url(#sunHalo)"/>
+
+  <!-- Official Helios Sun Emblem (with subtle infer spark inside) -->
+  <g transform="translate(290 170) scale(1.06)">
+    <g fill="url(#goldRay)" stroke="#5A3A10" stroke-width="0.9" stroke-linejoin="round">
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(0)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(45)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(90)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(135)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(180)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(225)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(270)"/>
+      <path d="M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z" transform="rotate(315)"/>
+    </g>
+    <g fill="url(#goldRay2)" stroke="#5A3A10" stroke-width="0.8" stroke-linejoin="round">
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(22.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(67.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(112.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(157.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(202.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(247.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(292.5)"/>
+      <path d="M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z" transform="rotate(337.5)"/>
+    </g>
+    <circle r="48" fill="none" stroke="url(#goldRay)" stroke-width="11"/>
+    <circle r="42.5" fill="#0B1016" stroke="#5A3A10" stroke-width="1.2"/>
+    <circle r="53.5" fill="none" stroke="#F6D379" stroke-opacity="0.32" stroke-width="1"/>
+    <polygon points="0,-21 6,-6 21,0 6,6 0,21 -6,6 -21,0 -6,-6" fill="url(#goldRay)" opacity="0.9"/>
+    <circle r="4.5" fill="#0B1016"/>
+  </g>
+
+  <!-- Wordmark matching HELIOS hero -->
+  <text x="458" y="192"
+        font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="112" font-weight="800" letter-spacing="6"
+        fill="url(#goldText)">HELIOS</text>
+  <text x="915" y="192"
+        font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="54" font-weight="600" letter-spacing="4"
+        fill="#E7C878" opacity="0.92">INFER</text>
+  <text x="462" y="238"
+        font-family="Inter, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"
+        font-size="23" font-weight="400" letter-spacing="0.6"
+        fill="#9AA4B2">976 KiB Pure-Helios LLM Engine &#183; Vulkan SPIR-V &#183; Zero C / CUDA Deps</text>
+</svg>

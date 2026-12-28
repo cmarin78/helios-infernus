@@ -1,17 +1,25 @@
 // Q4_K quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
 //
-// Weight layout uploaded to the device: raw GGUF Q4_K super-blocks (144 bytes /
-// 36 u32 words per 256-element block): f16 d, f16 dmin, 12 scale bytes, 128 qs bytes.
+// Weight layout uploaded to the device: GGUF Q4_K super-blocks repacked to a
+// sector-aligned 160 bytes / 40 u32 words per 256-element block:
+//   words  0..31 : qs (the 128-byte 4-bit quant payload)
+//   word  32     : f16 super-block scale d (low half) and dmin (high half)
+//   word  33..36 : four sub-block scale words, group `g` holds
+//                  [sc(2g), sc(2g+1), m(2g), m(2g+1)] as four bytes (6-bit values)
+//   words 37..39 : padding to a 32-byte sector
+// The 6-bit scales/mins are unpacked once on upload, so the shader decodes them
+// with four byte extracts instead of a branchy 6-bit bitfield decode, and the
+// 128-byte qs warp load is 32-byte aligned.
 //
-// Thread mapping (tuned for coalesced bandwidth): one 256-invocation workgroup
-// computes 8 rows, one 32-lane warp per row. All 32 lanes cooperate on the same
-// 256-element block: lane `g = lane >> 3` selects the 64-element group (0..3)
-// and `w = lane & 7` the 4-byte qs word inside the group. A single coalesced
-// 32-word load reads the block's whole 128-byte qs payload; the block's 12
-// scale bytes and d/dmin are loaded once per block. Each lane dequantizes its
-// 8 weights (`w = d*sc*q - dmin*min`) once and reuses them, then accumulates
-// `vec4` activation dots. The 32 lane partials are reduced with a
-// shared-memory tree (no subgroup ops).
+// Thread mapping: one 256-invocation workgroup computes 8 rows, one 32-lane
+// warp per row. All 32 lanes cooperate on the same 256-element block: lane
+// `g = lane >> 3` selects the 64-element group (0..3) and `w = lane & 7` the
+// 4-byte qs word inside the group. Each lane dequantizes its 8 weights
+// (`w = d*sc*q - dmin*m`) once and accumulates `vec4` activation dots. The 32
+// lane partials are reduced with a shared-memory tree (no subgroup ops,
+// Vulkan 1.0 compatible). Long rows (`blocks >= 28`) switch to an explicit
+// one-block software prefetch so two weight loads stay in flight per warp;
+// short rows keep the plain single-load loop (lower register pressure).
 //
 // Bindings:
 //   0 weights  (u32 words)
@@ -44,11 +52,6 @@ layout(push_constant) uniform Params {
 
 shared float partial[256];
 
-uint scale_byte(uint idx, uint w0, uint w1, uint w2) {
-    uint word = idx < 4u ? w0 : (idx < 8u ? w1 : w2);
-    return (word >> ((idx & 3u) * 8u)) & 0xffu;
-}
-
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
@@ -56,42 +59,65 @@ void main() {
     float acc = 0.0;
     if (row < p.rows) {
         uint blocks = p.cols >> 8u;
-        uint row_base = row * blocks * 36u;
+        uint row_base = row * blocks * 40u;
         uint g = lane >> 3u;
         uint w = lane & 7u;
-        uint j = g * 2u;
-        for (uint b = 0u; b < blocks; ++b) {
-            uint base = row_base + b * 36u;
-            uint w0 = words[base];
-            float d = unpackHalf2x16(w0).x;
-            float dmin = unpackHalf2x16(w0).y;
-            uint sw0 = words[base + 1u];
-            uint sw1 = words[base + 2u];
-            uint sw2 = words[base + 3u];
-            uint sc1;
-            uint m1;
-            uint sc2;
-            uint m2;
-            if (j < 4u) {
-                sc1 = scale_byte(j, sw0, sw1, sw2) & 63u;
-                m1 = scale_byte(j + 4u, sw0, sw1, sw2) & 63u;
-                sc2 = scale_byte(j + 1u, sw0, sw1, sw2) & 63u;
-                m2 = scale_byte(j + 5u, sw0, sw1, sw2) & 63u;
-            } else {
-                sc1 = (scale_byte(j + 4u, sw0, sw1, sw2) & 15u)
-                    | ((scale_byte(j - 4u, sw0, sw1, sw2) >> 6u) << 4u);
-                m1 = (scale_byte(j + 4u, sw0, sw1, sw2) >> 4u)
-                    | ((scale_byte(j, sw0, sw1, sw2) >> 6u) << 4u);
-                sc2 = (scale_byte(j + 5u, sw0, sw1, sw2) & 15u)
-                    | ((scale_byte(j - 3u, sw0, sw1, sw2) >> 6u) << 4u);
-                m2 = (scale_byte(j + 5u, sw0, sw1, sw2) >> 4u)
-                    | ((scale_byte(j + 1u, sw0, sw1, sw2) >> 6u) << 4u);
+        if (blocks >= 28u) {
+            uint base = row_base;
+            uint qw = words[base + lane];
+            uint h0 = words[base + 32u];
+            uint scw = words[base + 33u + g];
+            for (uint b = 0u; b < blocks; ++b) {
+                uint nb = base + 40u;
+                uint nqw = 0u;
+                uint nh0 = 0u;
+                uint nscw = 0u;
+                if (b + 1u < blocks) {
+                    nqw = words[nb + lane];
+                    nh0 = words[nb + 32u];
+                    nscw = words[nb + 33u + g];
+                }
+                float d = unpackHalf2x16(h0).x;
+                float dmin = unpackHalf2x16(h0).y;
+                float d1 = d * float(scw & 0xffu);
+                float d2 = d * float((scw >> 8u) & 0xffu);
+                float m1f = dmin * float((scw >> 16u) & 0xffu);
+                float m2f = dmin * float(scw >> 24u);
+                vec4 qlo = vec4(
+                    float(qw & 15u),
+                    float((qw >> 8u) & 15u),
+                    float((qw >> 16u) & 15u),
+                    float((qw >> 24u) & 15u)
+                );
+                vec4 qhi = vec4(
+                    float((qw >> 4u) & 15u),
+                    float((qw >> 12u) & 15u),
+                    float((qw >> 20u) & 15u),
+                    float(qw >> 28u)
+                );
+                vec4 wlo = qlo * d1 - vec4(m1f);
+                vec4 whi = qhi * d2 - vec4(m2f);
+                uint xbase4 = b * 64u + g * 16u + w;
+                vec4 xl = x4[xbase4];
+                vec4 xh = x4[xbase4 + 8u];
+                acc += dot(wlo, xl) + dot(whi, xh);
+                base = nb;
+                qw = nqw;
+                h0 = nh0;
+                scw = nscw;
             }
-            float d1 = d * float(sc1);
-            float m1f = dmin * float(m1);
-            float d2 = d * float(sc2);
-            float m2f = dmin * float(m2);
-            uint qw = words[base + 4u + lane];
+        } else {
+        for (uint b = 0u; b < blocks; ++b) {
+            uint base = row_base + b * 40u;
+            uint hw = words[base + 32u];
+            float d = unpackHalf2x16(hw).x;
+            float dmin = unpackHalf2x16(hw).y;
+            uint scw = words[base + 33u + g];
+            float d1 = d * float(scw & 0xffu);
+            float d2 = d * float((scw >> 8u) & 0xffu);
+            float m1f = dmin * float((scw >> 16u) & 0xffu);
+            float m2f = dmin * float(scw >> 24u);
+            uint qw = words[base + lane];
             vec4 qlo = vec4(
                 float(qw & 15u),
                 float((qw >> 8u) & 15u),
@@ -110,6 +136,7 @@ void main() {
             vec4 xl = x4[xbase4];
             vec4 xh = x4[xbase4 + 8u];
             acc += dot(wlo, xl) + dot(whi, xh);
+        }
         }
     }
     partial[lid] = acc;

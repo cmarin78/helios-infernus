@@ -1,0 +1,66 @@
+// Greedy argmax over f32 logits viewed as little-endian u32 words.
+//
+// The key maps IEEE-754 bit patterns to a monotonically increasing unsigned
+// order identical to the CPU `key` in Phase 1:
+//   positive (sign 0): bits + 2^31;  negative (sign 1): (2^32 - 1) - bits.
+// Ties keep the lowest index (strict `>` while scanning 0..vocab-1 on CPU).
+//
+// Bindings:
+//   0 logits (f32[vocab] viewed as u32 bits)
+//   1 out    (u32[1], the winning token index)
+// Push constants: vocab, pad.
+//
+// Compiled with glslangValidator -V --target-env vulkan1.0 and verified with
+// spirv-val --target-env vulkan1.0.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Logits { uint bits[]; };
+layout(std430, binding = 1) writeonly buffer Out { uint out_idx[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint pad;
+} p;
+
+shared uint best_key[256];
+shared uint best_idx[256];
+
+uint order_key(uint b) {
+    return b < 0x80000000u ? (b + 0x80000000u) : (0xffffffffu - b);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint local_key = 0u;
+    uint local_idx = 0xffffffffu;
+    for (uint i = lid; i < p.vocab; i += 256u) {
+        uint key = order_key(bits[i]);
+        if (local_idx == 0xffffffffu || key > local_key
+            || (key == local_key && i < local_idx)) {
+            local_key = key;
+            local_idx = i;
+        }
+    }
+    best_key[lid] = local_key;
+    best_idx[lid] = local_idx;
+    barrier();
+    if (lid == 0u) {
+        uint win_key = 0u;
+        uint win_idx = 0xffffffffu;
+        for (uint k = 0u; k < 256u; ++k) {
+            uint idx = best_idx[k];
+            if (idx == 0xffffffffu) {
+                continue;
+            }
+            uint key = best_key[k];
+            if (win_idx == 0xffffffffu || key > win_key
+                || (key == win_key && idx < win_idx)) {
+                win_key = key;
+                win_idx = idx;
+            }
+        }
+        out_idx[0] = win_idx;
+    }
+}

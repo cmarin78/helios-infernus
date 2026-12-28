@@ -2,10 +2,10 @@
 // std::bytes::from_mmap.
 //
 // Every scalar comes from the zero-copy mapping. String keys, tensor names
-// and tokenizer entries are read with std::filesystem::read_bytes_range,
-// because Helios v4.15.0 has no bytes->Text conversion rule. All offsets and
-// counts are bounds-checked before use and every failure is an explicit
-// Error.
+// and tokenizer entries are materialized with std::bytes::to_text (strict
+// UTF-8, no embedded NUL), so the parser is pure and needs no file handle.
+// All offsets and counts are bounds-checked before use and every failure is
+// an explicit Error.
 
 struct GgufInfo {
     magic: Integer,
@@ -140,7 +140,7 @@ fn meta_int(mm: Integer, pos: Integer, vtype: Integer) -> Result<Integer, Text> 
     return Error("gguf: metadata key has an unexpected integer type");
 }
 
-fn parse(path: Text, mm: Integer) -> Result<GgufInfo, Text> with fs {
+fn parse(mm: Integer) -> Result<GgufInfo, Text> {
     let file_len = std::bytes::len(mm)?;
     if file_len < 24 {
         return Error("gguf: file is smaller than the 24-byte header");
@@ -183,7 +183,7 @@ fn parse(path: Text, mm: Integer) -> Result<GgufInfo, Text> with fs {
         if key_start + key_len > file_len {
             return Error("gguf: metadata key extends past the end of the file");
         }
-        let key = std::filesystem::read_bytes_range(path, key_start, key_len)?;
+        let key = std::bytes::to_text(mm, key_start, key_len)?;
         pos = key_start + key_len;
         let vtype = std::bytes::read_u32_le(mm, pos)?;
         pos = pos + 4;
@@ -196,7 +196,7 @@ fn parse(path: Text, mm: Integer) -> Result<GgufInfo, Text> with fs {
             if pos + 8 + slen > file_len {
                 return Error("gguf: general.architecture extends past the file");
             }
-            arch = std::filesystem::read_bytes_range(path, pos + 8, slen)?;
+            arch = std::bytes::to_text(mm, pos + 8, slen)?;
             pos = pos + 8 + slen;
         } else if key == "general.alignment" {
             let value = meta_int(mm, pos, vtype)?;
@@ -308,7 +308,7 @@ fn parse(path: Text, mm: Integer) -> Result<GgufInfo, Text> with fs {
         if name_start + name_len > file_len {
             return Error("gguf: tensor name extends past the end of the file");
         }
-        let tensor_name = std::filesystem::read_bytes_range(path, name_start, name_len)?;
+        let tensor_name = std::bytes::to_text(mm, name_start, name_len)?;
         pos = name_start + name_len;
 
         let ndims = std::bytes::read_u32_le(mm, pos)?;
@@ -415,7 +415,7 @@ fn find_tensor(names: List<Text>, name: Text) -> Integer {
     return -1;
 }
 
-fn token_text(path: Text, mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> with fs {
+fn token_text(mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> {
     let n = std::list::len(offsets);
     if id < 0 || id >= n {
         return Error("gguf: token id is out of range");
@@ -425,7 +425,7 @@ fn token_text(path: Text, mm: Integer, offsets: List<Integer>, id: Integer) -> R
     if len < 0 || len > 1048576 {
         return Error("gguf: token string length is out of range");
     }
-    let text = std::filesystem::read_bytes_range(path, pos + 8, len)?;
+    let text = std::bytes::to_text(mm, pos + 8, len)?;
     return Ok(text);
 }
 
@@ -440,7 +440,7 @@ fn decode_token(text: Text) -> Text {
     return s;
 }
 
-fn token_text_decoded(path: Text, mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> with fs {
-    let raw = token_text(path, mm, offsets, id)?;
+fn token_text_decoded(mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> {
+    let raw = token_text(mm, offsets, id)?;
     return Ok(decode_token(raw));
 }

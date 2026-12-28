@@ -24,7 +24,7 @@
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
 | **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `DONE` (merged `14b2b11`) |
 | **Phase 10** — Spec Chat + Multi-GPU (NV+AMD) | `feat/phase10-multigpu-spec-chat` | `../helios-infer-phase10` | [`specs/PHASE_10_MULTIGPU_SPEC_CHAT.md`](../specs/PHASE_10_MULTIGPU_SPEC_CHAT.md) | [`prompts/PHASE_10_DEEPSEEK.md`](../prompts/PHASE_10_DEEPSEEK.md) | `DONE` (merged `a86c142`) |
-| **Phase 11** — RDNA2 Tuning + Async Overlap | `feat/phase11-rdna2-overlap` | `../helios-infer-phase11` | [`specs/PHASE_11_RDNA2_OVERLAP.md`](../specs/PHASE_11_RDNA2_OVERLAP.md) | [`prompts/PHASE_11_DEEPSEEK.md`](../prompts/PHASE_11_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 11** — RDNA2 Tuning + Async Overlap | `feat/phase11-rdna2-overlap` | `../helios-infer-phase11` | [`specs/PHASE_11_RDNA2_OVERLAP.md`](../specs/PHASE_11_RDNA2_OVERLAP.md) | [`prompts/PHASE_11_DEEPSEEK.md`](../prompts/PHASE_11_DEEPSEEK.md) | `DONE` (merged `a65ecf4`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -170,6 +170,15 @@
   - **Single-GPU spec (`4060 Ti` main + draft):** **`65.09 / 67.64 tok/s`** *(new all-time `14B` record!)*
   - **Multi-GPU (`4060 Ti` main + `RX 6700 XT` draft):** **`52.88 / 56.05 tok/s`** (`1.77× / 1.88×` vs solo; same `gamma=0.6571/0.7015`; `+44–66 ms` `draft_ms` on RADV NAVI22 vs RTX 4060 Ti).
 
+## Verified Phase 11 RDNA2 Tuning + Async Multi-GPU Overlap (`a65ecf4`)
+
+- **Stripped binary:** **`1,627,672 B`** (`1.55 MiB`, `< 2 MB`), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`100 passed, 0 failed`), `spirv-val --target-env vulkan1.0` `ALL 15 SPV PASS`.
+- **Root cause found:** RX 6700 XT was already faster than RTX 4060 Ti on `0.5B Q8_0` solo (`375.7 → 390.1 tok/s` vs `366.8`!). Phase 10's slowdown was `pp_dpm_sclk` dropping to `500 MHz` during idle `42 ms` verify gaps.
+- **Multi-GPU (`4060 Ti` main + `RX 6700 XT` draft, async `std::thread::scope` + `mpsc` lookahead, `k=4`, `64` tok, `temp=0`, SHA-256 byte-identical):**
+  - **`P1`:** `52.88 →` **`68.29 tok/s`** (**beats Single-GPU `65.09`**, **`2.27×` `llama.cpp` CUDA `30.03`!**, `overlap_ms = 512.5 ms`).
+  - **`P2`:** `56.05 →` **`73.49 tok/s`** (**beats Single-GPU `67.64`**, **`2.44×` `llama.cpp` CUDA `30.09`!**, `overlap_ms = 406.5 ms`).
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_11_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase11` (tune `Q8_0` for AMD RDNA2 `384 GB/s` + overlap multi-GPU draft/verify so `4060 Ti + 6700 XT` beats single-GPU `65.09 / 67.64 tok/s`).
+`helios-infer` (`1.55 MiB`, `0` C/CUDA/ROCm deps, **`73.49 tok/s` `14B` NVIDIA+AMD**, **`111 tok/s` `7B`**, **`390 tok/s` `0.5B`**) is a verified drop-in replacement. Next: **(a)** smoke-test `helios-infer serve` live behind **Synap** (`SYNAP_GPU_MASTER_URL`) or **(b)** clean up merged phase worktrees.

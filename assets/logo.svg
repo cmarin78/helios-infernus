@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="helios-infer logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0D1117"/>
+      <stop offset="100%" stop-color="#161B22"/>
+    </linearGradient>
+    <linearGradient id="solar" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFB703"/>
+      <stop offset="100%" stop-color="#FF6B00"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0096C7"/>
+      <stop offset="100%" stop-color="#00F5D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="url(#bg)"/>
+  <rect x="4" y="4" width="248" height="248" rx="48" fill="none" stroke="#2D333B" stroke-width="2"/>
+  <!-- Outer interlocking GPU arcs (heterogeneous NVIDIA + AMD) -->
+  <path d="M56 172 L106 84 L126 118 L94 172 Z" fill="url(#cyan)" opacity="0.95"/>
+  <path d="M200 84 L150 172 L130 138 L162 84 Z" fill="url(#solar)" opacity="0.95"/>
+  <!-- Inner speculative spark / prism chevron -->
+  <polygon points="128,60 156,128 128,196 100,128" fill="#0D1117"/>
+  <polygon points="128,72 148,128 128,184 108,128" fill="url(#solar)"/>
+  <polygon points="128,72 148,128 128,128" fill="#00F5D4" opacity="0.88"/>
+  <!-- Crisp core dot -->
+  <circle cx="128" cy="128" r="9" fill="#0D1117"/>
+  <circle cx="128" cy="128" r="4.5" fill="#FFFFFF"/>
+</svg>

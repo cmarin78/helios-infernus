@@ -22,7 +22,7 @@
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
-| **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `DONE` (merged `14b2b11`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -147,6 +147,15 @@
   - `7B Q4_K_M` spec `k=6` P2: **`110.95 tok/s` (mean `111.16` — all-time record!)**
 - **Draft study:** `qwen2.5-0.5b-instruct-q8_0.gguf` beat `1.5b-coder` (`58.93` vs `37.76 tok/s`, `gamma 0.70` vs `0.57`).
 
+## Verified Phase 9 Local Server (`14b2b11`)
+
+- **Stripped binary:** **`1,497,992 B`** (`1.43 MiB`, `< 1.5 MB`), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`97 passed, 0 failed`).
+- **HTTP/1.1 (`serve`):** `GET /health`, `/v1/models`, `/stats`; `POST /completion`, `/v1/completions`, `/v1/chat/completions` (ChatML Qwen2.5 + SSE `stream: true`). Server ↔ CLI parity: solo `29.82` vs `29.815`, spec `k=4` `64.44` vs `64.506` (exact SHA-256). Prefix cache hit `94%` (`1,356/1,442` reused tokens).
+- **Security fail-closed:** `400` bad JSON/UTF-8/depth>32/`max_tokens>ctx_limit`, `404`, `405`, `413` body>4 MiB, `431` headers>16 KiB; loopback default.
+- **`stdio` JSONL:** `0` open TCP sockets on `--device cpu`, resilient loop on malformed lines, streaming supported.
+- **Minor follow-up:** wire `speculative` into pre-tokenized `generate_token_ids` so `/v1/chat/completions` also gets the `64–67 tok/s` speculative boost.
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_9_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase9` (zero-dep OpenAI/`llama.cpp`-compatible HTTP server + `!net` `stdio` JSONL mode).
+`helios-infer` is ready to run as a drop-in local server for Synap! Next options: **(a)** smoke-test it live behind Synap (`SYNAP_GPU_MASTER_URL`), **(b)** **Phase 10**: speculative multi-GPU (`RTX 4060 Ti` main + `RX 6700 XT` draft / layer split) + speculative chat completions, or **(c)** clean up merged phase worktrees.

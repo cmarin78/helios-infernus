@@ -23,7 +23,7 @@
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
 | **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `DONE` (merged `14b2b11`) |
-| **Phase 10** — Spec Chat + Multi-GPU (NV+AMD) | `feat/phase10-multigpu-spec-chat` | `../helios-infer-phase10` | [`specs/PHASE_10_MULTIGPU_SPEC_CHAT.md`](../specs/PHASE_10_MULTIGPU_SPEC_CHAT.md) | [`prompts/PHASE_10_DEEPSEEK.md`](../prompts/PHASE_10_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 10** — Spec Chat + Multi-GPU (NV+AMD) | `feat/phase10-multigpu-spec-chat` | `../helios-infer-phase10` | [`specs/PHASE_10_MULTIGPU_SPEC_CHAT.md`](../specs/PHASE_10_MULTIGPU_SPEC_CHAT.md) | [`prompts/PHASE_10_DEEPSEEK.md`](../prompts/PHASE_10_DEEPSEEK.md) | `DONE` (merged `a86c142`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -157,6 +157,18 @@
 - **`stdio` JSONL:** `0` open TCP sockets on `--device cpu`, resilient loop on malformed lines, streaming supported.
 - **Minor follow-up:** wire `speculative` into pre-tokenized `generate_token_ids` so `/v1/chat/completions` also gets the `64–67 tok/s` speculative boost.
 
+## Verified Phase 10 Speculative Chat + Heterogeneous Multi-GPU (`a86c142`)
+
+- **Stripped binary:** **`1,483,576 B`** (`1.415 MiB` — *smaller* than Phase 9!), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`100 passed, 0 failed`).
+- **`helios-infer devices`:** NVIDIA **RTX 4060 Ti** (`16,380 MiB`) + AMD **Radeon RX 6700 XT** (`12,272 MiB`, RADV NAVI22) + `llvmpipe`.
+- **Track A (`/v1/chat/completions`, `14B` + `0.5B` draft, `temp=0`, SHA-256 identical):**
+  - Solo JSON: `29.47 tok/s` · **Spec JSON: `57.07 tok/s`** (`gamma=0.875`) · **Spec SSE: `58.42 tok/s`** (`gamma=0.875`).
+- **Track B (`14B Q4_K_M`, 64 tok, `k=4`, byte-identical SHA-256):**
+  - Solo `4060 Ti`: `29.87 / 29.81 tok/s`
+  - **Single-GPU spec (`4060 Ti` main + draft):** **`65.09 / 67.64 tok/s`** *(new all-time `14B` record!)*
+  - **Multi-GPU (`4060 Ti` main + `RX 6700 XT` draft):** **`52.88 / 56.05 tok/s`** (`1.77× / 1.88×` vs solo; same `gamma=0.6571/0.7015`; `+44–66 ms` `draft_ms` on RADV NAVI22 vs RTX 4060 Ti).
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_10_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase10` (speculative `/v1/chat/completions` + heterogeneous Vulkan multi-GPU: RTX 4060 Ti main + RX 6700 XT draft).
+`helios-infer` (`1.415 MiB`, `0` C/CUDA/ROCm deps, `100/100` tests) is **feature-complete** across Phases 0–10. Next: **(a)** smoke-test it live behind Synap (`SYNAP_GPU_MASTER_URL`) or **(b)** optional Phase 11 (2-GPU layer split to run `32B` models across `28 GB` combined VRAM, or clean up merged worktrees).

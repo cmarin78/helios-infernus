@@ -21,6 +21,7 @@
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
+| **Phase 8** — Batch Fusion + Solo `>30` + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -125,4 +126,4 @@
 
 ## Next Single Action
 
-All performance targets crushed! Next: **(a)** local HTTP/stdio server mode (`nano-llm` sidecar under `nano-jail` for Synap/Helios), or **(b)** optional Phase 8 for batch prefill optimization (`dp4a`/`ROWS=8`) and **2-bit SIMD/LUT** ternary.
+Dispatch `prompts/PHASE_8_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase8` (batch `x`-tile reuse + fused batch QKV/FFN + beat CUDA solo `30.03` + 128-tok coherence parity).

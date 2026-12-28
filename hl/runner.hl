@@ -1134,11 +1134,11 @@ struct Bufs {
 }
 
 fn spv_dir_path() -> Text {
-    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-singleproc/shaders/";
+    return "shaders/";
 }
 
 fn argmax_spv_path() -> Text {
-    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-singleproc/hl/argmax.spv";
+    return "hl/argmax.spv";
 }
 
 fn validate_model(g: gguf::GgufInfo) -> Result<ModelMeta, Text> {

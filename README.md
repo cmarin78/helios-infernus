@@ -3,154 +3,99 @@
 
   <h1>helios-infer</h1>
 
-  <p><strong>A 1.55 MiB, zero-dependency, pure-Rust + Vulkan (<code>dlopen</code>) local LLM inference engine.</strong></p>
+  <p><strong>A 976 KiB, pure-Helios (<code>.hl</code>) + Vulkan SPIR-V local LLM inference engine.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/dependencies-0%20Cargo%20%7C%200%20C%20%7C%200%20CUDA-brightgreen" alt="Zero Dependencies" />
-    <img src="https://img.shields.io/badge/binary-1.55%20MiB%20stripped-00D4FF" alt="Binary Size" />
-    <img src="https://img.shields.io/badge/GPU-Vulkan%20dlopen%20(NVIDIA%20%2B%20AMD)-FF9F1C" alt="Vulkan Multi-GPU" />
-    <img src="https://img.shields.io/badge/tests-100%20passing-brightgreen" alt="Tests" />
+    <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
+    <img src="https://img.shields.io/badge/binary-976%20KiB%20(%3C%201%20MB)-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
+    <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
   </p>
 </div>
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Rather than shipping a 1 GB C++/CUDA runtime to carry a heavier whale, `helios-infer` shrinks the whale's appetite: **low-bit quantization (`Q4_K`/`Q6_K`/`Q8_0`), byte-identical prefix caching, bounded paged KV arenas, fused Vulkan compute shaders, and async cross-vendor speculative decoding** — all inside a **single 1.55 MiB stripped binary** with **zero Cargo crates, zero CUDA, zero ROCm, and zero OpenSSL**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infer` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), and on-GPU `argmax` (`4 B` readback) — all compiled to a **single 999,760 B (`976 KiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+
+> **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
 ---
 
-## Verified Benchmarks
+## Verified Benchmarks (RTX 4060 Ti 16 GB, Single Process, Greedy)
 
-Measured on a single workstation (**NVIDIA GeForce RTX 4060 Ti 16 GB** + **AMD Radeon RX 6700 XT 12 GB (RADV NAVI22)** + **AMD Ryzen 9 9950X**), `temp = 0.0`, `ctx = 4096`, `64` generated tokens, byte-identical greedy SHA-256 across solo, single-GPU spec, and multi-GPU spec.
+Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, `"The capital of France is"` (5 prompt tokens, 16 generated tokens, byte-identical greedy output across all engines):
 
-| Configuration | `tok/s` | vs. `llama.cpp` CUDA (`b12284`) | Runtime Closure |
-| :--- | ---: | ---: | ---: |
-| `llama.cpp` CUDA — `Qwen2.5-14B Q4_K_M` solo | `30.03 / 30.09` | `1.00×` (baseline) | **`1,058.18 MiB`** |
-| `helios-infer` Vulkan — `14B Q4_K_M` solo (4060 Ti) | **`29.83 / 29.78`** | `0.99×` (`99.3%` of CUDA) | **`1.55 MiB`** |
-| `helios-infer` Vulkan — `14B Q4_K_M` spec `k=4` (single 4060 Ti) | **`65.09 / 67.64`** | **`2.17× / 2.25×`** | **`1.55 MiB`** |
-| **`helios-infer` Vulkan — `14B Q4_K_M` async multi-GPU (`4060 Ti` + `RX 6700 XT`)** | **`68.29 / 73.49`** | **`2.27× / 2.44×`** | **`1.55 MiB`** |
-| `helios-infer` Vulkan — `7B Q4_K_M` spec `k=4 / k=6` (`P2`) | **`102.79 / 110.95`** | — | **`1.55 MiB`** |
-| `helios-infer` Vulkan — `0.5B Q8_0` solo (RX 6700 XT / 4060 Ti) | **`390.06 / 366.80`** | `5.77×` vs CPU (`67.58`) | **`1.55 MiB`** |
+| Engine | `0.5B Q8_0` | `7B Q4_K_M` | `14B Q4_K_M` solo | Binary / Runtime Closure |
+| :--- | ---: | ---: | ---: | ---: |
+| **`helios-infer` (Pure Helios `.hl`)** | **`400.00 tok/s`** | **`59.26 tok/s`** | **`31.37–32.00 tok/s`** | **`999,760 B` (`976 KiB`)** |
+| `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | `30.03 tok/s` | `1,058.18 MiB` |
+| `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | *(rejects bare `.gguf`)* | `8,800 MiB` (`8.8 GB`) |
+| Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `31.43 tok/s` | `1,627,672 B` (`1.55 MiB`) |
 
-### Additional Verified Highlights
-- **Prefix Cache (`94%–95.6%` token hit rate):** `19.0×–21.4×` faster steady TTFT vs. cold prefill.
-- **Paged KV Arena (`f32` / `f16` / `Q8_0`):** `0` heap allocations inside decode; `Q8_0` cuts KV arena by `3.76×`.
-- **Zero-dependency footprint:** `ldd` links only `libc`, `libm`, and `libgcc_s`. `libvulkan.so.1` is loaded dynamically via `dlopen`.
-- **Live HTTP multi-GPU smoke test:** `POST /completion` sustained **`73.48 tok/s`** (`gamma = 0.701`, `catchup_ms = 0`).
-
----
-
-## Features
-
-- **Pure-Rust GGUF v3 Loader:** zero-copy read-only `mmap` (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`), fail-closed validation on truncated/corrupt/overflowing inputs.
-- **Quantized Compute (no `f64` in hot paths):**
-  - CPU scalar + AVX2 kernels (`Q8_0`, `Q4_K`, `Q6_K`) + experimental `1.58-bit` base-3 ternary prototype (`src/ternary.rs`).
-  - Dynamic Vulkan SPIR-V compute shaders (`dlopen("libvulkan.so.1")`), all validated with `spirv-val --target-env vulkan1.0`.
-  - Fused single-token `RMSNorm + QKV + RoPE + KV store` and `RMSNorm + gate + up + SwiGLU` (cuts `14B` barriers from `432` to `240` per layer).
-  - Vendor-aware `Q8_0` `SPLIT` specialization for AMD RDNA2 (`RADV`).
-- **Heterogeneous Multi-GPU Speculative Decoding:** run `main` on NVIDIA and `draft` on AMD simultaneously with async lookahead overlap (`std::thread::scope` + `mpsc`), rollback on rejection, and exact greedy equivalence.
-- **Drop-in Local Server (`serve`) & Zero-Network `stdio` Mode:**
-  - `GET /health`, `GET /v1/models`, `GET /stats`
-  - `POST /completion` (`llama.cpp`-compatible + SSE `stream: true`)
-  - `POST /v1/completions` (OpenAI-compatible + SSE)
-  - `POST /v1/chat/completions` (Qwen2.5 ChatML special tokens + speculative + SSE)
-  - Loopback default (`127.0.0.1`), fail-closed limits (`16 KiB` headers, `4 MiB` body, JSON depth `32`, `max_tokens <= ctx_limit`).
-  - `stdio` JSONL mode opens **zero TCP sockets** on CPU for sandboxed sidecar execution.
-- **In-process WFQ `ThroughputDispatcher`:** virtual-clock fair scheduling across heterogeneous GPU/CPU slots.
+### Key Numbers
+- **Single-process `14B Q4_K_M`:** beats `llama.cpp` CUDA (`30.03 tok/s`) by **+4.5% to +6.6%** in a **`< 1 MB` pure-Helios binary**.
+- **Load time (`0.5B Q8_0`):** **`810–840 ms`** end-to-end (parallel `Q8_0` repack via `std::parallel::for_range` + shader warmup).
+- **1 replayable command buffer (`replayable_forward_cmds: 1`)** per forward pass + **`4 B` GPU argmax readback** (`hl/argmax.spv`).
+- **Exact greedy output:**
+  - `0.5B`: `" Paris. It is the largest city in Europe and the second largest in the world"`
+  - `7B`: `" Paris. It is located in the northern central part of the country, on the"`
+  - `14B`: `" Paris. The capital of Spain is Madrid. The capital of Italy is Rome."`
 
 ---
 
-## Build
+## Requirements
 
-Requires Rust `1.98.0` (pinned in `rust-toolchain.toml`). No external crates, Vulkan SDK, CUDA, or ROCm required to build.
-
-```bash
-cargo build --release
-```
-
-Output binary: `target/release/helios-infer` (`~1.55 MiB` stripped).
+- [Helios](https://github.com/cmarin78/helios-lang) **`v4.15.0+`** (with `BYTES-004`, `GPU-008`, `GPU-009`, `MAX_PERSISTENT_BUFFER_BYTES = 32 GiB`, `MAX_SHADER_BINDINGS = 32`, `MAX_BYTES = 2 GiB`, and `&[Effect::Sys, Effect::Fs]` on Vulkan rules).
+- A Vulkan 1.0+ runtime (`libvulkan.so.1`) — zero CUDA/ROCm/SDK link dependencies.
 
 ---
 
-## Quick Start
+## Build & Run
 
-### 1. List Vulkan devices
-```bash
-./target/release/helios-infer devices
-```
+Run from the repository root (shader paths resolve relative to `shaders/` and `hl/argmax.spv`):
 
-### 2. Run greedy generation (single GPU)
 ```bash
-./target/release/helios-infer generate /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --device vulkan \
-  --prompt "The capital of France is" \
-  --max-tokens 64 --temp 0
-```
+# Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
+HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-### 3. Heterogeneous Multi-GPU Server (NVIDIA main + AMD draft, OpenAI/`llama.cpp`-compatible)
-```bash
-./target/release/helios-infer serve /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --device vulkan --gpu-device 0 \
-  --draft-model /path/to/qwen2.5-0.5b-instruct-q8_0.gguf \
-  --draft-device vulkan --draft-gpu 1 --draft-k 4 \
-  --ctx-limit 4096 --host 127.0.0.1 --port 8081
-```
+# Compile native binary (~976 KiB)
+helios build hl/runner.hl -o target/hl-runner
 
-### 4. Zero-Network `stdio` JSONL Mode
-```bash
-echo '{"id":"1","prompt":"The capital of France is","max_tokens":16,"temperature":0}' | \
-  ./target/release/helios-infer stdio /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --device cpu
-```
+# Run Qwen2.5-0.5B-Instruct Q8_0 (400 tok/s)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/qwen2.5-0.5b-instruct-q8_0.gguf
 
-### 5. Ternary `1.58-bit` Microbenchmark (experimental)
-```bash
-./target/release/helios-infer bench-ternary --runs 3
+# Run Qwen2.5-7B-Instruct Q4_K_M (59.3 tok/s)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+
+# Run Qwen2.5-14B-Instruct Q4_K_M (31.4-32.0 tok/s)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf
 ```
 
 ---
 
-## Architecture Overview
+## Repository Layout
 
 ```text
-src/
-├── error.rs           # Fail-closed structured InferError types
-├── mmap.rs            # Read-only O_NOFOLLOW mmap wrapper (libc extern only)
-├── gguf.rs            # Strict GGUF v3 header/metadata/tensor parser
-├── quant.rs           # Q8_0 / Q4_K / Q6_K CPU kernels (scalar + AVX2)
-├── ternary.rs         # Experimental 1.58-bit base-3 packed add/sub prototype
-├── tokenizer.rs       # Embedded GGUF BPE tokenizer
-├── kv_arena.rs        # Pre-allocated paged KV arena (f32 / f16 / Q8_0)
-├── prefix_cache.rs    # Immutable pinned prefix slot + LRU eviction
-├── model.rs           # Qwen2.5 / Llama decoder (RMSNorm, RoPE, GQA, SwiGLU)
-├── sampler.rs         # Greedy + deterministic seeded sampler
-├── speculative.rs     # Speculative Draft/Verify + async multi-GPU overlap
-├── dispatcher.rs      # In-process WFQ ThroughputDispatcher
-├── json.rs            # Strict zero-dep JSON parser & serializer
-├── server.rs          # HTTP/1.1 OpenAI/llama.cpp server + stdio JSONL loop
-└── vulkan/            # Dynamic libvulkan.so.1 loader + persistent SPIR-V engine
-shaders/               # GLSL compute shaders + validated SPIR-V binaries
+hl/
+├── gguf.hl         # Pure-Helios GGUF v3 parser & vocab decoder (std::bytes::from_mmap + to_text)
+├── push.hl         # Little-endian push-constant packer (std::bytes::write_u32_le)
+├── runner.hl       # Single-process Vulkan inference runner (Q8_0, Q4_K, Q6_K, mixed layers)
+├── argmax.comp     # On-GPU IEEE-754 ordered greedy argmax shader
+├── argmax.spv      # Validated SPIR-V binary (4-byte readback)
+└── README.md       # Detailed per-phase Helios benchmarks & notes
+shaders/            # Validated GLSL/SPIR-V compute shaders (Q8_0, Q4_K, Q6_K, fused QKV/FFN, RMSNorm, RoPE, SwiGLU, Attention)
+benches/            # Baseline prompts & llama.cpp reference measurements
+specs/              # Design specs across all phases
+prompts/            # Scoped worker prompts
+assets/logo.svg     # Vector logo
 ```
 
 ---
 
 ## Verification
 
-```bash
-cargo fmt --all -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --release
-```
-
-Current status: **`100 passed, 0 failed`**, `15/15` SPIR-V shaders validated against `--target-env vulkan1.0`.
-
----
-
-## Non-Goals & Honest Notes
-
-- **Model scope:** targets the Qwen2.5 / Llama decoder family (`Q8_0`, `Q4_K`, `Q6_K`, `F32` tensors).
-- **Ternary prototype (`src/ternary.rs`):** achieves `0.2109 B/weight`, but CPU base-3 unpacking is compute-bound (`1.6 GB/s` AVX2 vs. `23.1 GB/s` `Q8_0`). Future fast ternary work should target 2-bit SIMD/LUT or GPU bit-sliced layouts.
-- **No training / LoRA:** inference only.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `51 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

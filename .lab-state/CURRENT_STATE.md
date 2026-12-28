@@ -23,6 +23,7 @@
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
 | **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `DONE` (merged `14b2b11`) |
+| **Phase 10** — Spec Chat + Multi-GPU (NV+AMD) | `feat/phase10-multigpu-spec-chat` | `../helios-infer-phase10` | [`specs/PHASE_10_MULTIGPU_SPEC_CHAT.md`](../specs/PHASE_10_MULTIGPU_SPEC_CHAT.md) | [`prompts/PHASE_10_DEEPSEEK.md`](../prompts/PHASE_10_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -158,4 +159,4 @@
 
 ## Next Single Action
 
-`helios-infer` is ready to run as a drop-in local server for Synap! Next options: **(a)** smoke-test it live behind Synap (`SYNAP_GPU_MASTER_URL`), **(b)** **Phase 10**: speculative multi-GPU (`RTX 4060 Ti` main + `RX 6700 XT` draft / layer split) + speculative chat completions, or **(c)** clean up merged phase worktrees.
+Dispatch `prompts/PHASE_10_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase10` (speculative `/v1/chat/completions` + heterogeneous Vulkan multi-GPU: RTX 4060 Ti main + RX 6700 XT draft).

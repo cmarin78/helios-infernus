@@ -1,15 +1,18 @@
 // Q4_K quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
 //
-// Weight layout uploaded to the device: GGUF Q4_K super-blocks repacked to a
-// sector-aligned 160 bytes / 40 u32 words per 256-element block:
-//   words  0..31 : qs (the 128-byte 4-bit quant payload)
-//   word  32     : f16 super-block scale d (low half) and dmin (high half)
-//   word  33..36 : four sub-block scale words, group `g` holds
-//                  [sc(2g), sc(2g+1), m(2g), m(2g+1)] as four bytes (6-bit values)
-//   words 37..39 : padding to a 32-byte sector
-// The 6-bit scales/mins are unpacked once on upload, so the shader decodes them
-// with four byte extracts instead of a branchy 6-bit bitfield decode, and the
-// 128-byte qs warp load is 32-byte aligned.
+// Weight layout uploaded to the device: the GGUF Q4_K super-blocks (144 bytes
+// per 256-element block) are de-interleaved into two contiguous planes inside
+// one buffer, so the device footprint is exactly the GGUF footprint (no
+// per-block padding, `-10%` weight traffic vs the previous 160-byte layout):
+//   qs plane   : `total_blocks * 32` u32 words, block `bi` occupies words
+//                `bi * 32 .. bi * 32 + 32` (the 128-byte 4-bit payload).
+//   meta plane : `total_blocks * 4` u32 words starting at word
+//                `total_blocks * 32`; block `bi` occupies 4 words:
+//                  word 0      : f16 super-block scale d (low half) and dmin (high half)
+//                  words 1..3  : the 12 packed GGUF scale bytes
+//                (`total_blocks = rows * (cols / 256)`).
+// Both planes are read sequentially per row, so every fetched 32-byte sector is
+// fully consumed: 128 + 16 = 144 bytes per 256 weights.
 //
 // Thread mapping: one 256-invocation workgroup computes 8 rows, one 32-lane
 // warp per row. All 32 lanes cooperate on the same 256-element block: lane
@@ -22,7 +25,7 @@
 // short rows keep the plain single-load loop (lower register pressure).
 //
 // Bindings:
-//   0 weights  (u32 words)
+//   0 weights  (u32 words: qs plane then meta plane)
 //   1 x        (f32[cols] viewed as vec4)
 //   2 y        (f32[rows])
 //   3 bias     (f32[rows], only read when flags & 1)
@@ -51,92 +54,106 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[256];
+shared float combine[8];
+
+// Decode the two 6-bit sub-block scales and two 6-bit minimums of group `g`
+// (sub-blocks `2g` and `2g + 1`) from the four 24-bit groups packed in meta
+// words `m1..m3`: group `g` starts at byte offset `3 * g` and packs
+// `s0(6) | s1(6) << 6 | mn0(6) << 12 | mn1(6) << 18` little-endian.
+// The group's 24 bits are pulled with two overlapping word loads plus a
+// branchless shift, avoiding both an unaligned load and a 4-way branch.
+void q4_k_group_scales(
+    uint g,
+    uint m1,
+    uint m2,
+    uint m3,
+    out uint s0,
+    out uint s1,
+    out uint mn0,
+    out uint mn1
+) {
+    uint byte_off = g * 3u;
+    uint word_index = byte_off >> 2u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint rel = word_index == 0u ? m1 : (word_index == 1u ? m2 : m3);
+    uint next = word_index == 0u ? m2 : m3;
+    uint hi = shift == 0u ? 0u : (next << (32u - shift));
+    uint bits = ((rel >> shift) | hi) & 0xffffffu;
+    s0 = bits & 63u;
+    s1 = (bits >> 6u) & 63u;
+    mn0 = (bits >> 12u) & 63u;
+    mn1 = (bits >> 18u) & 63u;
+}
+
+void block_dots(
+    uint qs_word,
+    uint h0,
+    uint m1,
+    uint m2,
+    uint m3,
+    uint g,
+    uint xbase4,
+    inout float acc
+) {
+    float d = unpackHalf2x16(h0).x;
+    float dmin = unpackHalf2x16(h0).y;
+    uint s0;
+    uint s1;
+    uint mn0;
+    uint mn1;
+    q4_k_group_scales(g, m1, m2, m3, s0, s1, mn0, mn1);
+    float d1 = d * float(s0);
+    float d2 = d * float(s1);
+    float m1f = dmin * float(mn0);
+    float m2f = dmin * float(mn1);
+    vec4 qlo = vec4(
+        float(qs_word & 15u),
+        float((qs_word >> 8u) & 15u),
+        float((qs_word >> 16u) & 15u),
+        float((qs_word >> 24u) & 15u)
+    );
+    vec4 qhi = vec4(
+        float((qs_word >> 4u) & 15u),
+        float((qs_word >> 12u) & 15u),
+        float((qs_word >> 20u) & 15u),
+        float(qs_word >> 28u)
+    );
+    vec4 wlo = qlo * d1 - vec4(m1f);
+    vec4 whi = qhi * d2 - vec4(m2f);
+    vec4 xl = x4[xbase4];
+    vec4 xh = x4[xbase4 + 8u];
+    acc += dot(wlo, xl) + dot(whi, xh);
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
+    uint warp = lid >> 5u;
+    uint row_pair = warp >> 1u;
+    uint warp_part = warp & 1u;
+    uint row = gl_WorkGroupID.x * 4u + row_pair;
     uint lane = lid & 31u;
     float acc = 0.0;
     if (row < p.rows) {
         uint blocks = p.cols >> 8u;
-        uint row_base = row * blocks * 40u;
+        uint split = (blocks + 1u) >> 1u;
+        uint start = warp_part == 0u ? 0u : split;
+        uint end = warp_part == 0u ? split : blocks;
+        uint meta_base = p.rows * blocks * 32u;
         uint g = lane >> 3u;
         uint w = lane & 7u;
-        if (blocks >= 28u) {
-            uint base = row_base;
-            uint qw = words[base + lane];
-            uint h0 = words[base + 32u];
-            uint scw = words[base + 33u + g];
-            for (uint b = 0u; b < blocks; ++b) {
-                uint nb = base + 40u;
-                uint nqw = 0u;
-                uint nh0 = 0u;
-                uint nscw = 0u;
-                if (b + 1u < blocks) {
-                    nqw = words[nb + lane];
-                    nh0 = words[nb + 32u];
-                    nscw = words[nb + 33u + g];
-                }
-                float d = unpackHalf2x16(h0).x;
-                float dmin = unpackHalf2x16(h0).y;
-                float d1 = d * float(scw & 0xffu);
-                float d2 = d * float((scw >> 8u) & 0xffu);
-                float m1f = dmin * float((scw >> 16u) & 0xffu);
-                float m2f = dmin * float(scw >> 24u);
-                vec4 qlo = vec4(
-                    float(qw & 15u),
-                    float((qw >> 8u) & 15u),
-                    float((qw >> 16u) & 15u),
-                    float((qw >> 24u) & 15u)
-                );
-                vec4 qhi = vec4(
-                    float((qw >> 4u) & 15u),
-                    float((qw >> 12u) & 15u),
-                    float((qw >> 20u) & 15u),
-                    float(qw >> 28u)
-                );
-                vec4 wlo = qlo * d1 - vec4(m1f);
-                vec4 whi = qhi * d2 - vec4(m2f);
-                uint xbase4 = b * 64u + g * 16u + w;
-                vec4 xl = x4[xbase4];
-                vec4 xh = x4[xbase4 + 8u];
-                acc += dot(wlo, xl) + dot(whi, xh);
-                base = nb;
-                qw = nqw;
-                h0 = nh0;
-                scw = nscw;
-            }
-        } else {
-        for (uint b = 0u; b < blocks; ++b) {
-            uint base = row_base + b * 40u;
-            uint hw = words[base + 32u];
-            float d = unpackHalf2x16(hw).x;
-            float dmin = unpackHalf2x16(hw).y;
-            uint scw = words[base + 33u + g];
-            float d1 = d * float(scw & 0xffu);
-            float d2 = d * float((scw >> 8u) & 0xffu);
-            float m1f = dmin * float((scw >> 16u) & 0xffu);
-            float m2f = dmin * float(scw >> 24u);
-            uint qw = words[base + lane];
-            vec4 qlo = vec4(
-                float(qw & 15u),
-                float((qw >> 8u) & 15u),
-                float((qw >> 16u) & 15u),
-                float((qw >> 24u) & 15u)
+        for (uint b = start; b < end; ++b) {
+            uint qs_base = (row * blocks + b) * 32u;
+            uint meta = meta_base + (row * blocks + b) * 4u;
+            block_dots(
+                words[qs_base + lane],
+                words[meta],
+                words[meta + 1u],
+                words[meta + 2u],
+                words[meta + 3u],
+                g,
+                b * 64u + g * 16u + w,
+                acc
             );
-            vec4 qhi = vec4(
-                float((qw >> 4u) & 15u),
-                float((qw >> 12u) & 15u),
-                float((qw >> 20u) & 15u),
-                float(qw >> 28u)
-            );
-            vec4 wlo = qlo * d1 - vec4(m1f);
-            vec4 whi = qhi * d2 - vec4(m2f);
-            uint xbase4 = b * 64u + g * 16u + w;
-            vec4 xl = x4[xbase4];
-            vec4 xh = x4[xbase4 + 8u];
-            acc += dot(wlo, xl) + dot(whi, xh);
-        }
         }
     }
     partial[lid] = acc;
@@ -160,8 +177,13 @@ void main() {
     if (lane < 1u) {
         partial[lid] += partial[lid + 1u];
     }
-    if (lane == 0u && row < p.rows) {
-        float out_acc = partial[lid];
+    barrier();
+    if (lane == 0u) {
+        combine[warp] = partial[lid];
+    }
+    barrier();
+    if (lane == 0u && warp_part == 0u && row < p.rows) {
+        float out_acc = combine[warp] + combine[warp + 1u];
         if ((p.flags & 1u) != 0u) {
             out_acc += bias[row];
         }

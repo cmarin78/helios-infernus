@@ -30,15 +30,23 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 14_500 * 1024 * 1024;
 
 /// Number of storage-buffer bindings in the shared descriptor set layout.
 const NUM_BINDINGS: usize = 8;
+/// Number of storage-buffer bindings in the dedicated layout used by the
+/// fused QKV+RoPE kernel (14 live buffers; two spare bindings are unused).
+const FUSED_BINDINGS: usize = 16;
 /// Push-constant range in the shared pipeline layout (the widest shader uses
 /// 32 bytes; 64 bytes leaves headroom).
 const PUSH_CONSTANT_BYTES: u32 = 64;
 /// Persistent staging buffer used for device uploads.
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
-/// Sector-aligned device stride of one repacked `Q4_K` super-block (`144 -> 160`):
-/// 128 bytes of `qs`, a 4-byte `d`/`dmin` word, four 4-byte sub-block scale
-/// words and 12 bytes of padding.
-const Q4_K_DEVICE_BLOCK_SIZE: usize = 160;
+/// Device bytes per `Q4_K` super-block: the GGUF block (`144` bytes) is
+/// de-interleaved into a `128`-byte `qs` plane and a `16`-byte meta plane
+/// (`f16 d`/`dmin` + the 12 packed scale bytes), so the device footprint equals
+/// the GGUF footprint and every fetched 32-byte sector is fully consumed.
+const Q4_K_DEVICE_BLOCK_SIZE: usize = 144;
+/// Device bytes of the `qs` payload of one `Q4_K` super-block.
+const Q4_K_QS_BYTES: usize = 128;
+/// Device bytes of the meta plane entry of one `Q4_K` super-block.
+const Q4_K_META_BYTES: usize = 16;
 /// Word-aligned device stride of one repacked `Q6_K` super-block (`210 -> 212`).
 const Q6_K_DEVICE_BLOCK_SIZE: usize = 212;
 /// `VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC` (used by the batched per-token
@@ -373,27 +381,40 @@ struct DescriptorSetLayoutGuard {
 
 impl DescriptorSetLayoutGuard {
     fn create(device: &DeviceGuard) -> Result<Self, InferError> {
-        Self::create_with_type(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+        Self::create_with_bindings(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NUM_BINDINGS)
     }
 
     fn create_dynamic(device: &DeviceGuard) -> Result<Self, InferError> {
-        Self::create_with_type(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+        Self::create_with_bindings(
+            device,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC,
+            NUM_BINDINGS,
+        )
     }
 
-    fn create_with_type(device: &DeviceGuard, descriptor_type: u32) -> Result<Self, InferError> {
-        let bindings: [loader::VkDescriptorSetLayoutBinding; NUM_BINDINGS] =
-            std::array::from_fn(|binding| loader::VkDescriptorSetLayoutBinding {
+    fn create_fused(device: &DeviceGuard) -> Result<Self, InferError> {
+        Self::create_with_bindings(device, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, FUSED_BINDINGS)
+    }
+
+    fn create_with_bindings(
+        device: &DeviceGuard,
+        descriptor_type: u32,
+        binding_count: usize,
+    ) -> Result<Self, InferError> {
+        let bindings: Vec<loader::VkDescriptorSetLayoutBinding> = (0..binding_count)
+            .map(|binding| loader::VkDescriptorSetLayoutBinding {
                 binding: binding as u32,
                 descriptor_type,
                 descriptor_count: 1,
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 p_immutable_samplers: ptr::null(),
-            });
+            })
+            .collect();
         let create = loader::VkDescriptorSetLayoutCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
             p_next: ptr::null(),
             flags: 0,
-            binding_count: NUM_BINDINGS as u32,
+            binding_count: binding_count as u32,
             p_bindings: bindings.as_ptr(),
         };
         let mut raw: DescriptorSetLayout = ptr::null_mut();
@@ -495,6 +516,38 @@ impl PipelineGuard {
         layout: PipelineLayout,
         module: ShaderModule,
     ) -> Result<Self, InferError> {
+        Self::create_specialized(device, layout, module, &[])
+    }
+
+    fn create_specialized(
+        device: &DeviceGuard,
+        layout: PipelineLayout,
+        module: ShaderModule,
+        constants: &[(u32, u32)],
+    ) -> Result<Self, InferError> {
+        let entries: Vec<loader::VkSpecializationMapEntry> = constants
+            .iter()
+            .enumerate()
+            .map(
+                |(index, &(constant_id, _))| loader::VkSpecializationMapEntry {
+                    constant_id,
+                    offset: (index * 4) as u32,
+                    size: 4,
+                },
+            )
+            .collect();
+        let values: Vec<u32> = constants.iter().map(|&(_, value)| value).collect();
+        let spec = loader::VkSpecializationInfo {
+            map_entry_count: entries.len() as u32,
+            p_map_entries: entries.as_ptr(),
+            data_size: values.len() * 4,
+            p_data: values.as_ptr() as *const c_void,
+        };
+        let spec_ptr = if constants.is_empty() {
+            ptr::null()
+        } else {
+            &spec as *const loader::VkSpecializationInfo as *const c_void
+        };
         let entry_point = b"main\0";
         let stage = loader::VkPipelineShaderStageCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -503,7 +556,7 @@ impl PipelineGuard {
             stage: VK_SHADER_STAGE_COMPUTE_BIT,
             module,
             p_name: entry_point.as_ptr() as *const std::ffi::c_char,
-            p_specialization_info: ptr::null(),
+            p_specialization_info: spec_ptr,
         };
         let create = loader::VkComputePipelineCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -515,7 +568,8 @@ impl PipelineGuard {
             base_pipeline_index: -1,
         };
         let mut raw: Pipeline = ptr::null_mut();
-        // SAFETY: the create info and stage are live for the call.
+        // SAFETY: the create info, stage, specialization entries and data are
+        // live for the call.
         let result = unsafe {
             (device.api.create_compute_pipelines)(
                 device.raw,
@@ -570,7 +624,7 @@ impl DescriptorPoolGuard {
             sizes.push(loader::VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 descriptor_count: static_sets
-                    .checked_mul(NUM_BINDINGS as u32)
+                    .checked_mul(FUSED_BINDINGS as u32)
                     .ok_or(InferError::Overflow("Vulkan descriptor pool size"))?,
             });
         }
@@ -728,6 +782,8 @@ pub(crate) struct VulkanContext {
     instance: InstanceGuard,
     pub info: DeviceInfo,
     pub staging_size: usize,
+    /// Number of compute barriers recorded since the last reset.
+    barrier_counter: std::cell::Cell<u64>,
 }
 
 impl VulkanContext {
@@ -774,7 +830,16 @@ impl VulkanContext {
             instance,
             info,
             staging_size: staging_bytes,
+            barrier_counter: std::cell::Cell::new(0),
         })
+    }
+
+    fn reset_barrier_count(&self) {
+        self.barrier_counter.set(0);
+    }
+
+    fn barrier_count(&self) -> u64 {
+        self.barrier_counter.get()
     }
 
     fn begin_command(&self) -> Result<(), InferError> {
@@ -794,7 +859,7 @@ impl VulkanContext {
         Ok(())
     }
 
-    fn end_submit_wait(&self) -> Result<(), InferError> {
+    fn end_record(&self) -> Result<(), InferError> {
         // SAFETY: the command buffer was begun by begin_command.
         let result = unsafe { (self.api.end_command_buffer)(self.command_buffer) };
         if result != VK_SUCCESS {
@@ -802,6 +867,10 @@ impl VulkanContext {
                 "Vulkan: vkEndCommandBuffer failed with VkResult {result}"
             )));
         }
+        Ok(())
+    }
+
+    fn submit_wait_recorded(&self) -> Result<(), InferError> {
         let fence_raw = self.fence.raw;
         // SAFETY: the previous wait completed, so the fence is safe to reset.
         let result = unsafe { (self.api.reset_fences)(self.device.raw, 1, &fence_raw) };
@@ -841,7 +910,14 @@ impl VulkanContext {
         Ok(())
     }
 
+    fn end_submit_wait(&self) -> Result<(), InferError> {
+        self.end_record()?;
+        self.submit_wait_recorded()
+    }
+
     fn pipeline_barrier_compute(&self) -> Result<(), InferError> {
+        self.barrier_counter
+            .set(self.barrier_counter.get().saturating_add(1));
         let barrier = loader::VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -1035,11 +1111,17 @@ impl VulkanContext {
         Ok(())
     }
 
-    /// Repack GGUF Q4_K blocks (144 bytes: f16 d, f16 dmin, 12 scale bytes,
-    /// 128 qs bytes) into the 160-byte sector-aligned device layout:
-    /// `[qs 128][d/dmin 4][4 group scale words 16][padding 12]`. The 6-bit
-    /// scales and minimums are unpacked once on the host so the shader reads
-    /// four plain bytes instead of a branchy 6-bit bitfield decode.
+    /// De-interleave GGUF Q4_K blocks (144 bytes: f16 d, f16 dmin, 12 scale
+    /// bytes, 128 qs bytes) into the two-plane device layout: a `qs` plane of
+    /// `total_blocks * 128` bytes followed by a meta plane of
+    /// `total_blocks * 16` bytes (`[d/dmin 4][12 packed scale bytes]`). The
+    /// scale bytes are repacked into four contiguous 24-bit groups (one per
+    /// 64-element group `g`: `s0(6) | s1(6) << 6 | m0(6) << 12 | m1(6) << 18`)
+    /// so the shaders extract their group with two overlapping word loads
+    /// instead of a branchy 6-bit bitfield decode. The shaders read both
+    /// planes sequentially, so the device traffic per block is exactly the 144
+    /// GGUF bytes (the previous 160-byte padded layout fetched 10% more weight
+    /// bytes per token).
     fn upload_q4_k_repacked(
         &self,
         destination: &BufferGuard,
@@ -1047,9 +1129,11 @@ impl VulkanContext {
         total_blocks: usize,
     ) -> Result<(), InferError> {
         let blocks_per_chunk = (self.staging_size / Q4_K_DEVICE_BLOCK_SIZE).max(1);
+        let qs_plane_bytes = (total_blocks as u64) * Q4_K_QS_BYTES as u64;
         let mut done = 0usize;
         while done < total_blocks {
             let count = (total_blocks - done).min(blocks_per_chunk);
+            let meta_start = count * Q4_K_QS_BYTES;
             let dst_ptr = self.staging.mapped_ptr()?;
             for i in 0..count {
                 let src_start = (done + i) * Q4_K_TYPE_SIZE;
@@ -1062,30 +1146,48 @@ impl VulkanContext {
                     })?;
                 let mut scales = [0u8; 12];
                 scales.copy_from_slice(&block[4..16]);
+                let mut meta = [0u8; Q4_K_META_BYTES];
+                meta[..4].copy_from_slice(&block[..4]);
+                for g in 0..4 {
+                    let (s0, m0) = q4_k_scale_min(2 * g, &scales);
+                    let (s1, m1) = q4_k_scale_min(2 * g + 1, &scales);
+                    let bits = (s0 as u32)
+                        | ((s1 as u32) << 6)
+                        | ((m0 as u32) << 12)
+                        | ((m1 as u32) << 18);
+                    meta[4 + g * 3] = (bits & 0xff) as u8;
+                    meta[4 + g * 3 + 1] = ((bits >> 8) & 0xff) as u8;
+                    meta[4 + g * 3 + 2] = ((bits >> 16) & 0xff) as u8;
+                }
                 // SAFETY: `dst_ptr` maps the staging allocation and
-                // `i * 160 + 160 <= count * 160 <= staging_size`.
+                // `meta_start + (i + 1) * 16 <= count * 144 <= staging_size`.
                 unsafe {
-                    let dst = dst_ptr.add(i * Q4_K_DEVICE_BLOCK_SIZE);
-                    ptr::copy_nonoverlapping(block[16..].as_ptr(), dst, 128);
-                    ptr::copy_nonoverlapping(block.as_ptr(), dst.add(128), 4);
-                    for g in 0..4 {
-                        let (s0, m0) = q4_k_scale_min(2 * g, &scales);
-                        let (s1, m1) = q4_k_scale_min(2 * g + 1, &scales);
-                        let word = u32::from_le_bytes([s0, s1, m0, m1]);
-                        ptr::copy_nonoverlapping(
-                            word.to_le_bytes().as_ptr(),
-                            dst.add(132 + g * 4),
-                            4,
-                        );
-                    }
-                    ptr::write_bytes(dst.add(148), 0, 12);
+                    ptr::copy_nonoverlapping(
+                        block[Q4_K_META_BYTES..].as_ptr(),
+                        dst_ptr.add(i * Q4_K_QS_BYTES),
+                        Q4_K_QS_BYTES,
+                    );
+                    ptr::copy_nonoverlapping(
+                        meta.as_ptr(),
+                        dst_ptr.add(meta_start + i * Q4_K_META_BYTES),
+                        Q4_K_META_BYTES,
+                    );
                 }
             }
             self.begin_command()?;
-            self.copy_staging_to_device(
+            self.copy_buffer(
+                &self.staging,
+                0,
                 destination,
-                (done * Q4_K_DEVICE_BLOCK_SIZE) as u64,
-                (count * Q4_K_DEVICE_BLOCK_SIZE) as u64,
+                (done * Q4_K_QS_BYTES) as u64,
+                (count * Q4_K_QS_BYTES) as u64,
+            )?;
+            self.copy_buffer(
+                &self.staging,
+                meta_start as u64,
+                destination,
+                qs_plane_bytes + (done * Q4_K_META_BYTES) as u64,
+                (count * Q4_K_META_BYTES) as u64,
             )?;
             self.end_submit_wait()?;
             done += count;
@@ -1165,20 +1267,31 @@ fn allocate_descriptor_set(
     Ok(set)
 }
 
-fn update_descriptor_set_specs(
+fn update_descriptor_set_specs_with<const N: usize>(
     device: &DeviceGuard,
     set: DescriptorSet,
     descriptor_type: u32,
-    specs: [(&BufferGuard, u64, u64); NUM_BINDINGS],
+    bindings: usize,
+    specs: [(&BufferGuard, u64, u64); N],
 ) -> Result<(), InferError> {
-    let infos: [loader::VkDescriptorBufferInfo; NUM_BINDINGS] =
-        std::array::from_fn(|i| loader::VkDescriptorBufferInfo {
-            buffer: specs[i].0.raw,
-            offset: specs[i].1,
-            range: specs[i].2,
-        });
-    let writes: [loader::VkWriteDescriptorSet; NUM_BINDINGS] =
-        std::array::from_fn(|i| loader::VkWriteDescriptorSet {
+    let infos: Vec<loader::VkDescriptorBufferInfo> = (0..bindings)
+        .map(|i| {
+            let (buffer, offset, range) = if i < N {
+                specs[i]
+            } else {
+                // Unused bindings: point at the first buffer with a valid
+                // range; the shaders never read them.
+                (specs[0].0, 0, specs[0].0.size)
+            };
+            loader::VkDescriptorBufferInfo {
+                buffer: buffer.raw,
+                offset,
+                range,
+            }
+        })
+        .collect();
+    let writes: Vec<loader::VkWriteDescriptorSet> = (0..bindings)
+        .map(|i| loader::VkWriteDescriptorSet {
             s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             p_next: ptr::null(),
             dst_set: set,
@@ -1189,7 +1302,8 @@ fn update_descriptor_set_specs(
             p_image_info: ptr::null(),
             p_buffer_info: &infos[i],
             p_texel_buffer_view: ptr::null(),
-        });
+        })
+        .collect();
     // SAFETY: every write points to a live buffer info entry and the set is idle.
     unsafe {
         (device.api.update_descriptor_sets)(
@@ -1203,14 +1317,45 @@ fn update_descriptor_set_specs(
     Ok(())
 }
 
-fn update_descriptor_set(
+fn update_descriptor_set_specs(
     device: &DeviceGuard,
     set: DescriptorSet,
-    buffers: [&BufferGuard; NUM_BINDINGS],
+    descriptor_type: u32,
+    specs: [(&BufferGuard, u64, u64); NUM_BINDINGS],
 ) -> Result<(), InferError> {
-    let specs: [(&BufferGuard, u64, u64); NUM_BINDINGS] =
+    update_descriptor_set_specs_with(device, set, descriptor_type, NUM_BINDINGS, specs)
+}
+
+fn update_descriptor_set<const N: usize>(
+    device: &DeviceGuard,
+    set: DescriptorSet,
+    buffers: [&BufferGuard; N],
+) -> Result<(), InferError> {
+    let specs: [(&BufferGuard, u64, u64); N] =
         std::array::from_fn(|i| (buffers[i], 0, buffers[i].size));
-    update_descriptor_set_specs(device, set, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, specs)
+    update_descriptor_set_specs_with(
+        device,
+        set,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        NUM_BINDINGS,
+        specs,
+    )
+}
+
+fn update_descriptor_set_fused<const N: usize>(
+    device: &DeviceGuard,
+    set: DescriptorSet,
+    buffers: [&BufferGuard; N],
+) -> Result<(), InferError> {
+    let specs: [(&BufferGuard, u64, u64); N] =
+        std::array::from_fn(|i| (buffers[i], 0, buffers[i].size));
+    update_descriptor_set_specs_with(
+        device,
+        set,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        FUSED_BINDINGS,
+        specs,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1320,10 +1465,15 @@ struct ShaderModules {
     q8_0_matmul: ShaderModuleGuard,
     q4_k_matmul: ShaderModuleGuard,
     q6_k_matmul: ShaderModuleGuard,
+    q4_k_ffn: ShaderModuleGuard,
+    q8_0_ffn: ShaderModuleGuard,
+    q4_k_qkv: ShaderModuleGuard,
+    q8_0_qkv: ShaderModuleGuard,
     rmsnorm: ShaderModuleGuard,
     rope: ShaderModuleGuard,
     swiglu: ShaderModuleGuard,
     attn: ShaderModuleGuard,
+    attn_static: ShaderModuleGuard,
 }
 
 struct Pipelines {
@@ -1331,12 +1481,27 @@ struct Pipelines {
     q4_k: PipelineGuard,
     q6_k: PipelineGuard,
     q8_0_matmul: PipelineGuard,
-    q4_k_matmul: PipelineGuard,
-    q6_k_matmul: PipelineGuard,
+    /// Specialization-constant instances of the Q4_K batched matmul:
+    /// indices `0..16` are `(TOK = 1..=16, FULL = 1)` for exact batches and
+    /// index `16` is `(TOK = 16, FULL = 0)` for split batches above 16.
+    q4_k_matmul_tok: Vec<PipelineGuard>,
+    /// Specialization-constant instances of the Q6_K batched matmul:
+    /// indices `0..16` are `(TOK = 1..=16, FULL = 1)` for exact batches and
+    /// index `16` is `(TOK = 16, FULL = 0)` for split batches above 16.
+    q6_k_matmul_tok: Vec<PipelineGuard>,
+    /// Fused single-token RMSNorm + SwiGLU FFN kernels.
+    ffn_q4_k: PipelineGuard,
+    ffn_q8_0: PipelineGuard,
+    /// Fused single-token RMSNorm + QKV + RoPE + KV store kernels.
+    qkv_q4_k: PipelineGuard,
+    qkv_q8_0: PipelineGuard,
+    qkv_q4_k_q6_v: PipelineGuard,
     rmsnorm: PipelineGuard,
     rope: PipelineGuard,
     swiglu: PipelineGuard,
-    attn: PipelineGuard,
+    /// Single-token attention that reads the token position from the
+    /// pre-recorded parameter buffer (replayable command buffer).
+    attn_static: PipelineGuard,
     /// Token-wise kernels bound with the dynamic-offset descriptor set layout.
     rmsnorm_b: PipelineGuard,
     rope_b: PipelineGuard,
@@ -1349,6 +1514,7 @@ impl Pipelines {
         device: &DeviceGuard,
         layout: &PipelineLayoutGuard,
         batch_layout: &PipelineLayoutGuard,
+        fused_layout: &PipelineLayoutGuard,
     ) -> Result<(ShaderModules, Pipelines), InferError> {
         let q8_0 =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matvec.spv"))?;
@@ -1362,6 +1528,14 @@ impl Pipelines {
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_matmul.spv"))?;
         let q6_k_matmul =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q6_k_matmul.spv"))?;
+        let q4_k_ffn_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_ffn.spv"))?;
+        let q8_0_ffn_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_ffn.spv"))?;
+        let q4_k_qkv_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q4_k_qkv.spv"))?;
+        let q8_0_qkv_mod =
+            ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_qkv.spv"))?;
         let rmsnorm_mod =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/rmsnorm.spv"))?;
         let rope_mod = ShaderModuleGuard::create(device, include_bytes!("../../shaders/rope.spv"))?;
@@ -1369,17 +1543,54 @@ impl Pipelines {
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/swiglu.spv"))?;
         let attn_mod =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/softmax_attn.spv"))?;
+        let attn_static_mod = ShaderModuleGuard::create(
+            device,
+            include_bytes!("../../shaders/softmax_attn_static.spv"),
+        )?;
+        let mut q4_k_matmul_tok = Vec::with_capacity(17);
+        for index in 0..17u32 {
+            let tok = if index < 16 { index + 1 } else { 16 };
+            let rows = if tok <= 8 { 2 } else { 4 };
+            let full = u32::from(index < 16);
+            q4_k_matmul_tok.push(PipelineGuard::create_specialized(
+                device,
+                layout.raw,
+                q4_k_matmul.raw,
+                &[(0, tok), (1, rows), (2, full)],
+            )?);
+        }
+        let mut q6_k_matmul_tok = Vec::with_capacity(17);
+        for index in 0..17u32 {
+            let tok = if index < 16 { index + 1 } else { 16 };
+            let full = u32::from(index < 16);
+            q6_k_matmul_tok.push(PipelineGuard::create_specialized(
+                device,
+                layout.raw,
+                q6_k_matmul.raw,
+                &[(0, tok), (2, full)],
+            )?);
+        }
         let pipelines = Pipelines {
             q8_0: PipelineGuard::create(device, layout.raw, q8_0.raw)?,
             q4_k: PipelineGuard::create(device, layout.raw, q4_k.raw)?,
             q6_k: PipelineGuard::create(device, layout.raw, q6_k.raw)?,
             q8_0_matmul: PipelineGuard::create(device, layout.raw, q8_0_matmul.raw)?,
-            q4_k_matmul: PipelineGuard::create(device, layout.raw, q4_k_matmul.raw)?,
-            q6_k_matmul: PipelineGuard::create(device, layout.raw, q6_k_matmul.raw)?,
+            q4_k_matmul_tok,
+            q6_k_matmul_tok,
+            ffn_q4_k: PipelineGuard::create(device, layout.raw, q4_k_ffn_mod.raw)?,
+            ffn_q8_0: PipelineGuard::create(device, layout.raw, q8_0_ffn_mod.raw)?,
+            qkv_q4_k: PipelineGuard::create(device, fused_layout.raw, q4_k_qkv_mod.raw)?,
+            qkv_q8_0: PipelineGuard::create(device, fused_layout.raw, q8_0_qkv_mod.raw)?,
+            qkv_q4_k_q6_v: PipelineGuard::create_specialized(
+                device,
+                fused_layout.raw,
+                q4_k_qkv_mod.raw,
+                &[(0, 1)],
+            )?,
             rmsnorm: PipelineGuard::create(device, layout.raw, rmsnorm_mod.raw)?,
             rope: PipelineGuard::create(device, layout.raw, rope_mod.raw)?,
             swiglu: PipelineGuard::create(device, layout.raw, swiglu_mod.raw)?,
-            attn: PipelineGuard::create(device, layout.raw, attn_mod.raw)?,
+            attn_static: PipelineGuard::create(device, layout.raw, attn_static_mod.raw)?,
             rmsnorm_b: PipelineGuard::create(device, batch_layout.raw, rmsnorm_mod.raw)?,
             rope_b: PipelineGuard::create(device, batch_layout.raw, rope_mod.raw)?,
             swiglu_b: PipelineGuard::create(device, batch_layout.raw, swiglu_mod.raw)?,
@@ -1393,10 +1604,15 @@ impl Pipelines {
                 q8_0_matmul,
                 q4_k_matmul,
                 q6_k_matmul,
+                q4_k_ffn: q4_k_ffn_mod,
+                q8_0_ffn: q8_0_ffn_mod,
+                q4_k_qkv: q4_k_qkv_mod,
+                q8_0_qkv: q8_0_qkv_mod,
                 rmsnorm: rmsnorm_mod,
                 rope: rope_mod,
                 swiglu: swiglu_mod,
                 attn: attn_mod,
+                attn_static: attn_static_mod,
             },
             pipelines,
         ))
@@ -1410,11 +1626,34 @@ impl Pipelines {
         }
     }
 
-    fn matmul(&self, kind: MatvecKind) -> &PipelineGuard {
+    /// Batched matmul pipeline for `kind` specialized for `batch` tokens.
+    fn matmul_for(&self, kind: MatvecKind, batch: usize) -> &PipelineGuard {
+        let index = if batch <= 16 { batch - 1 } else { 16 };
         match kind {
+            MatvecKind::Q4K => &self.q4_k_matmul_tok[index],
+            MatvecKind::Q6K => &self.q6_k_matmul_tok[index],
             MatvecKind::Q8_0 => &self.q8_0_matmul,
-            MatvecKind::Q4K => &self.q4_k_matmul,
-            MatvecKind::Q6K => &self.q6_k_matmul,
+        }
+    }
+
+    /// Fused single-token FFN pipeline for `kind`, or `None` when the fused
+    /// kernel is not available (the caller then uses the separate path).
+    fn ffn(&self, kind: MatvecKind) -> Option<&PipelineGuard> {
+        match kind {
+            MatvecKind::Q4K => Some(&self.ffn_q4_k),
+            MatvecKind::Q8_0 => Some(&self.ffn_q8_0),
+            MatvecKind::Q6K => None,
+        }
+    }
+
+    /// Fused single-token QKV+RoPE pipeline for `kind`, or `None` when the
+    /// fused kernel is not available.
+    fn qkv(&self, kind: FusedQkvKind) -> &PipelineGuard {
+        match kind {
+            FusedQkvKind::Uniform(MatvecKind::Q4K) => &self.qkv_q4_k,
+            FusedQkvKind::Uniform(MatvecKind::Q8_0) => &self.qkv_q8_0,
+            FusedQkvKind::Uniform(MatvecKind::Q6K) => &self.qkv_q4_k,
+            FusedQkvKind::Q4KQ6V => &self.qkv_q4_k_q6_v,
         }
     }
 }
@@ -1424,6 +1663,15 @@ enum MatvecKind {
     Q8_0,
     Q4K,
     Q6K,
+}
+
+/// Variant of the fused single-token RMSNorm + QKV + RoPE kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FusedQkvKind {
+    /// Q, K and V all in the same kind (`Q4_K` or `Q8_0`).
+    Uniform(MatvecKind),
+    /// Q/K in `Q4_K` and V in `Q6_K` (Qwen2.5 `Q4_K_M` recipe).
+    Q4KQ6V,
 }
 
 #[allow(dead_code)]
@@ -1447,6 +1695,11 @@ struct GpuLayer {
     ffn_up_kind: MatvecKind,
     ffn_down: BufferGuard,
     ffn_down_kind: MatvecKind,
+    /// Kind shared by gate/up when the fused RMSNorm+SwiGLU FFN kernel is
+    /// usable for this layer.
+    fused_ffn: Option<MatvecKind>,
+    /// Variant of the fused RMSNorm+QKV+RoPE kernel usable for this layer.
+    fused_qkv: Option<FusedQkvKind>,
 }
 
 #[derive(Clone, Copy)]
@@ -1463,6 +1716,10 @@ struct LayerSets {
     up: DescriptorSet,
     swiglu: DescriptorSet,
     down: DescriptorSet,
+    /// Fused RMSNorm+SwiGLU FFN descriptor set.
+    ffn: DescriptorSet,
+    /// Fused RMSNorm+QKV+RoPE descriptor set.
+    qkv: DescriptorSet,
 }
 
 struct Activations {
@@ -1480,6 +1737,7 @@ struct Activations {
     cos: BufferGuard,
     sin: BufferGuard,
     kv_staging: BufferGuard,
+    params: BufferGuard,
     dummy: BufferGuard,
     /// Host-visible download buffers for the end-of-token readbacks.
     x_download: BufferGuard,
@@ -1614,9 +1872,13 @@ pub struct GpuBackend {
     #[allow(dead_code)]
     batch_pipeline_layout: PipelineLayoutGuard,
     #[allow(dead_code)]
+    fused_pipeline_layout: PipelineLayoutGuard,
+    #[allow(dead_code)]
     set_layout: DescriptorSetLayoutGuard,
     #[allow(dead_code)]
     batch_set_layout: DescriptorSetLayoutGuard,
+    #[allow(dead_code)]
+    fused_set_layout: DescriptorSetLayoutGuard,
     #[allow(dead_code)]
     descriptor_pool: DescriptorPoolGuard,
     layers: Vec<GpuLayer>,
@@ -1636,6 +1898,11 @@ pub struct GpuBackend {
     capacity: usize,
     allocated_bytes: u64,
     budget_bytes: u64,
+    /// Compute barriers recorded for the most recent token forward.
+    last_barriers: u64,
+    /// Whether the single-token command buffer template is currently recorded
+    /// in `ctx.command_buffer` (invalidated by batched forwards).
+    prefix_template_valid: bool,
 }
 
 fn f32_bytes(values: &[f32]) -> &[u8] {
@@ -1847,19 +2114,43 @@ fn grid_for_rows(rows: usize, local: usize, what: &str) -> Result<(u32, u32, u32
 }
 
 fn grid_for_matvec(
-    _kind: MatvecKind,
+    kind: MatvecKind,
     rows: usize,
     what: &str,
 ) -> Result<(u32, u32, u32), InferError> {
-    // Every tuned matvec kernel computes 8 rows per 256-thread workgroup
-    // (one 32-lane warp per row).
-    grid_for_rows(rows, 8, what)
+    // Q8_0 matvec computes 8 rows per 256-thread workgroup (one warp per row).
+    // Q4_K and Q6_K split each row's super-block chain across two warps (4
+    // rows per workgroup), doubling the active warp count and cutting SM wave
+    // quantization on the narrow weight matrices.
+    let rows_per_wg = if kind == MatvecKind::Q8_0 { 8 } else { 4 };
+    grid_for_rows(rows, rows_per_wg, what)
 }
 
-/// Rows per workgroup of the batched matmul shaders, mirroring their
-/// `warps_per_row = next_pow2(ceil(batch / 8))` token tiling and 4 rows per
-/// warp.
-fn matmul_rows_per_workgroup(_kind: MatvecKind, batch: usize) -> usize {
+/// Rows per workgroup of the batched matmul shaders.
+///
+/// The Q4_K shader is specialized per batch shape: 2 rows per warp for up to 8
+/// tokens (`TOK <= 8`), 4 rows per warp for larger exact batches (`TOK > 8`),
+/// and `wpr = 1/2/4` warps per row for batches above 16. The Q6_K shader
+/// computes 2 rows per warp for up to 16 tokens with the same `wpr` split. A
+/// workgroup covers `ROWS * (8 / wpr)` rows. The Q8_0 shader still tiles 4
+/// rows per warp with 8 tokens per warp
+/// (`warps_per_row = next_pow2(ceil(batch/8))`).
+fn matmul_rows_per_workgroup(kind: MatvecKind, batch: usize) -> usize {
+    let warps_per_row = if batch <= 16 {
+        1
+    } else if batch <= 32 {
+        2
+    } else {
+        4
+    };
+    if kind == MatvecKind::Q4K {
+        let tok = batch.min(16);
+        let rows = if tok <= 8 { 2 } else { 4 };
+        return rows * (8 / warps_per_row);
+    }
+    if kind == MatvecKind::Q6K {
+        return 2 * (8 / warps_per_row);
+    }
     let warps_per_row = if batch <= 8 {
         1
     } else if batch <= 16 {
@@ -2001,7 +2292,7 @@ impl GpuBackend {
         .iter()
         .map(|&v| (v as u64).saturating_mul(4))
         .fold(16u64, |acc, v| acc.saturating_add(v));
-        requested = requested.saturating_add(host_act_bytes);
+        requested = requested.saturating_add(host_act_bytes).saturating_add(8);
         let batch_strides = BatchStrides::new(&config, capacity, layers);
         if output_on_gpu {
             requested = requested
@@ -2028,8 +2319,14 @@ impl GpuBackend {
         // Dynamic-offset layout for the batched per-token dispatches.
         let batch_set_layout = DescriptorSetLayoutGuard::create_dynamic(&ctx.device)?;
         let batch_pipeline_layout = PipelineLayoutGuard::create(&ctx.device, batch_set_layout.raw)?;
-        let (modules, pipelines) =
-            Pipelines::create(&ctx.device, &pipeline_layout, &batch_pipeline_layout)?;
+        let fused_set_layout = DescriptorSetLayoutGuard::create_fused(&ctx.device)?;
+        let fused_pipeline_layout = PipelineLayoutGuard::create(&ctx.device, fused_set_layout.raw)?;
+        let (modules, pipelines) = Pipelines::create(
+            &ctx.device,
+            &pipeline_layout,
+            &batch_pipeline_layout,
+            &fused_pipeline_layout,
+        )?;
 
         // Persistent activation buffers.
         let act = Activations {
@@ -2055,6 +2352,7 @@ impl GpuBackend {
                 (layers as u64) * 2 * (config.kv_dim as u64) * 4,
                 "kv_staging",
             )?,
+            params: device_buffer(&ctx, 8, "token params")?,
             dummy: host_buffer(&ctx, 4, "dummy")?,
             x_download: host_buffer(&ctx, config.n_embd, "x_download")?,
             logits_download: host_buffer(&ctx, config.vocab_size, "logits_download")?,
@@ -2153,6 +2451,26 @@ impl GpuBackend {
                 )?),
                 None => None,
             };
+            let fusable_kind =
+                |kind: MatvecKind| matches!(kind, MatvecKind::Q4K | MatvecKind::Q8_0);
+            let fused_ffn = if ffn_gate_kind == ffn_up_kind && fusable_kind(ffn_gate_kind) {
+                Some(ffn_gate_kind)
+            } else {
+                None
+            };
+            let fused_qkv = if attn_q_kind == attn_k_kind
+                && attn_q_kind == attn_v_kind
+                && fusable_kind(attn_q_kind)
+            {
+                Some(FusedQkvKind::Uniform(attn_q_kind))
+            } else if attn_q_kind == MatvecKind::Q4K
+                && attn_k_kind == MatvecKind::Q4K
+                && attn_v_kind == MatvecKind::Q6K
+            {
+                Some(FusedQkvKind::Q4KQ6V)
+            } else {
+                None
+            };
             layers_bufs.push(GpuLayer {
                 attn_norm_gamma,
                 attn_q,
@@ -2173,6 +2491,8 @@ impl GpuBackend {
                 ffn_up_kind,
                 ffn_down,
                 ffn_down_kind,
+                fused_ffn,
+                fused_qkv,
             });
         }
 
@@ -2184,7 +2504,7 @@ impl GpuBackend {
             None
         };
 
-        let static_sets = layers * 12
+        let static_sets = layers * 14
             + if output_gpu.is_some() { 2 } else { 0 }
             + if batch_act.is_some() {
                 layers * 7 + 1
@@ -2288,7 +2608,7 @@ impl GpuBackend {
                     &act.pages,
                     &act.scores,
                     &act.attn_out,
-                    dummy,
+                    &act.params,
                     dummy,
                 ],
             )?;
@@ -2373,6 +2693,41 @@ impl GpuBackend {
                     dummy,
                 ],
             )?;
+            let ffn_set = allocate()?;
+            update_descriptor_set(
+                &ctx.device,
+                ffn_set,
+                [
+                    &layer.ffn_gate,
+                    &act.x,
+                    &act.gate,
+                    &layer.ffn_up,
+                    &layer.ffn_norm_gamma,
+                ],
+            )?;
+            let qkv_set =
+                allocate_descriptor_set(&ctx.device, &descriptor_pool, &fused_set_layout)?;
+            update_descriptor_set_fused(
+                &ctx.device,
+                qkv_set,
+                [
+                    &layer.attn_q,
+                    &layer.attn_k,
+                    &layer.attn_v,
+                    &act.x,
+                    &layer.attn_norm_gamma,
+                    &act.q,
+                    &act.cos,
+                    &act.sin,
+                    &kv_keys,
+                    &kv_values,
+                    &act.kv_staging,
+                    layer.attn_q_bias.as_ref().unwrap_or(dummy),
+                    layer.attn_k_bias.as_ref().unwrap_or(dummy),
+                    layer.attn_v_bias.as_ref().unwrap_or(dummy),
+                    &act.params,
+                ],
+            )?;
             layer_sets.push(LayerSets {
                 rmsnorm_attn,
                 q: q_set,
@@ -2386,6 +2741,8 @@ impl GpuBackend {
                 up: up_set,
                 swiglu: swiglu_set,
                 down: down_set,
+                ffn: ffn_set,
+                qkv: qkv_set,
             });
         }
 
@@ -2703,8 +3060,10 @@ impl GpuBackend {
             modules,
             pipeline_layout,
             batch_pipeline_layout,
+            fused_pipeline_layout,
             set_layout,
             batch_set_layout,
+            fused_set_layout,
             descriptor_pool,
             layers: layers_bufs,
             layer_sets,
@@ -2721,6 +3080,8 @@ impl GpuBackend {
             capacity,
             allocated_bytes: requested,
             budget_bytes: device_budget,
+            last_barriers: 0,
+            prefix_template_valid: false,
         })
     }
 
@@ -2753,6 +3114,11 @@ impl GpuBackend {
     /// Effective VRAM budget enforced at load time.
     pub fn budget_bytes(&self) -> u64 {
         self.budget_bytes
+    }
+
+    /// Compute barriers recorded for the most recent single-token forward.
+    pub(crate) fn last_compute_barriers(&self) -> u64 {
+        self.last_barriers
     }
 
     /// Run the GPU layers (and the output projection when fully offloaded) for
@@ -2789,18 +3155,27 @@ impl GpuBackend {
         let align16 = |value: usize| (value + 15) & !15;
         let x_bytes = cfg.n_embd * 4;
         let half_bytes = (cfg.head_dim / 2) * 4;
-        let pages_bytes = (pos + 1) * 4;
+        let pages_bytes = self.capacity * 4;
         let off_x = 0usize;
         let off_cos = align16(off_x + x_bytes);
         let off_sin = align16(off_cos + half_bytes);
         let off_pages = align16(off_sin + half_bytes);
-        let staging_need = off_pages + pages_bytes;
+        let off_params = align16(off_pages + pages_bytes);
+        let staging_need = off_params + 8;
         if staging_need > self.ctx.staging_size {
             return Err(InferError::Vulkan(format!(
                 "Vulkan: token upload of {staging_need} bytes exceeds the staging buffer of {} bytes",
                 self.ctx.staging_size
             )));
         }
+        let page_here_u32 = token_pages
+            .get(pos)
+            .copied()
+            .ok_or(InferError::Overflow("KV page index"))?;
+        let pos32 = u32::try_from(pos).map_err(|_| InferError::Overflow("position"))?;
+        let mut params_bytes = [0u8; 8];
+        params_bytes[..4].copy_from_slice(&page_here_u32.to_le_bytes());
+        params_bytes[4..].copy_from_slice(&pos32.to_le_bytes());
         self.ctx.staging.write_bytes(off_x, f32_bytes(&scratch.x))?;
         self.ctx
             .staging
@@ -2811,6 +3186,7 @@ impl GpuBackend {
         self.ctx
             .staging
             .write_bytes(off_pages, u32_bytes(&token_pages[..=pos]))?;
+        self.ctx.staging.write_bytes(off_params, &params_bytes)?;
 
         let n_embd = u32::try_from(cfg.n_embd).map_err(|_| InferError::Overflow("n_embd"))?;
         let n_ff = u32::try_from(cfg.n_ff).map_err(|_| InferError::Overflow("n_ff"))?;
@@ -2821,230 +3197,275 @@ impl GpuBackend {
         let kv_dim = u32::try_from(cfg.kv_dim).map_err(|_| InferError::Overflow("kv_dim"))?;
         let capacity =
             u32::try_from(self.capacity).map_err(|_| InferError::Overflow("capacity"))?;
-        let pos32 = u32::try_from(pos).map_err(|_| InferError::Overflow("position"))?;
         let vocab = u32::try_from(cfg.vocab_size).map_err(|_| InferError::Overflow("vocab"))?;
         let page_here = token_pages[pos];
         let scale = 1.0_f32 / (cfg.head_dim as f32).sqrt();
         let half = cfg.head_dim / 2;
-
-        self.ctx.begin_command()?;
-        self.ctx.copy_buffer(
-            &self.ctx.staging,
-            off_x as u64,
-            &self.act.x,
-            0,
-            x_bytes as u64,
-        )?;
-        self.ctx.copy_buffer(
-            &self.ctx.staging,
-            off_cos as u64,
-            &self.act.cos,
-            0,
-            half_bytes as u64,
-        )?;
-        self.ctx.copy_buffer(
-            &self.ctx.staging,
-            off_sin as u64,
-            &self.act.sin,
-            0,
-            half_bytes as u64,
-        )?;
-        self.ctx.copy_buffer(
-            &self.ctx.staging,
-            off_pages as u64,
-            &self.act.pages,
-            0,
-            pages_bytes as u64,
-        )?;
-        self.ctx.barrier_transfer_to_compute()?;
-        for layer_idx in 0..self.gpu_layers {
-            let layer = &self.layers[layer_idx];
-            let sets = self.layer_sets[layer_idx];
-            let layer32 =
-                u32::try_from(layer_idx).map_err(|_| InferError::Overflow("layer index"))?;
-            // 1. RMSNorm(attn_norm) -> norm
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.rmsnorm,
-                &self.pipeline_layout,
-                sets.rmsnorm_attn,
-                &[n_embd, cfg.rms_eps.to_bits()],
-                (1, 1, 1),
-                true,
-            )?;
-            // 2. Q/K/V projections (with optional attention biases).
-            let q_flags = u32::from(layer.attn_q_bias.is_some());
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.attn_q_kind),
-                &self.pipeline_layout,
-                sets.q,
-                &[n_embd, n_embd, q_flags, 0],
-                grid_for_matvec(layer.attn_q_kind, cfg.n_embd, "attn_q")?,
-                false,
-            )?;
-            let k_flags = u32::from(layer.attn_k_bias.is_some());
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.attn_k_kind),
-                &self.pipeline_layout,
-                sets.k,
-                &[kv_dim, n_embd, k_flags, 0],
-                grid_for_matvec(layer.attn_k_kind, cfg.kv_dim, "attn_k")?,
-                false,
-            )?;
-            let v_flags = u32::from(layer.attn_v_bias.is_some());
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.attn_v_kind),
-                &self.pipeline_layout,
-                sets.v,
-                &[kv_dim, n_embd, v_flags, 0],
-                grid_for_matvec(layer.attn_v_kind, cfg.kv_dim, "attn_v")?,
-                true,
-            )?;
-            // 3. RoPE + KV cache store + staging mirror.
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.rope,
-                &self.pipeline_layout,
-                sets.rope,
-                &[
-                    n_head, n_head_kv, head_dim, layer32, page_here, capacity, kv_dim, 0,
-                ],
-                grid_for_rows(cfg.n_head * half, 64, "rope")?,
-                true,
-            )?;
-            // 4. Causal attention.
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.attn,
-                &self.pipeline_layout,
-                sets.attn,
-                &[
-                    n_head,
-                    n_head_kv,
-                    head_dim,
-                    kv_dim,
-                    layer32,
-                    capacity,
-                    pos32,
-                    scale.to_bits(),
-                ],
-                (n_head, 1, 1),
-                true,
-            )?;
-            // 5. Attention output projection + residual into x.
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.attn_o_kind),
-                &self.pipeline_layout,
-                sets.o,
-                &[n_embd, n_embd, 2, 0],
-                grid_for_matvec(layer.attn_o_kind, cfg.n_embd, "attn_output")?,
-                true,
-            )?;
-            // 6. RMSNorm(ffn_norm) -> norm
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.rmsnorm,
-                &self.pipeline_layout,
-                sets.rmsnorm_ffn,
-                &[n_embd, cfg.rms_eps.to_bits()],
-                (1, 1, 1),
-                true,
-            )?;
-            // 7. FFN gate/up projections.
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.ffn_gate_kind),
-                &self.pipeline_layout,
-                sets.gate,
-                &[n_ff, n_embd, 0, 0],
-                grid_for_matvec(layer.ffn_gate_kind, cfg.n_ff, "ffn_gate")?,
-                false,
-            )?;
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.ffn_up_kind),
-                &self.pipeline_layout,
-                sets.up,
-                &[n_ff, n_embd, 0, 0],
-                grid_for_matvec(layer.ffn_up_kind, cfg.n_ff, "ffn_up")?,
-                true,
-            )?;
-            // 8. SwiGLU.
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.swiglu,
-                &self.pipeline_layout,
-                sets.swiglu,
-                &[n_ff],
-                grid_for_rows(cfg.n_ff, 64, "swiglu")?,
-                true,
-            )?;
-            // 9. FFN down projection + residual into x.
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(layer.ffn_down_kind),
-                &self.pipeline_layout,
-                sets.down,
-                &[n_embd, n_ff, 2, 0],
-                grid_for_matvec(layer.ffn_down_kind, cfg.n_embd, "ffn_down")?,
-                true,
-            )?;
-        }
-        if self.output_on_gpu {
-            let output = self
-                .output
-                .as_ref()
-                .ok_or_else(|| InferError::Vulkan("Vulkan: missing output buffers".to_string()))?;
-            record_dispatch(
-                &self.ctx,
-                &self.pipelines.rmsnorm,
-                &self.pipeline_layout,
-                output.sets.rmsnorm,
-                &[n_embd, cfg.rms_eps.to_bits()],
-                (1, 1, 1),
-                true,
-            )?;
-            record_dispatch(
-                &self.ctx,
-                self.pipelines.matvec(output.kind),
-                &self.pipeline_layout,
-                output.sets.matvec,
-                &[vocab, n_embd, 0, 0],
-                grid_for_matvec(output.kind, cfg.vocab_size, "output")?,
-                true,
-            )?;
-        }
-        self.ctx.barrier_compute_to_transfer()?;
-        self.ctx.copy_buffer(
-            &self.act.kv_staging,
-            0,
-            &self.act.kv_download,
-            0,
-            ((self.gpu_layers * 2 * cfg.kv_dim) * 4) as u64,
-        )?;
-        if self.output_on_gpu {
+        let template_capable = self.layers.iter().all(|layer| layer.fused_qkv.is_some());
+        let needs_record = !template_capable || !self.prefix_template_valid;
+        if needs_record {
+            self.ctx.reset_barrier_count();
+            self.ctx.begin_command()?;
             self.ctx.copy_buffer(
-                &self.act.logits,
-                0,
-                &self.act.logits_download,
-                0,
-                (cfg.vocab_size * 4) as u64,
-            )?;
-        } else {
-            self.ctx.copy_buffer(
+                &self.ctx.staging,
+                off_x as u64,
                 &self.act.x,
                 0,
-                &self.act.x_download,
-                0,
-                (cfg.n_embd * 4) as u64,
+                x_bytes as u64,
             )?;
+            self.ctx.copy_buffer(
+                &self.ctx.staging,
+                off_cos as u64,
+                &self.act.cos,
+                0,
+                half_bytes as u64,
+            )?;
+            self.ctx.copy_buffer(
+                &self.ctx.staging,
+                off_sin as u64,
+                &self.act.sin,
+                0,
+                half_bytes as u64,
+            )?;
+            self.ctx.copy_buffer(
+                &self.ctx.staging,
+                off_pages as u64,
+                &self.act.pages,
+                0,
+                pages_bytes as u64,
+            )?;
+            self.ctx
+                .copy_buffer(&self.ctx.staging, off_params as u64, &self.act.params, 0, 8)?;
+            self.ctx.barrier_transfer_to_compute()?;
+            for layer_idx in 0..self.gpu_layers {
+                let layer = &self.layers[layer_idx];
+                let sets = self.layer_sets[layer_idx];
+                let layer32 =
+                    u32::try_from(layer_idx).map_err(|_| InferError::Overflow("layer index"))?;
+                let q_bias = u32::from(layer.attn_q_bias.is_some());
+                let k_bias = u32::from(layer.attn_k_bias.is_some());
+                let v_bias = u32::from(layer.attn_v_bias.is_some());
+                if let Some(kind) = layer.fused_qkv {
+                    let pipeline = self.pipelines.qkv(kind);
+                    let bias_flags = q_bias | (k_bias << 1) | (v_bias << 2);
+                    record_dispatch(
+                        &self.ctx,
+                        pipeline,
+                        &self.fused_pipeline_layout,
+                        sets.qkv,
+                        &[
+                            n_embd,
+                            kv_dim,
+                            head_dim,
+                            layer32,
+                            page_here,
+                            capacity,
+                            cfg.rms_eps.to_bits(),
+                            bias_flags,
+                        ],
+                        grid_for_rows(cfg.n_embd / 2 + cfg.kv_dim, 8, "qkv_rope")?,
+                        true,
+                    )?;
+                } else {
+                    // 1. RMSNorm(attn_norm) -> norm
+                    record_dispatch(
+                        &self.ctx,
+                        &self.pipelines.rmsnorm,
+                        &self.pipeline_layout,
+                        sets.rmsnorm_attn,
+                        &[n_embd, cfg.rms_eps.to_bits()],
+                        (1, 1, 1),
+                        true,
+                    )?;
+                    // 2. Q/K/V projections (with optional attention biases).
+                    record_dispatch(
+                        &self.ctx,
+                        self.pipelines.matvec(layer.attn_q_kind),
+                        &self.pipeline_layout,
+                        sets.q,
+                        &[n_embd, n_embd, q_bias, 0],
+                        grid_for_matvec(layer.attn_q_kind, cfg.n_embd, "attn_q")?,
+                        false,
+                    )?;
+                    record_dispatch(
+                        &self.ctx,
+                        self.pipelines.matvec(layer.attn_k_kind),
+                        &self.pipeline_layout,
+                        sets.k,
+                        &[kv_dim, n_embd, k_bias, 0],
+                        grid_for_matvec(layer.attn_k_kind, cfg.kv_dim, "attn_k")?,
+                        false,
+                    )?;
+                    record_dispatch(
+                        &self.ctx,
+                        self.pipelines.matvec(layer.attn_v_kind),
+                        &self.pipeline_layout,
+                        sets.v,
+                        &[kv_dim, n_embd, v_bias, 0],
+                        grid_for_matvec(layer.attn_v_kind, cfg.kv_dim, "attn_v")?,
+                        true,
+                    )?;
+                    // 3. RoPE + KV cache store + staging mirror.
+                    record_dispatch(
+                        &self.ctx,
+                        &self.pipelines.rope,
+                        &self.pipeline_layout,
+                        sets.rope,
+                        &[
+                            n_head, n_head_kv, head_dim, layer32, page_here, capacity, kv_dim, 0,
+                        ],
+                        grid_for_rows(cfg.n_head * half, 64, "rope")?,
+                        true,
+                    )?;
+                }
+                // 4. Causal attention.
+                record_dispatch(
+                    &self.ctx,
+                    &self.pipelines.attn_static,
+                    &self.pipeline_layout,
+                    sets.attn,
+                    &[
+                        n_head,
+                        n_head_kv,
+                        head_dim,
+                        kv_dim,
+                        layer32,
+                        capacity,
+                        pos32,
+                        scale.to_bits(),
+                    ],
+                    (n_head, 1, 1),
+                    true,
+                )?;
+                // 5. Attention output projection + residual into x.
+                record_dispatch(
+                    &self.ctx,
+                    self.pipelines.matvec(layer.attn_o_kind),
+                    &self.pipeline_layout,
+                    sets.o,
+                    &[n_embd, n_embd, 2, 0],
+                    grid_for_matvec(layer.attn_o_kind, cfg.n_embd, "attn_output")?,
+                    true,
+                )?;
+                if let Some(kind) = layer.fused_ffn {
+                    let pipeline = self.pipelines.ffn(kind).ok_or_else(|| {
+                        InferError::Vulkan("Vulkan: missing fused FFN pipeline".to_string())
+                    })?;
+                    record_dispatch(
+                        &self.ctx,
+                        pipeline,
+                        &self.fused_pipeline_layout,
+                        sets.ffn,
+                        &[n_ff, n_embd, cfg.rms_eps.to_bits(), 0],
+                        grid_for_rows(cfg.n_ff, 8, "ffn_swiglu")?,
+                        true,
+                    )?;
+                } else {
+                    // 6. RMSNorm(ffn_norm) -> norm
+                    record_dispatch(
+                        &self.ctx,
+                        &self.pipelines.rmsnorm,
+                        &self.pipeline_layout,
+                        sets.rmsnorm_ffn,
+                        &[n_embd, cfg.rms_eps.to_bits()],
+                        (1, 1, 1),
+                        true,
+                    )?;
+                    // 7. FFN gate/up projections.
+                    record_dispatch(
+                        &self.ctx,
+                        self.pipelines.matvec(layer.ffn_gate_kind),
+                        &self.pipeline_layout,
+                        sets.gate,
+                        &[n_ff, n_embd, 0, 0],
+                        grid_for_matvec(layer.ffn_gate_kind, cfg.n_ff, "ffn_gate")?,
+                        false,
+                    )?;
+                    record_dispatch(
+                        &self.ctx,
+                        self.pipelines.matvec(layer.ffn_up_kind),
+                        &self.pipeline_layout,
+                        sets.up,
+                        &[n_ff, n_embd, 0, 0],
+                        grid_for_matvec(layer.ffn_up_kind, cfg.n_ff, "ffn_up")?,
+                        true,
+                    )?;
+                    // 8. SwiGLU.
+                    record_dispatch(
+                        &self.ctx,
+                        &self.pipelines.swiglu,
+                        &self.pipeline_layout,
+                        sets.swiglu,
+                        &[n_ff],
+                        grid_for_rows(cfg.n_ff, 64, "swiglu")?,
+                        true,
+                    )?;
+                }
+                // 9. FFN down projection + residual into x.
+                record_dispatch(
+                    &self.ctx,
+                    self.pipelines.matvec(layer.ffn_down_kind),
+                    &self.pipeline_layout,
+                    sets.down,
+                    &[n_embd, n_ff, 2, 0],
+                    grid_for_matvec(layer.ffn_down_kind, cfg.n_embd, "ffn_down")?,
+                    true,
+                )?;
+            }
+            if self.output_on_gpu {
+                let output = self.output.as_ref().ok_or_else(|| {
+                    InferError::Vulkan("Vulkan: missing output buffers".to_string())
+                })?;
+                record_dispatch(
+                    &self.ctx,
+                    &self.pipelines.rmsnorm,
+                    &self.pipeline_layout,
+                    output.sets.rmsnorm,
+                    &[n_embd, cfg.rms_eps.to_bits()],
+                    (1, 1, 1),
+                    true,
+                )?;
+                record_dispatch(
+                    &self.ctx,
+                    self.pipelines.matvec(output.kind),
+                    &self.pipeline_layout,
+                    output.sets.matvec,
+                    &[vocab, n_embd, 0, 0],
+                    grid_for_matvec(output.kind, cfg.vocab_size, "output")?,
+                    true,
+                )?;
+            }
+            self.ctx.barrier_compute_to_transfer()?;
+            self.ctx.copy_buffer(
+                &self.act.kv_staging,
+                0,
+                &self.act.kv_download,
+                0,
+                ((self.gpu_layers * 2 * cfg.kv_dim) * 4) as u64,
+            )?;
+            if self.output_on_gpu {
+                self.ctx.copy_buffer(
+                    &self.act.logits,
+                    0,
+                    &self.act.logits_download,
+                    0,
+                    (cfg.vocab_size * 4) as u64,
+                )?;
+            } else {
+                self.ctx.copy_buffer(
+                    &self.act.x,
+                    0,
+                    &self.act.x_download,
+                    0,
+                    (cfg.n_embd * 4) as u64,
+                )?;
+            }
+            self.ctx.barrier_transfer_to_host()?;
+            self.ctx.end_record()?;
+            self.last_barriers = self.ctx.barrier_count();
+            self.prefix_template_valid = template_capable;
         }
-        self.ctx.barrier_transfer_to_host()?;
-        self.ctx.end_submit_wait()?;
+        self.ctx.submit_wait_recorded()?;
 
         // Mirror the freshly written KV vectors into the CPU arena so the
         // prefix cache stays authoritative and interoperable.
@@ -3092,6 +3513,8 @@ impl GpuBackend {
         start_pos: usize,
         logits_from: usize,
     ) -> Result<(), InferError> {
+        self.prefix_template_valid = false;
+        self.ctx.reset_barrier_count();
         if batch == 0 {
             return Ok(());
         }
@@ -3245,7 +3668,7 @@ impl GpuBackend {
             let q_flags = u32::from(layer.attn_q_bias.is_some());
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.attn_q_kind),
+                self.pipelines.matmul_for(layer.attn_q_kind, batch),
                 &self.pipeline_layout,
                 bsets.q,
                 &[
@@ -3257,7 +3680,7 @@ impl GpuBackend {
             let k_flags = u32::from(layer.attn_k_bias.is_some());
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.attn_k_kind),
+                self.pipelines.matmul_for(layer.attn_k_kind, batch),
                 &self.pipeline_layout,
                 bsets.k,
                 &[
@@ -3269,7 +3692,7 @@ impl GpuBackend {
             let v_flags = u32::from(layer.attn_v_bias.is_some());
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.attn_v_kind),
+                self.pipelines.matmul_for(layer.attn_v_kind, batch),
                 &self.pipeline_layout,
                 bsets.v,
                 &[
@@ -3349,7 +3772,7 @@ impl GpuBackend {
             // 5. Batched attention output projection + residual into x.
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.attn_o_kind),
+                self.pipelines.matmul_for(layer.attn_o_kind, batch),
                 &self.pipeline_layout,
                 bsets.o,
                 &[n_embd32, n_embd32, 2, batch32, ne_stride, ne_stride, 0, 0],
@@ -3374,7 +3797,7 @@ impl GpuBackend {
             // 7. Batched FFN gate/up projections.
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.ffn_gate_kind),
+                self.pipelines.matmul_for(layer.ffn_gate_kind, batch),
                 &self.pipeline_layout,
                 bsets.gate,
                 &[n_ff32, n_embd32, 0, batch32, ne_stride, ff_stride, 0, 0],
@@ -3383,7 +3806,7 @@ impl GpuBackend {
             )?;
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.ffn_up_kind),
+                self.pipelines.matmul_for(layer.ffn_up_kind, batch),
                 &self.pipeline_layout,
                 bsets.up,
                 &[n_ff32, n_embd32, 0, batch32, ne_stride, ff_stride, 0, 0],
@@ -3408,7 +3831,7 @@ impl GpuBackend {
             // 9. Batched FFN down projection + residual into x.
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(layer.ffn_down_kind),
+                self.pipelines.matmul_for(layer.ffn_down_kind, batch),
                 &self.pipeline_layout,
                 bsets.down,
                 &[n_embd32, n_ff32, 2, batch32, ff_stride, ne_stride, 0, 0],
@@ -3444,7 +3867,7 @@ impl GpuBackend {
             }
             record_dispatch(
                 &self.ctx,
-                self.pipelines.matmul(output.kind),
+                self.pipelines.matmul_for(output.kind, logits_batch),
                 &self.pipeline_layout,
                 batch_gpu.output_sets.matmul,
                 &[
@@ -3481,6 +3904,7 @@ impl GpuBackend {
         )?;
         self.ctx.barrier_transfer_to_host()?;
         self.ctx.end_submit_wait()?;
+        self.last_barriers = self.ctx.barrier_count();
 
         let vocab = cfg.vocab_size;
         if logits_from < batch {

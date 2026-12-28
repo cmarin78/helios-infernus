@@ -46,6 +46,7 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[256];
+shared float combine[8];
 
 float signed_byte(uint b) {
     return float(int(b) - int((b & 128u) << 1u));
@@ -93,7 +94,10 @@ vec4 decode_q4(uint ql, uint qh) {
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint row = gl_WorkGroupID.x * 8u + (lid >> 5u);
+    uint warp = lid >> 5u;
+    uint row_pair = warp >> 1u;
+    uint warp_part = warp & 1u;
+    uint row = gl_WorkGroupID.x * 4u + row_pair;
     uint lane = lid & 31u;
     float acc = 0.0;
     if (row < p.rows) {
@@ -103,8 +107,12 @@ void main() {
         uint task = lane & 15u;
         uint hf = task >> 3u;
         uint w = task & 7u;
-        for (uint b0 = 0u; b0 < blocks; b0 += 2u) {
-            uint b = b0 + sub;
+        uint iterations = (blocks + 1u) >> 1u;
+        uint split = (iterations + 1u) >> 1u;
+        uint start = warp_part == 0u ? 0u : split;
+        uint end = warp_part == 0u ? split : iterations;
+        for (uint it = start; it < end; ++it) {
+            uint b = (it << 1u) + sub;
             if (b < blocks) {
                 uint base = row_base + b * 53u;
                 float d = unpackHalf2x16(words[base + 52u]).x;
@@ -152,8 +160,13 @@ void main() {
     if (lane < 1u) {
         partial[lid] += partial[lid + 1u];
     }
-    if (lane == 0u && row < p.rows) {
-        float out_acc = partial[lid];
+    barrier();
+    if (lane == 0u) {
+        combine[warp] = partial[lid];
+    }
+    barrier();
+    if (lane == 0u && warp_part == 0u && row < p.rows) {
+        float out_acc = combine[warp] + combine[warp + 1u];
         if ((p.flags & 1u) != 0u) {
             out_acc += bias[row];
         }

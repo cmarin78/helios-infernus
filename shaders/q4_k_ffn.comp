@@ -1,0 +1,194 @@
+// Fused RMSNorm + SwiGLU FFN for one token (Q4_K gate/up weights):
+//   inv    = 1 / sqrt(mean(x^2) + eps)
+//   xnorm  = (x * inv) * ffn_norm_gamma
+//   gate_r = dot(W_gate[r], xnorm)
+//   up_r   = dot(W_up[r], xnorm)
+//   out[r] = silu(gate_r) * up_r
+//
+// One workgroup of 256 threads computes inv_rms once, then each of the 8 warps
+// computes ONE gate row and the matching up row (8 output rows per
+// workgroup). Keeping one row pair per warp preserves the high workgroup count
+// and memory-level parallelism of the separate matvecs while sharing the
+// staged activation (x * inv * gamma) between gate and up.
+//
+// The RMSNorm reduction, accumulation order, shared-memory reduction tree and
+// `silu(g) * u` expression are identical to `rmsnorm.comp` + `q4_k_matvec.comp`
+// + `swiglu.comp`, so the output is bit-identical to the separate sequence.
+//
+// Weight layout: compact two-plane Q4_K layout (128-byte qs + 16-byte meta per
+// block, 144 bytes per 256 weights).
+// Bindings:
+//   0 gate weights, 1 x, 2 out, 3 up weights, 4 gamma.
+// Push constants: rows, cols, eps (f32), pad.
+//
+// The embedded `q4_k_ffn.spv` is the compiled SPIR-V equivalent of this shader
+// (compiled with `glslangValidator -V --target-env vulkan1.0` and verified with
+// `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer GateWeights { uint words_g[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 3) readonly buffer UpWeights { uint words_u[]; };
+layout(std430, binding = 4) readonly buffer Gamma { vec4 gamma4[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    float eps;
+    uint pad;
+} p;
+
+shared float partial[512];
+
+void q4_k_group_scales(
+    uint g,
+    uint m1,
+    uint m2,
+    uint m3,
+    out uint s0,
+    out uint s1,
+    out uint mn0,
+    out uint mn1
+) {
+    uint byte_off = g * 3u;
+    uint word_index = byte_off >> 2u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint rel = word_index == 0u ? m1 : (word_index == 1u ? m2 : m3);
+    uint next = word_index == 0u ? m2 : m3;
+    uint hi = shift == 0u ? 0u : (next << (32u - shift));
+    uint bits = ((rel >> shift) | hi) & 0xffffffu;
+    s0 = bits & 63u;
+    s1 = (bits >> 6u) & 63u;
+    mn0 = (bits >> 12u) & 63u;
+    mn1 = (bits >> 18u) & 63u;
+}
+
+void scales_to_weights(
+    uint qw,
+    uint h0,
+    uint m1,
+    uint m2,
+    uint m3,
+    uint g,
+    out vec4 wlo,
+    out vec4 whi
+) {
+    float d = unpackHalf2x16(h0).x;
+    float dmin = unpackHalf2x16(h0).y;
+    uint s0;
+    uint s1;
+    uint mn0;
+    uint mn1;
+    q4_k_group_scales(g, m1, m2, m3, s0, s1, mn0, mn1);
+    float d1 = d * float(s0);
+    float d2 = d * float(s1);
+    float m1f = dmin * float(mn0);
+    float m2f = dmin * float(mn1);
+    vec4 qlo = vec4(
+        float(qw & 15u),
+        float((qw >> 8u) & 15u),
+        float((qw >> 16u) & 15u),
+        float((qw >> 24u) & 15u)
+    );
+    vec4 qhi = vec4(
+        float((qw >> 4u) & 15u),
+        float((qw >> 12u) & 15u),
+        float((qw >> 20u) & 15u),
+        float(qw >> 28u)
+    );
+    wlo = qlo * d1 - vec4(m1f);
+    whi = qhi * d2 - vec4(m2f);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint n4 = p.cols >> 2u;
+    float sum = 0.0;
+    for (uint i = lid; i < n4; i += 256u) {
+        vec4 v = x4[i];
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    partial[lid] = sum;
+    barrier();
+    if (lid < 32u) {
+        uint base = lid * 8u;
+        partial[256u + lid] = partial[base] + partial[base + 1u]
+            + partial[base + 2u] + partial[base + 3u] + partial[base + 4u]
+            + partial[base + 5u] + partial[base + 6u] + partial[base + 7u];
+    }
+    barrier();
+    float total = 0.0;
+    for (uint k = 0u; k < 32u; ++k) {
+        total += partial[256u + k];
+    }
+    float inv = 1.0 / sqrt(total / float(p.cols) + p.eps);
+    barrier();
+
+    uint row = gl_WorkGroupID.x * 8u + warp;
+    bool keep = row < p.rows;
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    uint blocks = p.cols >> 8u;
+    uint meta_base = p.rows * blocks * 32u;
+    uint g = lane >> 3u;
+    uint w = lane & 7u;
+    uint row_block = row * blocks;
+    uint row_qs = row_block * 32u;
+    uint row_meta = meta_base + row_block * 4u;
+    for (uint b = 0u; b < blocks; ++b) {
+        uint xbase4 = b * 64u + g * 16u + w;
+        vec4 xraw0 = x4[xbase4];
+        vec4 xraw1 = x4[xbase4 + 8u];
+        vec4 xnorm0 = (xraw0 * inv) * gamma4[xbase4];
+        vec4 xnorm1 = (xraw1 * inv) * gamma4[xbase4 + 8u];
+        if (keep) {
+            uint qs = row_qs + b * 32u;
+            uint meta = row_meta + b * 4u;
+            vec4 wlo;
+            vec4 whi;
+            scales_to_weights(
+                words_g[qs + lane],
+                words_g[meta],
+                words_g[meta + 1u],
+                words_g[meta + 2u],
+                words_g[meta + 3u],
+                g,
+                wlo,
+                whi
+            );
+            acc_g += dot(wlo, xnorm0) + dot(whi, xnorm1);
+            scales_to_weights(
+                words_u[qs + lane],
+                words_u[meta],
+                words_u[meta + 1u],
+                words_u[meta + 2u],
+                words_u[meta + 3u],
+                g,
+                wlo,
+                whi
+            );
+            acc_u += dot(wlo, xnorm0) + dot(whi, xnorm1);
+        }
+    }
+    partial[lid * 2u] = acc_g;
+    partial[lid * 2u + 1u] = acc_u;
+    barrier();
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            partial[lid * 2u] += partial[(lid + off) * 2u];
+            partial[lid * 2u + 1u] += partial[(lid + off) * 2u + 1u];
+        }
+        barrier();
+    }
+    if (lane == 0u && keep) {
+        float gv = partial[lid * 2u];
+        float uv = partial[lid * 2u + 1u];
+        float silu = gv / (1.0 + exp(-gv));
+        outv[row] = silu * uv;
+    }
+}

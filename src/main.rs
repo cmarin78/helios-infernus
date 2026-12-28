@@ -668,6 +668,9 @@ fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     if let Some(rss) = peak_rss_kib() {
         println!("peak_rss_kib: {rss}");
     }
+    if let Some(barriers) = engine.model().gpu_last_compute_barriers() {
+        println!("compute_barriers_last_token: {barriers}");
+    }
     Ok(())
 }
 

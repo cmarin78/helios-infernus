@@ -1,0 +1,100 @@
+// Causal grouped-query attention for one query token, reading its logical
+// position from binding 6 so a pre-recorded command buffer can be replayed
+// across tokens without re-recording. Identical math and synchronization to
+// `softmax_attn.comp`.
+//
+// Bindings:
+//   0 q, 1 keys, 2 values, 3 pages, 4 scores, 5 out,
+//   6 params (u32[2]: [0] = current KV page id, [1] = logical position).
+// Push constants: n_head, n_head_kv, head_dim, kv_dim, layer, capacity, pos
+// (unused, kept for push-layout compatibility), scale.
+//
+// The embedded `softmax_attn_static.spv` is the compiled SPIR-V equivalent of
+// this shader (compiled with `glslangValidator -V --target-env vulkan1.0` and
+// verified with `spirv-val --target-env vulkan1.0`).
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer Keys { float keys[]; };
+layout(std430, binding = 2) readonly buffer Values { float values[]; };
+layout(std430, binding = 3) readonly buffer Pages { uint pages[]; };
+layout(std430, binding = 4) buffer Scores { float scores[]; };
+layout(std430, binding = 5) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 6) readonly buffer Params { uint params[]; };
+
+layout(push_constant) uniform ParamsPush {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint kv_dim;
+    uint layer;
+    uint capacity;
+    uint pos;
+    float scale;
+} p;
+
+shared float partial[128];
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint pos = params[1];
+    uint group = p.n_head / p.n_head_kv;
+    uint kv_off = (head / group) * p.head_dim;
+    uint score_base = head * p.capacity;
+    uint q_base = head * p.head_dim;
+
+    for (uint t = lid; t <= pos; t += 128u) {
+        uint page = pages[t];
+        uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
+        float dot = 0.0;
+        for (uint j = 0u; j < p.head_dim; ++j) {
+            dot += q[q_base + j] * keys[kbase + j];
+        }
+        scores[score_base + t] = dot * p.scale;
+    }
+    barrier();
+
+    float local_max = uintBitsToFloat(0xff800000u);
+    for (uint t = lid; t <= pos; t += 128u) {
+        local_max = max(local_max, scores[score_base + t]);
+    }
+    partial[lid] = local_max;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] = max(partial[lid], partial[lid + off]);
+        }
+        barrier();
+    }
+    float maxv = partial[0];
+
+    float sum = 0.0;
+    for (uint t = lid; t <= pos; t += 128u) {
+        float e = exp(scores[score_base + t] - maxv);
+        scores[score_base + t] = e;
+        sum += e;
+    }
+    barrier();
+    partial[lid] = sum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    float inv_sum = 1.0 / partial[0];
+
+    if (lid < p.head_dim) {
+        float acc = 0.0;
+        for (uint t = 0u; t <= pos; ++t) {
+            uint page = pages[t];
+            uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + lid;
+            acc += scores[score_base + t] * inv_sum * values[vbase];
+        }
+        outv[q_base + lid] = acc;
+    }
+}

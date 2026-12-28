@@ -30,6 +30,7 @@
 //   2 y        (f32[rows])
 //   3 bias     (f32[rows], only read when flags & 1)
 //   4 residual (f32[rows], only read when flags & 2)
+//   5 weight meta view (uvec4)
 //
 // Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
 //
@@ -45,6 +46,7 @@ layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 2) writeonly buffer Y { float y[]; };
 layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
 layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+layout(std430, binding = 5) readonly buffer Meta { uvec4 meta4[]; };
 
 layout(push_constant) uniform Params {
     uint rows;
@@ -87,21 +89,19 @@ void q4_k_group_scales(
 
 void block_dots(
     uint qs_word,
-    uint h0,
-    uint m1,
-    uint m2,
-    uint m3,
+    uint meta_idx,
     uint g,
     uint xbase4,
     inout float acc
 ) {
-    float d = unpackHalf2x16(h0).x;
-    float dmin = unpackHalf2x16(h0).y;
+    uvec4 m = meta4[meta_idx];
+    float d = unpackHalf2x16(m.x).x;
+    float dmin = unpackHalf2x16(m.x).y;
     uint s0;
     uint s1;
     uint mn0;
     uint mn1;
-    q4_k_group_scales(g, m1, m2, m3, s0, s1, mn0, mn1);
+    q4_k_group_scales(g, m.y, m.z, m.w, s0, s1, mn0, mn1);
     float d1 = d * float(s0);
     float d2 = d * float(s1);
     float m1f = dmin * float(mn0);
@@ -130,7 +130,7 @@ void main() {
     uint warp = lid >> 5u;
     uint row_pair = warp >> 1u;
     uint warp_part = warp & 1u;
-    uint row = gl_WorkGroupID.x * 4u + row_pair;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u + row_pair;
     uint lane = lid & 31u;
     float acc = 0.0;
     if (row < p.rows) {
@@ -138,18 +138,15 @@ void main() {
         uint split = (blocks + 1u) >> 1u;
         uint start = warp_part == 0u ? 0u : split;
         uint end = warp_part == 0u ? split : blocks;
-        uint meta_base = p.rows * blocks * 32u;
+        uint meta_base = p.rows * blocks * 8u;
         uint g = lane >> 3u;
         uint w = lane & 7u;
         for (uint b = start; b < end; ++b) {
             uint qs_base = (row * blocks + b) * 32u;
-            uint meta = meta_base + (row * blocks + b) * 4u;
+            uint meta = meta_base + row * blocks + b;
             block_dots(
                 words[qs_base + lane],
-                words[meta],
-                words[meta + 1u],
-                words[meta + 2u],
-                words[meta + 3u],
+                meta,
                 g,
                 b * 64u + g * 16u + w,
                 acc

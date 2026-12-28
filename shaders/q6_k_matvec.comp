@@ -97,7 +97,7 @@ void main() {
     uint warp = lid >> 5u;
     uint row_pair = warp >> 1u;
     uint warp_part = warp & 1u;
-    uint row = gl_WorkGroupID.x * 4u + row_pair;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u + row_pair;
     uint lane = lid & 31u;
     float acc = 0.0;
     if (row < p.rows) {

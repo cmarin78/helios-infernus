@@ -19,7 +19,7 @@
 | **Phase 3B** — `Q6_K` Support (`7B`/`14B`) | `feat/phase3b-q6k` | `../helios-infer-phase3b-q6k` | *(small follow-up)* | [`prompts/PHASE_3B_Q6K_DEEPSEEK.md`](../prompts/PHASE_3B_Q6K_DEEPSEEK.md) | `DONE` (merged `93fad6b`) |
 | **Phase 4** — Speculative + WFQ | `feat/phase4-speculative-wfq` | `../helios-infer-phase4` | [`specs/PHASE_4_SPECULATIVE_WFQ.md`](../specs/PHASE_4_SPECULATIVE_WFQ.md) | [`prompts/PHASE_4_DEEPSEEK.md`](../prompts/PHASE_4_DEEPSEEK.md) | `DONE` (merged `c7cd2ec`) |
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
-| **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `READY_TO_DISPATCH` |
+| **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -94,6 +94,19 @@
 - `llama.cpp` CUDA (`b12284`, `1,058.18 MiB` closure): solo `30.03 tok/s` (P1) / `30.09 tok/s` (P2); prefill `41.84 ms` (5 tok) / `56.98 ms` (13 tok); VRAM `9,341 MiB`.
 - `helios-infer` Vulkan (`1.02 MiB`, `0` C/CUDA deps): solo `20.82 tok/s` (P1) / `20.79 tok/s` (P2); prefill `68.43 ms` / `128.13 ms`; **spec `k=4` `43.29 tok/s` (`+44.2%` vs CUDA) / `45.26 tok/s` (`+50.4%` vs CUDA)**.
 
+## Verified Phase 6 Vulkan Bandwidth + `1.58-bit` Ternary (`a35ba3c`)
+
+- **Stripped binary:** **`1,108,824 B`** (`1.06 MiB`, `< 2 MB`), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`82 passed, 0 failed`), `spirv-val --target-env vulkan1.0` PASS on all 10 `.spv`.
+- **`Qwen2.5-14B-Instruct-Q4_K_M` (RTX 4060 Ti, 64 tok, `temp=0`, SHA-256 greedy byte-identical):**
+  - Solo: `20.82 → 26.56 tok/s` (P1) / `20.79 → 26.50 tok/s` (P2) — **`88.4%` of `llama.cpp` CUDA `30.03 tok/s`**!
+  - Prefill: `P1` `68.43 → 51.30 ms` (`vs 41.84 ms` CUDA) · `P2` `128.13 → 95.06 ms` (`vs 56.98 ms` CUDA).
+  - **Spec `k=4` (`0.5B` draft):** **`P1` `54.43 tok/s` (`+81.3%` vs CUDA)** · **`P2` `56.70 tok/s` (`+88.4%` vs CUDA)**!
+  - Measured barrier ceiling: ~`3.05 ms/token` sits in `432` per-token compute barriers (without touching `softmax_attn`/`rope`).
+- **`src/ternary.rs` (`1.58-bit` base-3 prototype):**
+  - Footprint: **`0.2109 B/weight`** (`3.54 MB` vs `9.44 MB` `Q4_K` vs `17.83 MB` `Q8_0` at `4096×4096`).
+  - Finding: CPU base-3 unpacking is compute-bound (`1.6 GB/s` AVX2 vs `23.1 GB/s` `Q8_0`); future fast ternary should use **2-bit SIMD/LUT** or **GPU bit-sliced** packing.
+
 ## Next Single Action
 
-Dispatch `prompts/PHASE_6_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase6` (Track A: close solo Vulkan gap vs `30.03 tok/s` CUDA + Track B: isolated `1.58-bit` ternary prototype & bandwidth microbench).
+Choose next direction: (a) local server mode / `nano-llm` integration under `nano-jail` for Synap or Helios, (b) fuse layers / cut the 432 barriers (requires `softmax_attn.comp` + `rope.comp`) to push solo `14B` past `30 tok/s` CUDA and `7B` spec past **`100+ tok/s`**, or (c) replace base-3 with **2-bit SIMD/LUT** ternary.

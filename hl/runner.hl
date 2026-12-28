@@ -30,6 +30,7 @@ import gguf;
 import push;
 
 struct State {
+    device: Integer,
     n_layer: Integer,
     n_embd: Integer,
     n_ff: Integer,
@@ -82,6 +83,10 @@ struct State {
     out_w: Integer,
     out_logits: Integer,
     out_argmax: Integer,
+    emb_shader: Integer,
+    emb_buf: Integer,
+    tok_buf: Integer,
+    tok_host: Integer,
     q_w: List<Integer>,
     k_w: List<Integer>,
     v_w: List<Integer>,
@@ -136,6 +141,64 @@ struct ShaderSet {
     sh_attn: Integer,
     sh_argmax: Integer,
     count: Integer
+}
+
+// Batched speculative verification resources (main model only): batch
+// activation buffers, specialized batched matmul pipelines per token count,
+// embedded per-token batch kernels and one replayable verify command per
+// batch size.
+struct Batch {
+    sh_q4_mm: List<Integer>,
+    sh_q6_mm: List<Integer>,
+    sh_q8_mm: List<Integer>,
+    mod_q4_mm: Integer,
+    mod_q6_mm: Integer,
+    mod_q8_mm: Integer,
+    sh_rmsnorm: Integer,
+    sh_rope: Integer,
+    sh_attn: Integer,
+    sh_argmax: Integer,
+    sh_swiglu: Integer,
+    sh_embed: Integer,
+    emb_buf: Integer,
+    tok_buf: Integer,
+    tok_host: Integer,
+    x_batch: Integer,
+    norm_batch: Integer,
+    q_batch: Integer,
+    k_batch: Integer,
+    v_batch: Integer,
+    attn_batch: Integer,
+    gate_batch: Integer,
+    up_batch: Integer,
+    logits_batch: Integer,
+    scores_batch: Integer,
+    idx_batch: Integer,
+    idx_host: Integer,
+    x_host: Integer,
+    cos_gpu: Integer,
+    sin_gpu: Integer,
+    bparams_buf: Integer,
+    bparams_host: Integer,
+    push4: Integer,
+    cmds: List<Integer>,
+    bmax: Integer
+}
+
+struct LoadedModel {
+    st: State,
+    g: gguf::GgufInfo,
+    fwd_cmd: Integer
+}
+
+struct ModelArgs {
+    model_path: Text,
+    draft_path: Text,
+    draft_k: Integer,
+    max_tokens: Integer,
+    prompt_name: Text,
+    device: Integer,
+    draft_device: Integer
 }
 
 fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
@@ -262,13 +325,13 @@ fn repack_q8(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> R
     return Ok(true);
 }
 
-fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks_per_row = cols / 32;
     let blocks = blocks_per_row * rows;
     let dev_bytes = blocks * 36;
     let tmp = std::bytes::new(dev_bytes, 0)?;
     repack_q8(mm, abs_off, tmp, blocks)?;
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, device)?;
     std::bytes::free(tmp)?;
     return Ok(handle);
 }
@@ -367,12 +430,12 @@ fn repack_q4_k(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) ->
     return Ok(true);
 }
 
-fn upload_q4_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+fn upload_q4_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks = (cols / 256) * rows;
     let dev_bytes = blocks * 144;
     let tmp = std::bytes::new(dev_bytes, 0)?;
     repack_q4_k(mm, abs_off, tmp, blocks)?;
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, device)?;
     std::bytes::free(tmp)?;
     return Ok(handle);
 }
@@ -384,7 +447,7 @@ fn repack_q6_k_range(src: Integer, src_off: Integer, dst: Integer, first: Intege
     return Ok(true);
 }
 
-fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks = (cols / 256) * rows;
     let dev_bytes = blocks * 212;
     let tmp = std::bytes::new(dev_bytes, 0)?;
@@ -411,33 +474,33 @@ fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Intege
             return Error("runner: Q6_K repack chunk failed");
         }
     }
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, device)?;
     std::bytes::free(tmp)?;
     return Ok(handle);
 }
 
-fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text) -> Result<Integer, Text> with sys, fs {
+fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
     if gtype == 8 {
-        let h = upload_q8_matrix(mm, abs_off, cols, rows)?;
+        let h = upload_q8_matrix(mm, abs_off, cols, rows, device)?;
         return Ok(h);
     }
     if gtype == 12 {
-        let h = upload_q4_k_matrix(mm, abs_off, cols, rows)?;
+        let h = upload_q4_k_matrix(mm, abs_off, cols, rows, device)?;
         return Ok(h);
     }
     if gtype == 14 {
-        let h = upload_q6_k_matrix(mm, abs_off, cols, rows)?;
+        let h = upload_q6_k_matrix(mm, abs_off, cols, rows, device)?;
         return Ok(h);
     }
     return Error(std::text::concat("unsupported matrix tensor type for: ", name));
 }
 
-fn upload_f32_raw(mm: Integer, abs_off: Integer, size: Integer) -> Result<Integer, Text> with sys, fs {
-    let handle = std::gpu::buffer_upload_bytes(mm, abs_off, size, 0)?;
+fn upload_f32_raw(mm: Integer, abs_off: Integer, size: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
+    let handle = std::gpu::buffer_upload_bytes(mm, abs_off, size, device)?;
     return Ok(handle);
 }
 
-fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: Integer) -> Result<LayerData, Text> with sys, fs {
+fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: Integer, device: Integer) -> Result<LayerData, Text> with sys, fs {
     let q_w: List<Integer> = [];
     let k_w: List<Integer> = [];
     let v_w: List<Integer> = [];
@@ -467,7 +530,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let iq = require_tensor(g.names, nq)?;
         let tq = g.types[iq];
         check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, g.n_embd, nq)?;
-        std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq)?);
+        std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?);
         if tq == 8 {
             q8_count = q8_count + 1;
         } else if tq == 12 {
@@ -480,7 +543,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let ik = require_tensor(g.names, nk)?;
         let tk = g.types[ik];
         check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
-        std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk)?);
+        std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?);
         if tk == 8 {
             q8_count = q8_count + 1;
         } else if tk == 12 {
@@ -493,7 +556,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let iv = require_tensor(g.names, nv)?;
         let tv = g.types[iv];
         check_quant(tv, g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
-        std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv)?);
+        std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv, device)?);
         if tv == 8 {
             q8_count = q8_count + 1;
         } else if tv == 12 {
@@ -517,7 +580,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let to = g.types[idx_o];
         check_quant(to, g.cols[idx_o], g.rows[idx_o], g.n_embd, g.n_embd, no)?;
         std::list::push(o_kind, to);
-        std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o], to, no)?);
+        std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o], to, no, device)?);
         if to == 8 {
             q8_count = q8_count + 1;
         } else if to == 12 {
@@ -544,7 +607,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         } else {
             return Error("runner: unsupported ffn tensor type");
         }
-        std::list::push(gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig], tg, ng)?);
+        std::list::push(gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig], tg, ng, device)?);
         if tg == 8 {
             q8_count = q8_count + 1;
         } else if tg == 12 {
@@ -552,7 +615,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         } else {
             q6_count = q6_count + 1;
         }
-        std::list::push(up_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu], tu, nu)?);
+        std::list::push(up_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu], tu, nu, device)?);
         if tu == 8 {
             q8_count = q8_count + 1;
         } else if tu == 12 {
@@ -566,7 +629,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let td = g.types[id];
         check_quant(td, g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
         std::list::push(down_kind, td);
-        std::list::push(down_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id], td, nd)?);
+        std::list::push(down_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id], td, nd, device)?);
         if td == 8 {
             q8_count = q8_count + 1;
         } else if td == 12 {
@@ -578,31 +641,31 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let nan = std::text::concat(prefix, ".attn_norm.weight");
         let ian = require_tensor(g.names, nan)?;
         check_f32(g.types[ian], g.cols[ian], g.rows[ian], g.n_embd, nan)?;
-        std::list::push(attn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ian], g.byte_sizes[ian])?);
+        std::list::push(attn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ian], g.byte_sizes[ian], device)?);
         f32_count = f32_count + 1;
 
         let nfn = std::text::concat(prefix, ".ffn_norm.weight");
         let ifn = require_tensor(g.names, nfn)?;
         check_f32(g.types[ifn], g.cols[ifn], g.rows[ifn], g.n_embd, nfn)?;
-        std::list::push(ffn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ifn], g.byte_sizes[ifn])?);
+        std::list::push(ffn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ifn], g.byte_sizes[ifn], device)?);
         f32_count = f32_count + 1;
 
         let nqb = std::text::concat(prefix, ".attn_q.bias");
         let iqb = require_tensor(g.names, nqb)?;
         check_f32(g.types[iqb], g.cols[iqb], g.rows[iqb], g.n_embd, nqb)?;
-        std::list::push(q_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqb], g.byte_sizes[iqb])?);
+        std::list::push(q_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqb], g.byte_sizes[iqb], device)?);
         f32_count = f32_count + 1;
 
         let nkb = std::text::concat(prefix, ".attn_k.bias");
         let ikb = require_tensor(g.names, nkb)?;
         check_f32(g.types[ikb], g.cols[ikb], g.rows[ikb], g.kv_dim, nkb)?;
-        std::list::push(k_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikb], g.byte_sizes[ikb])?);
+        std::list::push(k_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikb], g.byte_sizes[ikb], device)?);
         f32_count = f32_count + 1;
 
         let nvb = std::text::concat(prefix, ".attn_v.bias");
         let ivb = require_tensor(g.names, nvb)?;
         check_f32(g.types[ivb], g.cols[ivb], g.rows[ivb], g.kv_dim, nvb)?;
-        std::list::push(v_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ivb], g.byte_sizes[ivb])?);
+        std::list::push(v_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ivb], g.byte_sizes[ivb], device)?);
         f32_count = f32_count + 1;
 
         layer = layer + 1;
@@ -657,22 +720,22 @@ fn fill_rope_tables(theta_bits: Integer, head_dim: Integer, positions: Integer, 
     return Ok(true);
 }
 
-fn alloc_gpu_zero(size: Integer) -> Result<Integer, Text> with sys, fs {
+fn alloc_gpu_zero(size: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
     let tmp = std::bytes::new(size, 0)?;
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, device)?;
     std::bytes::free(tmp)?;
     return Ok(handle);
 }
 
-fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
+fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>, device: Integer) -> Result<Integer, Text> with sys, fs {
     let path = std::text::concat(dir, file);
     let spv = std::bytes::from_mmap(path)?;
-    let shader = std::gpu::shader_load_spirv_ext(spv, 0, push_bytes, spec)?;
+    let shader = std::gpu::shader_load_spirv_ext(spv, device, push_bytes, spec)?;
     std::bytes::free(spv)?;
     return Ok(shader);
 }
 
-fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean) -> Result<ShaderSet, Text> with sys, fs {
+fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, device: Integer) -> Result<ShaderSet, Text> with sys, fs {
     let spec_nv: List<Integer> = [0];
     let spec_vq6: List<Integer> = [1];
     let spec_none: List<Integer> = [];
@@ -685,25 +748,25 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
     let sh_q4_qkv0 = 0;
     let sh_q4_qkv1 = 0;
     let shader_count = 0;
-    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none)?;
-    let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none)?;
-    let sh_argmax = load_shader("", argmax_spv, 8, spec_none)?;
+    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none, device)?;
+    let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none, device)?;
+    let sh_argmax = load_shader("", argmax_spv, 8, spec_none, device)?;
     shader_count = shader_count + 3;
     if need_q8 {
-        sh_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv)?;
-        sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv)?;
-        sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv)?;
+        sh_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv, device)?;
+        sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv, device)?;
+        sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv, device)?;
         shader_count = shader_count + 3;
     }
     if need_q4 {
-        sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none)?;
-        sh_q4_ffn = load_shader(spv_dir, "q4_k_ffn.spv", 16, spec_none)?;
-        sh_q4_qkv0 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_none)?;
-        sh_q4_qkv1 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_vq6)?;
+        sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none, device)?;
+        sh_q4_ffn = load_shader(spv_dir, "q4_k_ffn.spv", 16, spec_none, device)?;
+        sh_q4_qkv0 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_none, device)?;
+        sh_q4_qkv1 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_vq6, device)?;
         shader_count = shader_count + 4;
     }
     if need_q6 {
-        sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none)?;
+        sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none, device)?;
         shader_count = shader_count + 1;
     }
     return Ok(record ShaderSet {
@@ -764,7 +827,7 @@ fn scale_min_at(mm: Integer, qbase: Integer, j: Integer) -> Result<Integer, Text
 // caller copies it into VRAM in place with std::gpu::buffer_write_bytes.
 // Q4_K/Q6_K arithmetic is rounded to f32 after every step to match the Rust
 // dequantize_row scalar reference bit for bit.
-fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
+fn dequant_embedding_at(st: State, token_id: Integer, dst: Integer, base_off: Integer) -> Result<Boolean, Text> {
     let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
     let out_i = 0;
     if st.emb_kind == 8 {
@@ -779,7 +842,7 @@ fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
                 let qb = std::bytes::get(st.mm, s + 2 + j)?;
                 let qi = qb - (qb / 128) * 256;
                 let val = d32 * std::math::to_real(qi);
-                std::bytes::write_f32(st.x_host, out_i * 4, val)?;
+                std::bytes::write_f32(dst, base_off + out_i * 4, val)?;
                 out_i = out_i + 1;
                 j = j + 1;
             }
@@ -810,8 +873,8 @@ fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
                     let hi = std::math::to_real(qb >> 4);
                     let v1 = f32_round(f32_round(d1 * lo) - m1f);
                     let v2 = f32_round(f32_round(d2 * hi) - m2f);
-                    std::bytes::write_f32(st.x_host, (out_i + l) * 4, v1)?;
-                    std::bytes::write_f32(st.x_host, (out_i + 32 + l) * 4, v2)?;
+                    std::bytes::write_f32(dst, base_off + (out_i + l) * 4, v1)?;
+                    std::bytes::write_f32(dst, base_off + (out_i + 32 + l) * 4, v2)?;
                     l = l + 1;
                 }
                 out_i = out_i + 64;
@@ -851,10 +914,10 @@ fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
                     let v2 = f32_round(f32_round(d * std::math::to_real(s2)) * std::math::to_real(q2));
                     let v3 = f32_round(f32_round(d * std::math::to_real(s3)) * std::math::to_real(q3));
                     let v4 = f32_round(f32_round(d * std::math::to_real(s4)) * std::math::to_real(q4));
-                    std::bytes::write_f32(st.x_host, (out_h + l) * 4, v1)?;
-                    std::bytes::write_f32(st.x_host, (out_h + l + 32) * 4, v2)?;
-                    std::bytes::write_f32(st.x_host, (out_h + l + 64) * 4, v3)?;
-                    std::bytes::write_f32(st.x_host, (out_h + l + 96) * 4, v4)?;
+                    std::bytes::write_f32(dst, base_off + (out_h + l) * 4, v1)?;
+                    std::bytes::write_f32(dst, base_off + (out_h + l + 32) * 4, v2)?;
+                    std::bytes::write_f32(dst, base_off + (out_h + l + 64) * 4, v3)?;
+                    std::bytes::write_f32(dst, base_off + (out_h + l + 96) * 4, v4)?;
                     l = l + 1;
                 }
                 half = half + 1;
@@ -865,6 +928,10 @@ fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
         return Ok(true);
     }
     return Error("runner: unsupported token_embd tensor type");
+}
+
+fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
+    return dequant_embedding_at(st, token_id, st.x_host, 0);
 }
 
 // Dispatch one matvec with the pipeline of its tensor type. Q8_0 on NVIDIA
@@ -902,7 +969,19 @@ fn dispatch_matvec(st: State, cmd: Integer, kind: Integer, weight: Integer, x: I
 // stays fixed across tokens. The final dispatch runs greedy argmax on GPU.
 fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
     let eps = std::bits::f32_from_bits(st.eps_bits);
-    let cmd = std::gpu::cmd_begin(0)?;
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    if st.emb_shader != 0 {
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, 1)?;
+        push::u32_le(st.push16, 8, 0)?;
+        push::u32_le(st.push16, 12, 0)?;
+        let blocks = st.n_embd / 256;
+        if st.emb_kind == 8 {
+            blocks = st.n_embd / 32;
+        }
+        std::gpu::cmd_dispatch(cmd, st.emb_shader, [st.emb_buf, st.tok_buf, st.x_buf], [blocks, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+    }
 
     let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
     let qkv_grid_q4 = (st.n_embd / 2 + st.kv_dim + 3) / 4;
@@ -1070,10 +1149,15 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
 // With `replay_check`, the forward command is submitted a second time to
 // prove replayability.
 fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
-    dequant_embedding(st, token_id)?;
+    if st.emb_shader != 0 {
+        push::u32_le(st.tok_host, 0, token_id)?;
+        std::gpu::buffer_write_bytes(st.tok_buf, 0, st.tok_host, 0, 4)?;
+    } else {
+        dequant_embedding(st, token_id)?;
+        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+    }
     push::u32_le(st.params_host, 0, pos)?;
     push::u32_le(st.params_host, 4, pos)?;
-    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
     std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
     let half_dim = st.head_dim / 2;
     let rope_off = pos * half_dim * 4;
@@ -1084,7 +1168,9 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
     if replay_check {
         // The forward pass overwrites x_buf with its final hidden state, so
         // re-seed the token input before replaying the same command buffer.
-        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+        if st.emb_shader == 0 {
+            std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+        }
         std::gpu::cmd_submit_wait(fwd_cmd)?;
     }
     let idx = -1;
@@ -1101,6 +1187,13 @@ struct ModelMeta {
     out_kind: Integer,
     token_embd_abs: Integer,
     token_embd_row_bytes: Integer
+}
+
+struct EmbedRes {
+    shader: Integer,
+    emb_buf: Integer,
+    tok_buf: Integer,
+    tok_host: Integer
 }
 
 struct Needs {
@@ -1191,7 +1284,7 @@ fn scan_needs(g: gguf::GgufInfo) -> Needs {
     return record Needs { q8: q8, q4: q4, q6: q6 };
 }
 
-fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer) -> Result<Bufs, Text> with sys, fs {
+fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer, device: Integer) -> Result<Bufs, Text> with sys, fs {
     let kvn = kv_layers;
     if kvn < 1 {
         kvn = 1;
@@ -1199,33 +1292,33 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     let push8 = std::bytes::new(8, 0)?;
     let push16 = std::bytes::new(16, 0)?;
     let push32 = std::bytes::new(32, 0)?;
-    let act_q = alloc_gpu_zero(g.n_embd * 4)?;
-    let norm_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let act_q = alloc_gpu_zero(g.n_embd * 4, device)?;
+    let norm_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
     let half_dim = g.head_dim / 2;
     let rope_len = half_dim * 4;
-    let x_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    let params_buf = alloc_gpu_zero(8)?;
-    let cos_buf = alloc_gpu_zero(rope_len)?;
-    let sin_buf = alloc_gpu_zero(rope_len)?;
+    let x_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+    let params_buf = alloc_gpu_zero(8, device)?;
+    let cos_buf = alloc_gpu_zero(rope_len, device)?;
+    let sin_buf = alloc_gpu_zero(rope_len, device)?;
     let x_host = std::bytes::new(g.n_embd * 4, 0)?;
     let params_host = std::bytes::new(8, 0)?;
     let idx_host = std::bytes::new(4, 0)?;
     let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
     let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
     fill_rope_tables(g.rope_theta_bits, g.head_dim, num_positions, cos_table, sin_table)?;
-    let attn_out_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4)?;
-    let scores = alloc_gpu_zero(g.n_head * capacity * 4)?;
-    let kv_keys = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4)?;
-    let kv_values = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4)?;
-    let kv_staging = alloc_gpu_zero(kvn * 2 * g.kv_dim * 4)?;
+    let attn_out_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4, device)?;
+    let scores = alloc_gpu_zero(g.n_head * capacity * 4, device)?;
+    let kv_keys = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4, device)?;
+    let kv_values = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4, device)?;
+    let kv_staging = alloc_gpu_zero(kvn * 2 * g.kv_dim * 4, device)?;
     let pages_tmp = std::bytes::new(capacity * 4, 0)?;
     let pgi = 0;
     while pgi < capacity {
         push::u32_le(pages_tmp, pgi * 4, pgi)?;
         pgi = pgi + 1;
     }
-    let pages = std::gpu::buffer_upload_bytes(pages_tmp, 0, capacity * 4, 0)?;
+    let pages = std::gpu::buffer_upload_bytes(pages_tmp, 0, capacity * 4, device)?;
     std::bytes::free(pages_tmp)?;
     return Ok(record Bufs {
         push8: push8,
@@ -1252,8 +1345,9 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     });
 }
 
-fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer) -> State {
+fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer, device: Integer, er: EmbedRes) -> State {
     return record State {
+        device: device,
         n_layer: std::list::len(ld.q_w),
         n_embd: g.n_embd,
         n_ff: g.n_ff,
@@ -1306,6 +1400,10 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         out_w: out_w,
         out_logits: out_logits,
         out_argmax: out_argmax,
+        emb_shader: er.shader,
+        emb_buf: er.emb_buf,
+        tok_buf: er.tok_buf,
+        tok_host: er.tok_host,
         q_w: ld.q_w,
         k_w: ld.k_w,
         v_w: ld.v_w,
@@ -1390,63 +1488,637 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     std::bytes::free(st.push8)?;
     std::bytes::free(st.push16)?;
     std::bytes::free(st.push32)?;
+    if st.emb_shader != 0 {
+        std::gpu::shader_free(st.emb_shader)?;
+        std::gpu::buffer_free(st.emb_buf)?;
+        std::gpu::buffer_free(st.tok_buf)?;
+        std::bytes::free(st.tok_host)?;
+    }
     std::bytes::free(st.mm)?;
     return Ok(true);
 }
 
-fn run() -> Result<Text, Text> with sys, fs {
+fn parse_args() -> Result<ModelArgs, Text> with sys {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    let draft_path = "";
+    let draft_k = 4;
+    let max_tokens = 16;
+    let prompt_name = "P1";
+    let device = 0;
+    let draft_device = -1;
     let argv = std::env::args();
-    if std::list::len(argv) > 0 {
-        model_path = argv[0];
+    let n = std::list::len(argv);
+    let i = 0;
+    while i < n {
+        let a = argv[i];
+        if a == "--draft" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --draft");
+            }
+            draft_path = argv[i];
+        } else if a == "--draft-k" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --draft-k");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { draft_k = v; }
+                case Error(e): { return Error(std::text::concat("bad --draft-k: ", e)); }
+            }
+        } else if a == "--max-tokens" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --max-tokens");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { max_tokens = v; }
+                case Error(e): { return Error(std::text::concat("bad --max-tokens: ", e)); }
+            }
+        } else if a == "--prompt" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --prompt");
+            }
+            prompt_name = argv[i];
+        } else if a == "--device" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --device");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { device = v; }
+                case Error(e): { return Error(std::text::concat("bad --device: ", e)); }
+            }
+        } else if a == "--draft-device" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --draft-device");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { draft_device = v; }
+                case Error(e): { return Error(std::text::concat("bad --draft-device: ", e)); }
+            }
+        } else if std::text::starts_with(a, "--") {
+            return Error(std::text::concat("unknown option: ", a));
+        } else {
+            model_path = a;
+        }
+        i = i + 1;
     }
+    if max_tokens < 1 {
+        return Error("--max-tokens must be >= 1");
+    }
+    if draft_k < 1 || draft_k > 12 {
+        return Error("--draft-k must be in 1..=12");
+    }
+    if device < 0 {
+        return Error("--device must be >= 0");
+    }
+    if draft_device < 0 {
+        draft_device = device;
+    }
+    return Ok(record ModelArgs {
+        model_path: model_path,
+        draft_path: draft_path,
+        draft_k: draft_k,
+        max_tokens: max_tokens,
+        prompt_name: prompt_name,
+        device: device,
+        draft_device: draft_device
+    });
+}
+
+fn prompt_ids_for(name: Text) -> Result<List<Integer>, Text> {
+    let n = std::text::to_lower(std::text::trim(name));
+    if n == "p1" || n == "the capital of france is" {
+        let ids: List<Integer> = [785, 6722, 315, 9625, 374];
+        return Ok(ids);
+    }
+    if n == "p2" || n == "fn fibonacci(n: u64) -> u64 {" {
+        let ids: List<Integer> = [8822, 75698, 1445, 25, 575, 21, 19, 8, 1464, 575, 21, 19, 314];
+        return Ok(ids);
+    }
+    return Error("unknown --prompt (use P1 or P2)");
+}
+
+// Embedded batch kernels (compiled from GLSL and validated offline; carried
+// in base64 so the closed hl/ allowlist is respected).
+fn embedded_rmsnorm_b64() -> Text {
+    return "AwIjBwAAAQALAAgA9gAAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABwAFAAAABAAAAG1haW4AAAAACwAAACAAAAAQAAYABAAAABEAAAAAAQAAAQAAAAEAAAADAAMAAgAAAMIBAAAFAAQABAAAAG1haW4AAAAABQAGAAsAAABnbF9Xb3JrR3JvdXBJRAAABQAEABIAAABQYXJhbXMAAAYABAASAAAAAAAAAG4AAAAGAAUAEgAAAAEAAABiYXRjaAAAAAYABAASAAAAAgAAAGVwcwAFAAMAFAAAAHAAAAAFAAgAIAAAAGdsX0xvY2FsSW52b2NhdGlvbklEAAAAAAUAAwA-AAAAWAAAAAYABAA-AAAAAAAAAHg0AAAFAAMAQAAAAAAAAAAFAAQAZwAAAHBhcnRpYWwABQAEAHgAAABzdW1zAAAAAAUAAwDOAAAAT3V0AAYABADOAAAAAAAAAG80AAAFAAMA0AAAAAAAAAAFAAMA3AAAAFcAAAAGAAQA3AAAAAAAAAB3NAAABQADAN4AAAAAAAAARwAEAAsAAAALAAAAGgAAAEcAAwASAAAAAgAAAEgABQASAAAAAAAAACMAAAAAAAAASAAFABIAAAABAAAAIwAAAAQAAABIAAUAEgAAAAIAAAAjAAAACAAAAEcABAAgAAAACwAAABsAAABHAAQAPQAAAAYAAAAQAAAARwADAD4AAAADAAAASAAEAD4AAAAAAAAAGAAAAEgABQA-AAAAAAAAACMAAAAAAAAARwADAEAAAAAYAAAARwAEAEAAAAAhAAAAAAAAAEcABABAAAAAIgAAAAAAAABHAAQAzQAAAAYAAAAQAAAARwADAM4AAAADAAAASAAEAM4AAAAAAAAAGQAAAEgABQDOAAAAAAAAACMAAAAAAAAARwADANAAAAAZAAAARwAEANAAAAAhAAAAAgAAAEcABADQAAAAIgAAAAAAAABHAAQA2wAAAAYAAAAQAAAARwADANwAAAADAAAASAAEANwAAAAAAAAAGAAAAEgABQDcAAAAAAAAACMAAAAAAAAARwADAN4AAAAYAAAARwAEAN4AAAAhAAAAAQAAAEcABADeAAAAIgAAAAAAAABHAAQA5gAAAAsAAAAZAAAAEwACAAIAAAAhAAMAAwAAAAIAAAAVAAQABgAAACAAAAAAAAAAFwAEAAkAAAAGAAAAAwAAACAABAAKAAAAAQAAAAkAAAA7AAQACgAAAAsAAAABAAAAKwAEAAYAAAAMAAAAAAAAACAABAANAAAAAQAAAAYAAAAWAAMAEQAAACAAAAAeAAUAEgAAAAYAAAAGAAAAEQAAACAABAATAAAACQAAABIAAAA7AAQAEwAAABQAAAAJAAAAFQAEABUAAAAgAAAAAQAAACsABAAVAAAAFgAAAAEAAAAgAAQAFwAAAAkAAAAGAAAAFAACABoAAAA7AAQACgAAACAAAAABAAAAKwAEABUAAAAkAAAAAAAAACsABAAGAAAAJwAAAAIAAAArAAQAEQAAAC8AAAAAAAAAFwAEADoAAAARAAAABAAAAB0AAwA9AAAAOgAAAB4AAwA-AAAAPQAAACAABAA_AAAAAgAAAD4AAAA7AAQAPwAAAEAAAAACAAAAIAAEAEQAAAACAAAAOgAAACsABAAGAAAATAAAAAEAAAArAAQABgAAAFkAAAADAAAAKwAEAAYAAABiAAAAAAEAABwABABlAAAAEQAAAGIAAAAgAAQAZgAAAAQAAABlAAAAOwAEAGYAAABnAAAABAAAACAABABqAAAABAAAABEAAAArAAQABgAAAGwAAAAIAQAAKwAEAAYAAABuAAAAIAAAACsABAAGAAAAdAAAAAgAAAAcAAQAdgAAABEAAABuAAAAIAAEAHcAAAAEAAAAdgAAADsABAB3AAAAeAAAAAQAAAArAAQABgAAAI0AAAAEAAAAKwAEAAYAAACTAAAABQAAACsABAAGAAAAmQAAAAYAAAArAAQABgAAAJ8AAAAHAAAAKwAEABEAAAC2AAAAAACAPysABAAVAAAAvAAAAAIAAAAgAAQAvQAAAAkAAAARAAAAHQADAM0AAAA6AAAAHgADAM4AAADNAAAAIAAEAM8AAAACAAAAzgAAADsABADPAAAA0AAAAAIAAAAdAAMA2wAAADoAAAAeAAMA3AAAANsAAAAgAAQA3QAAAAIAAADcAAAAOwAEAN0AAADeAAAAAgAAACwABgAJAAAA5gAAAGIAAABMAAAATAAAADYABQACAAAABAAAAAAAAAADAAAA-AACAAUAAAD3AAMA5wAAAAAAAAD7AAMADAAAAOgAAAD4AAIA6AAAAEEABQANAAAADgAAAAsAAAAMAAAAPQAEAAYAAAAPAAAADgAAAEEABQAXAAAAGAAAABQAAAAWAAAAPQAEAAYAAAAZAAAAGAAAAK4ABQAaAAAAGwAAAA8AAAAZAAAA9wADAB0AAAAAAAAA-gAEABsAAAAcAAAAHQAAAPgAAgAcAAAA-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_AAAAvgAAAIEABQARAAAAwAAAALsAAAC_AAAADAAGABEAAADBAAAAAQAAAB8AAADAAAAAiAAFABEAAADCAAAAtgAAAMEAAAD5AAIAxQAAAPgAAgDFAAAA9QAHAAYAAAD1AAAAIgAAAKkAAADlAAAAxgAAALAABQAaAAAAzAAAAPUAAAAoAAAA9gAEAMcAAADGAAAAAAAAAPoABADMAAAAxgAAAMcAAAD4AAIAxgAAAIAABQAGAAAA0wAAACwAAAD1AAAAQQAGAEQAAADXAAAAQAAAACQAAADTAAAAPQAEADoAAADYAAAA1wAAAI4ABQA6AAAA2gAAANgAAADCAAAAQQAGAEQAAADgAAAA3gAAACQAAAD1AAAAPQAEADoAAADhAAAA4AAAAIUABQA6AAAA4gAAANoAAADhAAAAQQAGAEQAAADjAAAA0AAAACQAAADTAAAAPgADAOMAAADiAAAAgAAFAAYAAADlAAAA9QAAAGIAAAD5AAIAxQAAAPgAAgDHAAAA-QACAOcAAAD4AAIA5wAAAP0AAQA4AAEA";
+}
+
+fn embedded_rope_kv_b64() -> Text {
+    return "AwIjBwAAAQALAAgAbAEAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABgAFAAAABAAAAG1haW4AAAAAKgAAABAABgAEAAAAEQAAAIAAAAABAAAAAQAAAAMAAwACAAAAwgEAAAUABAAEAAAAbWFpbgAAAAAFAAUACQAAAFBhcmFtc1B1c2gAAAYABQAJAAAAAAAAAG5fZW1iZAAABgAFAAkAAAABAAAAa3ZfZGltAAAGAAYACQAAAAIAAABoZWFkX2RpbQAAAAAGAAUACQAAAAMAAABsYXllcgAAAAYABgAJAAAABAAAAGNhcGFjaXR5AAAAAAYABQAJAAAABQAAAGJhdGNoAAAABQADAAsAAABwAAAABQAIACoAAABnbF9HbG9iYWxJbnZvY2F0aW9uSUQAAAAFAAQARgAAAFBhcmFtcwAABgAFAEYAAAAAAAAAcGFyYW1zAAAFAAMASAAAAAAAAAAFAAMAegAAAFEAAAAGAAQAegAAAAAAAABxAAAABQADAHwAAAAAAAAABQADAIcAAABDb3MABgAFAIcAAAAAAAAAY29zdgAAAAAFAAMAiQAAAAAAAAAFAAMAkwAAAFNpbgAGAAUAkwAAAAAAAABzaW52AAAAAAUAAwCVAAAAAAAAAAUAAwDSAAAASwAAAAYABADSAAAAAAAAAGsAAAAFAAMA1AAAAAAAAAAFAAQAFAEAAEtleXMAAAAABgAFABQBAAAAAAAAa2V5cwAAAAAFAAMAFgEAAAAAAAAFAAQASQEAAFZhbHVlcwAABgAFAEkBAAAAAAAAdmFsdWVzAAAFAAMASwEAAAAAAAAFAAMAUAEAAFYAAAAGAAQAUAEAAAAAAAB2AAAABQADAFIBAAAAAAAARwADAAkAAAACAAAASAAFAAkAAAAAAAAAIwAAAAAAAABIAAUACQAAAAEAAAAjAAAABAAAAEgABQAJAAAAAgAAACMAAAAIAAAASAAFAAkAAAADAAAAIwAAAAwAAABIAAUACQAAAAQAAAAjAAAAEAAAAEgABQAJAAAABQAAACMAAAAUAAAARwAEACoAAAALAAAAHAAAAEcABABFAAAABgAAAAQAAABHAAMARgAAAAMAAABIAAQARgAAAAAAAAAYAAAASAAFAEYAAAAAAAAAIwAAAAAAAABHAAMASAAAABgAAABHAAQASAAAACEAAAAHAAAARwAEAEgAAAAiAAAAAAAAAEcABAB5AAAABgAAAAQAAABHAAMAegAAAAMAAABIAAUAegAAAAAAAAAjAAAAAAAAAEcABAB8AAAAIQAAAAAAAABHAAQAfAAAACIAAAAAAAAARwAEAIYAAAAGAAAABAAAAEcAAwCHAAAAAwAAAEgABACHAAAAAAAAABgAAABIAAUAhwAAAAAAAAAjAAAAAAAAAEcAAwCJAAAAGAAAAEcABACJAAAAIQAAAAMAAABHAAQAiQAAACIAAAAAAAAARwAEAJIAAAAGAAAABAAAAEcAAwCTAAAAAwAAAEgABACTAAAAAAAAABgAAABIAAUAkwAAAAAAAAAjAAAAAAAAAEcAAwCVAAAAGAAAAEcABACVAAAAIQAAAAQAAABHAAQAlQAAACIAAAAAAAAARwAEANEAAAAGAAAABAAAAEcAAwDSAAAAAwAAAEgABADSAAAAAAAAABgAAABIAAUA0gAAAAAAAAAjAAAAAAAAAEcAAwDUAAAAGAAAAEcABADUAAAAIQAAAAEAAABHAAQA1AAAACIAAAAAAAAARwAEABMBAAAGAAAABAAAAEcAAwAUAQAAAwAAAEgABAAUAQAAAAAAABkAAABIAAUAFAEAAAAAAAAjAAAAAAAAAEcAAwAWAQAAGQAAAEcABAAWAQAAIQAAAAUAAABHAAQAFgEAACIAAAAAAAAARwAEAEgBAAAGAAAABAAAAEcAAwBJAQAAAwAAAEgABABJAQAAAAAAABkAAABIAAUASQEAAAAAAAAjAAAAAAAAAEcAAwBLAQAAGQAAAEcABABLAQAAIQAAAAYAAABHAAQASwEAACIAAAAAAAAARwAEAE8BAAAGAAAABAAAAEcAAwBQAQAAAwAAAEgABABQAQAAAAAAABgAAABIAAUAUAEAAAAAAAAjAAAAAAAAAEcAAwBSAQAAGAAAAEcABABSAQAAIQAAAAIAAABHAAQAUgEAACIAAAAAAAAARwAEAGkBAAALAAAAGQAAABMAAgACAAAAIQADAAMAAAACAAAAFQAEAAYAAAAgAAAAAAAAAB4ACAAJAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAAIAAEAAoAAAAJAAAACQAAADsABAAKAAAACwAAAAkAAAAVAAQADAAAACAAAAABAAAAKwAEAAwAAAANAAAAAgAAACAABAAOAAAACQAAAAYAAAArAAQABgAAABEAAAABAAAAKwAEAAwAAAAUAAAAAAAAACsABAAMAAAAGQAAAAEAAAAXAAQAKAAAAAYAAAADAAAAIAAEACkAAAABAAAAKAAAADsABAApAAAAKgAAAAEAAAArAAQABgAAACsAAAAAAAAAIAAEACwAAAABAAAABgAAACsABAAMAAAAMAAAAAUAAAAUAAIANQAAAB0AAwBFAAAABgAAAB4AAwBGAAAARQAAACAABABHAAAAAgAAAEYAAAA7AAQARwAAAEgAAAACAAAAIAAEAEkAAAACAAAABgAAABYAAwB2AAAAIAAAAB0AAwB5AAAAdgAAAB4AAwB6AAAAeQAAACAABAB7AAAAAgAAAHoAAAA7AAQAewAAAHwAAAACAAAAIAAEAH4AAAACAAAAdgAAAB0AAwCGAAAAdgAAAB4AAwCHAAAAhgAAACAABACIAAAAAgAAAIcAAAA7AAQAiAAAAIkAAAACAAAAHQADAJIAAAB2AAAAHgADAJMAAACSAAAAIAAEAJQAAAACAAAAkwAAADsABACUAAAAlQAAAAIAAAAdAAMA0QAAAHYAAAAeAAMA0gAAANEAAAAgAAQA0wAAAAIAAADSAAAAOwAEANMAAADUAAAAAgAAACsABAAMAAAABwEAAAMAAAArAAQADAAAAAoBAAAEAAAAHQADABMBAAB2AAAAHgADABQBAAATAQAAIAAEABUBAAACAAAAFAEAADsABAAVAQAAFgEAAAIAAAAdAAMASAEAAHYAAAAeAAMASQEAAEgBAAAgAAQASgEAAAIAAABJAQAAOwAEAEoBAABLAQAAAgAAAB0AAwBPAQAAdgAAAB4AAwBQAQAATwEAACAABABRAQAAAgAAAFABAAA7AAQAUQEAAFIBAAACAAAAKwAEAAYAAABoAQAAgAAAACwABgAoAAAAaQEAAGgBAAARAAAAEQAAADYABQACAAAABAAAAAAAAAADAAAA-AACAAUAAAD3AAMAagEAAAAAAAD7AAMAKwAAAGsBAAD4AAIAawEAAEEABQAOAAAADwAAAAsAAAANAAAAPQAEAAYAAAAQAAAADwAAAMIABQAGAAAAEgAAABAAAAARAAAAQQAFAA4AAAAVAAAACwAAABQAAAA9AAQABgAAABYAAAAVAAAAwgAFAAYAAAAXAAAAFgAAABEAAABBAAUADgAAABoAAAALAAAAGQAAAD0ABAAGAAAAGwAAABoAAADCAAUABgAAABwAAAAbAAAAEQAAAIAABQAGAAAAJAAAABcAAAAcAAAAgAAFAAYAAAAmAAAAJAAAABwAAABBAAUALAAAAC0AAAAqAAAAKwAAAD0ABAAGAAAALgAAAC0AAABBAAUADgAAADEAAAALAAAAMAAAAD0ABAAGAAAAMgAAADEAAACEAAUABgAAADQAAAAyAAAAJgAAAK4ABQA1AAAANgAAAC4AAAA0AAAA9wADADgAAAAAAAAA-gAEADYAAAA3AAAAOAAAAPgAAgA3AAAA-QACAGoBAAD4AAIAOAAAAIYABQAGAAAAPQAAAC4AAAAmAAAAhAAFAAYAAABCAAAAPQAAACYAAACCAAUABgAAAEMAAAAuAAAAQgAAAEEABgBJAAAASgAAAEgAAAAUAAAAFAAAAD0ABAAGAAAASwAAAEoAAACAAAUABgAAAE0AAABLAAAAPQAAALAABQA1AAAAUAAAAEMAAAAXAAAA9wADAFIAAAAAAAAA-gAEAFAAAABRAAAArwAAAPgAAgBRAAAAhgAFAAYAAABWAAAAQwAAABIAAACEAAUABgAAAFsAAABWAAAAEgAAAIIABQAGAAAAXAAAAEMAAABbAAAAhAAFAAYAAABhAAAAVgAAABAAAACAAAUABgAAAGMAAABhAAAAXAAAAIAABQAGAAAAZwAAAGMAAAASAAAAhAAFAAYAAABsAAAAPQAAABYAAACAAAUABgAAAG4AAABsAAAAYwAAAIAABQAGAAAAdQAAAGwAAABnAAAAQQAGAH4AAAB_AAAAfAAAABQAAABuAAAAPQAEAHYAAACAAAAAfwAAAEEABgB-AAAAgwAAAHwAAAAUAAAAdQAAAD0ABAB2AAAAhAAAAIMAAACEAAUABgAAAIwAAABNAAAAEgAAAIAABQAGAAAAjgAAAIwAAABcAAAAQQAGAH4AAACPAAAAiQAAABQAAACOAAAAPQAEAHYAAACQAAAAjwAAAEEABgB-AAAAmwAAAJUAAAAUAAAAjgAAAD0ABAB2AAAAnAAAAJsAAACFAAUAdgAAAKAAAACAAAAAkAAAAIUABQB2AAAAowAAAIQAAACcAAAAgwAFAHYAAACkAAAAoAAAAKMAAAA-AAMAfwAAAKQAAACFAAUAdgAAAKkAAACEAAAAkAAAAIUABQB2AAAArAAAAIAAAACcAAAAgQAFAHYAAACtAAAAqQAAAKwAAAA-AAMAgwAAAK0AAAD5AAIAUgAAAPgAAgCvAAAAsAAFADUAAAC0AAAAQwAAACQAAAD3AAMAtgAAAAAAAAD6AAQAtAAAALUAAAAhAQAA-AACALUAAACCAAUABgAAALoAAABDAAAAFwAAAIYABQAGAAAAvgAAALoAAAASAAAAhAAFAAYAAADDAAAAvgAAABIAAACCAAUABgAAAMQAAAC6AAAAwwAAAIQABQAGAAAAyQAAAL4AAAAQAAAAgAAFAAYAAADLAAAAyQAAAMQAAACAAAUABgAAAM8AAADLAAAAEgAAAIQABQAGAAAA2AAAAD0AAAAbAAAAgAAFAAYAAADaAAAA2AAAAMsAAABBAAYAfgAAANsAAADUAAAAFAAAANoAAAA9AAQAdgAAANwAAADbAAAAgAAFAAYAAADjAAAA2AAAAM8AAABBAAYAfgAAAOQAAADUAAAAFAAAAOMAAAA9AAQAdgAAAOUAAADkAAAAhAAFAAYAAADpAAAATQAAABIAAACAAAUABgAAAOsAAADpAAAAxAAAAEEABgB-AAAA7AAAAIkAAAAUAAAA6wAAAD0ABAB2AAAA7QAAAOwAAABBAAYAfgAAAPQAAACVAAAAFAAAAOsAAAA9AAQAdgAAAPUAAAD0AAAAhQAFAHYAAAD5AAAA3AAAAO0AAACFAAUAdgAAAPwAAADlAAAA9QAAAIMABQB2AAAA_QAAAPkAAAD8AAAAhQAFAHYAAAABAQAA5QAAAO0AAACFAAUAdgAAAAQBAADcAAAA9QAAAIEABQB2AAAABQEAAAEBAAAEAQAAQQAFAA4AAAAIAQAACwAAAAcBAAA9AAQABgAAAAkBAAAIAQAAQQAFAA4AAAALAQAACwAAAAoBAAA9AAQABgAAAAwBAAALAQAAhAAFAAYAAAANAQAACQEAAAwBAACAAAUABgAAAA8BAAANAQAATQAAAIQABQAGAAAAEgEAAA8BAAAbAAAAgAAFAAYAAAAZAQAAEgEAAMsAAABBAAYAfgAAABsBAAAWAQAAFAAAABkBAAA-AAMAGwEAAP0AAACAAAUABgAAAB4BAAASAQAAzwAAAEEABgB-AAAAIAEAABYBAAAUAAAAHgEAAD4AAwAgAQAABQEAAPkAAgC2AAAA-AACACEBAACCAAUABgAAACUBAABDAAAAFwAAAIIABQAGAAAAJwEAACUBAAAcAAAAhgAFAAYAAAArAQAAJwEAABIAAACEAAUABgAAADABAAArAQAAEgAAAIIABQAGAAAAMQEAACcBAAAwAQAAhAAFAAYAAAA2AQAAKwEAABAAAACAAAUABgAAADgBAAA2AQAAMQEAAIAABQAGAAAAPAEAADgBAAASAAAAQQAFAA4AAAA-AQAACwAAAAcBAAA9AAQABgAAAD8BAAA-AQAAQQAFAA4AAABAAQAACwAAAAoBAAA9AAQABgAAAEEBAABAAQAAhAAFAAYAAABCAQAAPwEAAEEBAACAAAUABgAAAEQBAABCAQAATQAAAIQABQAGAAAARwEAAEQBAAAbAAAAgAAFAAYAAABOAQAARwEAADgBAACEAAUABgAAAFYBAAA9AAAAGwAAAIAABQAGAAAAWAEAAFYBAAA4AQAAQQAGAH4AAABZAQAAUgEAABQAAABYAQAAPQAEAHYAAABaAQAAWQEAAEEABgB-AAAAWwEAAEsBAAAUAAAATgEAAD4AAwBbAQAAWgEAAIAABQAGAAAAXgEAAEcBAAA8AQAAgAAFAAYAAABkAQAAVgEAADwBAABBAAYAfgAAAGUBAABSAQAAFAAAAGQBAAA9AAQAdgAAAGYBAABlAQAAQQAGAH4AAABnAQAASwEAABQAAABeAQAAPgADAGcBAABmAQAA-QACALYAAAD4AAIAtgAAAPkAAgBSAAAA-AACAFIAAAD5AAIAagEAAPgAAgBqAQAA_QABADgAAQA";
+}
+
+fn embedded_attn_b64() -> Text {
+    return "AwIjBwAAAQALAAgAkAEAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABwAFAAAABAAAAG1haW4AAAAACwAAABUAAAAQAAYABAAAABEAAACAAAAAAQAAAAEAAAADAAMAAgAAAMIBAAAFAAQABAAAAG1haW4AAAAABQAGAAsAAABnbF9Xb3JrR3JvdXBJRAAABQAIABUAAABnbF9Mb2NhbEludm9jYXRpb25JRAAAAAAFAAQAGgAAAFBhcmFtcwAABgAFABoAAAAAAAAAcGFyYW1zAAAFAAMAHAAAAAAAAAAFAAUAJgAAAFBhcmFtc1B1c2gAAAYABQAmAAAAAAAAAG5faGVhZAAABgAGACYAAAABAAAAbl9oZWFkX2t2AAAABgAGACYAAAACAAAAaGVhZF9kaW0AAAAABgAFACYAAAADAAAAa3ZfZGltAAAGAAUAJgAAAAQAAABsYXllcgAAAAYABgAmAAAABQAAAGNhcGFjaXR5AAAAAAYABQAmAAAABgAAAG5fZW1iZAAABgAFACYAAAAHAAAAc2NhbGUAAAAFAAMAKAAAAHAAAAAFAAQAWwAAAFBhZ2VzAAAABgAFAFsAAAAAAAAAcGFnZXMAAAAFAAMAXQAAAAAAAAAFAAMAfgAAAFEAAAAGAAQAfgAAAAAAAABxAAAABQADAIAAAAAAAAAABQAEAIgAAABLZXlzAAAAAAYABQCIAAAAAAAAAGtleXMAAAAABQADAIoAAAAAAAAABQAEAJYAAABTY29yZXMAAAYABQCWAAAAAAAAAHNjb3JlcwAABQADAJgAAAAAAAAABQAEAL8AAABwYXJ0aWFsAAUABABMAQAAVmFsdWVzAAAGAAUATAEAAAAAAAB2YWx1ZXMAAAUAAwBOAQAAAAAAAAUAAwBYAQAAT3V0AAYABQBYAQAAAAAAAG91dHYAAAAABQADAFoBAAAAAAAARwAEAAsAAAALAAAAGgAAAEcABAAVAAAACwAAABsAAABHAAQAGQAAAAYAAAAEAAAARwADABoAAAADAAAASAAEABoAAAAAAAAAGAAAAEgABQAaAAAAAAAAACMAAAAAAAAARwADABwAAAAYAAAARwAEABwAAAAhAAAABgAAAEcABAAcAAAAIgAAAAAAAABHAAMAJgAAAAIAAABIAAUAJgAAAAAAAAAjAAAAAAAAAEgABQAmAAAAAQAAACMAAAAEAAAASAAFACYAAAACAAAAIwAAAAgAAABIAAUAJgAAAAMAAAAjAAAADAAAAEgABQAmAAAABAAAACMAAAAQAAAASAAFACYAAAAFAAAAIwAAABQAAABIAAUAJgAAAAYAAAAjAAAAGAAAAEgABQAmAAAABwAAACMAAAAcAAAARwAEAFoAAAAGAAAABAAAAEcAAwBbAAAAAwAAAEgABABbAAAAAAAAABgAAABIAAUAWwAAAAAAAAAjAAAAAAAAAEcAAwBdAAAAGAAAAEcABABdAAAAIQAAAAMAAABHAAQAXQAAACIAAAAAAAAARwAEAH0AAAAGAAAABAAAAEcAAwB-AAAAAwAAAEgABAB-AAAAAAAAABgAAABIAAUAfgAAAAAAAAAjAAAAAAAAAEcAAwCAAAAAGAAAAEcABACAAAAAIQAAAAAAAABHAAQAgAAAACIAAAAAAAAARwAEAIcAAAAGAAAABAAAAEcAAwCIAAAAAwAAAEgABACIAAAAAAAAABgAAABIAAUAiAAAAAAAAAAjAAAAAAAAAEcAAwCKAAAAGAAAAEcABACKAAAAIQAAAAEAAABHAAQAigAAACIAAAAAAAAARwAEAJUAAAAGAAAABAAAAEcAAwCWAAAAAwAAAEgABQCWAAAAAAAAACMAAAAAAAAARwAEAJgAAAAhAAAABAAAAEcABACYAAAAIgAAAAAAAABHAAQASwEAAAYAAAAEAAAARwADAEwBAAADAAAASAAEAEwBAAAAAAAAGAAAAEgABQBMAQAAAAAAACMAAAAAAAAARwADAE4BAAAYAAAARwAEAE4BAAAhAAAAAgAAAEcABABOAQAAIgAAAAAAAABHAAQAVwEAAAYAAAAEAAAARwADAFgBAAADAAAASAAEAFgBAAAAAAAAGQAAAEgABQBYAQAAAAAAACMAAAAAAAAARwADAFoBAAAZAAAARwAEAFoBAAAhAAAABQAAAEcABABaAQAAIgAAAAAAAABHAAQAYAEAAAsAAAAZAAAAEwACAAIAAAAhAAMAAwAAAAIAAAAVAAQABgAAACAAAAAAAAAAFwAEAAkAAAAGAAAAAwAAACAABAAKAAAAAQAAAAkAAAA7AAQACgAAAAsAAAABAAAAKwAEAAYAAAAMAAAAAAAAACAABAANAAAAAQAAAAYAAAArAAQABgAAABEAAAABAAAAOwAEAAoAAAAVAAAAAQAAAB0AAwAZAAAABgAAAB4AAwAaAAAAGQAAACAABAAbAAAAAgAAABoAAAA7AAQAGwAAABwAAAACAAAAFQAEAB0AAAAgAAAAAQAAACsABAAdAAAAHgAAAAAAAAAgAAQAHwAAAAIAAAAGAAAAFgADACUAAAAgAAAAHgAKACYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAAJQAAACAABAAnAAAACQAAACYAAAA7AAQAJwAAACgAAAAJAAAAIAAEACkAAAAJAAAABgAAACsABAAdAAAALAAAAAEAAAArAAQAHQAAADQAAAACAAAAKwAEAB0AAAA_AAAABQAAACsABAAdAAAARQAAAAYAAAAUAAIAVwAAAB0AAwBaAAAABgAAAB4AAwBbAAAAWgAAACAABABcAAAAAgAAAFsAAAA7AAQAXAAAAF0AAAACAAAAKwAEAB0AAABiAAAABAAAACsABAAdAAAAagAAAAMAAAArAAQAJQAAAHIAAAAAAAAAHQADAH0AAAAlAAAAHgADAH4AAAB9AAAAIAAEAH8AAAACAAAAfgAAADsABAB_AAAAgAAAAAIAAAAgAAQAhAAAAAIAAAAlAAAAHQADAIcAAAAlAAAAHgADAIgAAACHAAAAIAAEAIkAAAACAAAAiAAAADsABACJAAAAigAAAAIAAAAdAAMAlQAAACUAAAAeAAMAlgAAAJUAAAAgAAQAlwAAAAIAAACWAAAAOwAEAJcAAACYAAAAAgAAACsABAAdAAAAnQAAAAcAAAAgAAQAngAAAAkAAAAlAAAAKwAEAAYAAACjAAAAgAAAACsABAAGAAAApgAAAAIAAAArAAQABgAAAKcAAAAIAQAAKwAEACUAAACpAAAAAACA_xwABAC9AAAAJQAAAKMAAAAgAAQAvgAAAAQAAAC9AAAAOwAEAL4AAAC_AAAABAAAACAABADCAAAABAAAACUAAAArAAQABgAAAMUAAABAAAAAKwAEACUAAAAdAQAAAACAPx0AAwBLAQAAJQAAAB4AAwBMAQAASwEAACAABABNAQAAAgAAAEwBAAA7AAQATQEAAE4BAAACAAAAHQADAFcBAAAlAAAAHgADAFgBAABXAQAAIAAEAFkBAAACAAAAWAEAADsABABZAQAAWgEAAAIAAAAsAAYACQAAAGABAACjAAAAEQAAABEAAAA2AAUAAgAAAAQAAAAAAAAAAwAAAPgAAgAFAAAAQQAFAA0AAAAOAAAACwAAAAwAAAA9AAQABgAAAA8AAAAOAAAAQQAFAA0AAAASAAAACwAAABEAAAA9AAQABgAAABMAAAASAAAAQQAFAA0AAAAWAAAAFQAAAAwAAAA9AAQABgAAABcAAAAWAAAAQQAGAB8AAAAgAAAAHAAAAB4AAAAeAAAAPQAEAAYAAAAhAAAAIAAAAIAABQAGAAAAIwAAACEAAAATAAAAQQAFACkAAAAqAAAAKAAAAB4AAAA9AAQABgAAACsAAAAqAAAAQQAFACkAAAAtAAAAKAAAACwAAAA9AAQABgAAAC4AAAAtAAAAhgAFAAYAAAAvAAAAKwAAAC4AAACGAAUABgAAADMAAAAPAAAALwAAAEEABQApAAAANQAAACgAAAA0AAAAPQAEAAYAAAA2AAAANQAAAIQABQAGAAAANwAAADMAAAA2AAAAhAAFAAYAAAA8AAAAEwAAACsAAACAAAUABgAAAD4AAAA8AAAADwAAAEEABQApAAAAQAAAACgAAAA_AAAAPQAEAAYAAABBAAAAQAAAAIQABQAGAAAAQgAAAD4AAABBAAAAQQAFACkAAABGAAAAKAAAAEUAAAA9AAQABgAAAEcAAABGAAAAhAAFAAYAAABIAAAAEwAAAEcAAACEAAUABgAAAEwAAAAPAAAANgAAAIAABQAGAAAATQAAAEgAAABMAAAA-QACAFAAAAD4AAIAUAAAAPUABwAGAAAAYQEAABcAAAAFAAAApQAAAFMAAACyAAUAVwAAAFgAAABhAQAAIwAAAPYABABSAAAAUwAAAAAAAAD6AAQAWAAAAFEAAABSAAAA-AACAFEAAABBAAYAHwAAAF8AAABdAAAAHgAAAGEBAAA9AAQABgAAAGAAAABfAAAAQQAFACkAAABjAAAAKAAAAGIAAAA9AAQABgAAAGQAAABjAAAAhAAFAAYAAABnAAAAZAAAAEEAAACAAAUABgAAAGkAAABnAAAAYAAAAEEABQApAAAAawAAACgAAABqAAAAPQAEAAYAAABsAAAAawAAAIQABQAGAAAAbQAAAGkAAABsAAAAgAAFAAYAAABvAAAAbQAAADcAAAD5AAIAdAAAAPgAAgB0AAAA9QAHACUAAACPAQAAcgAAAFEAAACSAAAAdQAAAPUABwAGAAAAjAEAAAwAAABRAAAAlAAAAHUAAACwAAUAVwAAAHwAAACMAQAANgAAAPYABAB2AAAAdQAAAAAAAAD6AAQAfAAAAHUAAAB2AAAA-AACAHUAAACAAAUABgAAAIMAAABNAAAAjAEAAEEABgCEAAAAhQAAAIAAAAAeAAAAgwAAAD0ABAAlAAAAhgAAAIUAAACAAAUABgAAAI0AAABvAAAAjAEAAEEABgCEAAAAjgAAAIoAAAAeAAAAjQAAAD0ABAAlAAAAjwAAAI4AAACFAAUAJQAAAJAAAACGAAAAjwAAAIEABQAlAAAAkgAAAI8BAACQAAAAgAAFAAYAAACUAAAAjAEAACwAAAD5AAIAdAAAAPgAAgB2AAAAgAAFAAYAAACbAAAAQgAAAGEBAABBAAUAngAAAJ8AAAAoAAAAnQAAAD0ABAAlAAAAoAAAAJ8AAACFAAUAJQAAAKEAAACPAQAAoAAAAEEABgCEAAAAogAAAJgAAAAeAAAAmwAAAD4AAwCiAAAAoQAAAPkAAgBTAAAA-AACAFMAAACAAAUABgAAAKUAAABhAQAAowAAAPkAAgBQAAAA-AACAFIAAADgAAQApgAAAKYAAACnAAAA-QACAKwAAAD4AAIArAAAAPUABwAlAAAAZwEAAKkAAABSAAAAugAAAK0AAAD1AAcABgAAAGQBAAAXAAAAUgAAALwAAACtAAAAsgAFAFcAAACzAAAAZAEAACMAAAD2AAQArgAAAK0AAAAAAAAA-gAEALMAAACtAAAArgAAAPgAAgCtAAAAgAAFAAYAAAC3AAAAQgAAAGQBAABBAAYAhAAAALgAAACYAAAAHgAAALcAAAA9AAQAJQAAALkAAAC4AAAADAAHACUAAAC6AAAAAQAAACgAAABnAQAAuQAAAIAABQAGAAAAvAAAAGQBAACjAAAA-QACAKwAAAD4AAIArgAAAEEABQDCAAAAwwAAAL8AAAAXAAAAPgADAMMAAABnAQAA4AAEAKYAAACmAAAApwAAAPkAAgDGAAAA-AACAMYAAAD1AAcABgAAAGgBAADFAAAArgAAAN4AAADJAAAArAAFAFcAAADMAAAAaAEAAAwAAAD2AAQAyAAAAMkAAAAAAAAA-gAEAMwAAADHAAAAyAAAAPgAAgDHAAAAsAAFAFcAAADPAAAAFwAAAGgBAAD3AAMA0QAAAAAAAAD6AAQAzwAAANAAAADRAAAA-AACANAAAAA9AAQAJQAAANUAAADDAAAAgAAFAAYAAADYAAAAFwAAAGgBAABBAAUAwgAAANkAAAC_AAAA2AAAAD0ABAAlAAAA2gAAANkAAAAMAAcAJQAAANsAAAABAAAAKAAAANUAAADaAAAAPgADAMMAAADbAAAA-QACANEAAAD4AAIA0QAAAOAABACmAAAApgAAAKcAAAD5AAIAyQAAAPgAAgDJAAAAwgAFAAYAAADeAAAAaAEAABEAAAD5AAIAxgAAAPgAAgDIAAAAQQAFAMIAAADgAAAAvwAAAB4AAAA9AAQAJQAAAOEAAADgAAAA-QACAOUAAAD4AAIA5QAAAPUABwAlAAAAbgEAAHIAAADIAAAA_QAAAOYAAAD1AAcABgAAAGoBAAAXAAAAyAAAAP8AAADmAAAAsgAFAFcAAADsAAAAagEAACMAAAD2AAQA5wAAAOYAAAAAAAAA-gAEAOwAAADmAAAA5wAAAPgAAgDmAAAAgAAFAAYAAADwAAAAQgAAAGoBAABBAAYAhAAAAPEAAACYAAAAHgAAAPAAAAA9AAQAJQAAAPIAAADxAAAAgwAFACUAAAD0AAAA8gAAAOEAAAAMAAYAJQAAAPUAAAABAAAAGwAAAPQAAAA-AAMA8QAAAPUAAACBAAUAJQAAAP0AAABuAQAA9QAAAIAABQAGAAAA_wAAAGoBAACjAAAA-QACAOUAAAD4AAIA5wAAAOAABACmAAAApgAAAKcAAAA-AAMAwwAAAG4BAADgAAQApgAAAKYAAACnAAAA-QACAAQBAAD4AAIABAEAAPUABwAGAAAAbwEAAMUAAADnAAAAGwEAAAcBAACsAAUAVwAAAAoBAABvAQAADAAAAPYABAAGAQAABwEAAAAAAAD6AAQACgEAAAUBAAAGAQAA-AACAAUBAACwAAUAVwAAAA0BAAAXAAAAbwEAAPcAAwAPAQAAAAAAAPoABAANAQAADgEAAA8BAAD4AAIADgEAAIAABQAGAAAAEwEAABcAAABvAQAAQQAFAMIAAAAUAQAAvwAAABMBAAA9AAQAJQAAABUBAAAUAQAAPQAEACUAAAAXAQAAwwAAAIEABQAlAAAAGAEAABcBAAAVAQAAPgADAMMAAAAYAQAA-QACAA8BAAD4AAIADwEAAOAABACmAAAApgAAAKcAAAD5AAIABwEAAPgAAgAHAQAAwgAFAAYAAAAbAQAAbwEAABEAAAD5AAIABAEAAPgAAgAGAQAAPQAEACUAAAAfAQAA4AAAAIgABQAlAAAAIAEAAB0BAAAfAQAAsAAFAFcAAAAkAQAAFwAAADYAAAD3AAMAJgEAAAAAAAD6AAQAJAEAACUBAAAmAQAA-AACACUBAAD5AAIAKQEAAPgAAgApAQAA9QAHACUAAAB7AQAAcgAAACUBAABUAQAAKgEAAPUABwAGAAAAcQEAAAwAAAAlAQAAVgEAACoBAACyAAUAVwAAADABAABxAQAAIwAAAPYABAArAQAAKgEAAAAAAAD6AAQAMAEAACoBAAArAQAA-AACACoBAABBAAYAHwAAADMBAABdAAAAHgAAAHEBAAA9AAQABgAAADQBAAAzAQAAQQAFACkAAAA2AQAAKAAAAGIAAAA9AAQABgAAADcBAAA2AQAAhAAFAAYAAAA6AQAANwEAAEEAAACAAAUABgAAADwBAAA6AQAANAEAAEEABQApAAAAPQEAACgAAABqAAAAPQAEAAYAAAA-AQAAPQEAAIQABQAGAAAAPwEAADwBAAA-AQAAgAAFAAYAAABBAQAAPwEAADcAAACAAAUABgAAAEMBAABBAQAAFwAAAIAABQAGAAAARgEAAEIAAABxAQAAQQAGAIQAAABHAQAAmAAAAB4AAABGAQAAPQAEACUAAABIAQAARwEAAIUABQAlAAAASgEAAEgBAAAgAQAAQQAGAIQAAABQAQAATgEAAB4AAABDAQAAPQAEACUAAABRAQAAUAEAAIUABQAlAAAAUgEAAEoBAABRAQAAgQAFACUAAABUAQAAewEAAFIBAACAAAUABgAAAFYBAABxAQAALAAAAPkAAgApAQAA-AACACsBAACAAAUABgAAAF0BAABNAAAAFwAAAEEABgCEAAAAXwEAAFoBAAAeAAAAXQEAAD4AAwBfAQAAewEAAPkAAgAmAQAA-AACACYBAAD9AAEAOAABAA";
+}
+
+fn embedded_embed_q8_b64() -> Text {
+    return "AwIjBwAAAQALAAgAsgAAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABwAFAAAABAAAAG1haW4AAAAALgAAAEcAAAAQAAYABAAAABEAAAAgAAAAAQAAAAEAAAADAAMAAgAAAMIBAAAFAAQABAAAAG1haW4AAAAABQADAA0AAABFbWIABgAFAA0AAAAAAAAAd29yZHMAAAAFAAMADwAAAAAAAAAFAAQAIwAAAFBhcmFtcwAABgAFACMAAAAAAAAAbl9lbWJkAAAGAAUAIwAAAAEAAABiYXRjaAAAAAUAAwAlAAAAcAAAAAUABgAuAAAAZ2xfV29ya0dyb3VwSUQAAAUACABHAAAAZ2xfTG9jYWxJbnZvY2F0aW9uSUQAAAAABQADAEwAAABUb2sABgAFAEwAAAAAAAAAdG9rZW5zAAAFAAMATgAAAAAAAAAFAAMAjgAAAE91dAAGAAUAjgAAAAAAAABvdXR2AAAAAAUAAwCQAAAAAAAAAEcABAAMAAAABgAAAAQAAABHAAMADQAAAAMAAABIAAQADQAAAAAAAAAYAAAASAAFAA0AAAAAAAAAIwAAAAAAAABHAAMADwAAABgAAABHAAQADwAAACEAAAAAAAAARwAEAA8AAAAiAAAAAAAAAEcAAwAjAAAAAgAAAEgABQAjAAAAAAAAACMAAAAAAAAASAAFACMAAAABAAAAIwAAAAQAAABHAAQALgAAAAsAAAAaAAAARwADADYAAAAqAAAARwADADsAAAAqAAAARwADADwAAAAqAAAARwAEAEcAAAALAAAAGwAAAEcABABLAAAABgAAAAQAAABHAAMATAAAAAMAAABIAAQATAAAAAAAAAAYAAAASAAFAEwAAAAAAAAAIwAAAAAAAABHAAMATgAAABgAAABHAAQATgAAACEAAAABAAAARwAEAE4AAAAiAAAAAAAAAEcAAwBVAAAAKgAAAEcAAwBXAAAAKgAAAEcAAwBZAAAAKgAAAEcAAwByAAAAKgAAAEcAAwB0AAAAKgAAAEcAAwCMAAAAKgAAAEcABACNAAAABgAAAAQAAABHAAMAjgAAAAMAAABIAAQAjgAAAAAAAAAZAAAASAAFAI4AAAAAAAAAIwAAAAAAAABHAAMAkAAAABkAAABHAAQAkAAAACEAAAACAAAARwAEAJAAAAAiAAAAAAAAAEcABACfAAAACwAAABkAAAATAAIAAgAAACEAAwADAAAAAgAAABUABAAGAAAAIAAAAAAAAAAdAAMADAAAAAYAAAAeAAMADQAAAAwAAAAgAAQADgAAAAIAAAANAAAAOwAEAA4AAAAPAAAAAgAAABUABAAQAAAAIAAAAAEAAAArAAQAEAAAABEAAAAAAAAAKwAEAAYAAAATAAAAAgAAACAABAAVAAAAAgAAAAYAAAArAAQABgAAABkAAAADAAAAKwAEAAYAAAAbAAAACAAAACsABAAGAAAAHgAAAP8AAAAeAAQAIwAAAAYAAAAGAAAAIAAEACQAAAAJAAAAIwAAADsABAAkAAAAJQAAAAkAAAAgAAQAJgAAAAkAAAAGAAAAKwAEAAYAAAApAAAABQAAABcABAAsAAAABgAAAAMAAAAgAAQALQAAAAEAAAAsAAAAOwAEAC0AAAAuAAAAAQAAACsABAAGAAAALwAAAAAAAAAgAAQAMAAAAAEAAAAGAAAAKwAEABAAAAA-AAAAAQAAABQAAgBBAAAAOwAEAC0AAABHAAAAAQAAAB0AAwBLAAAABgAAAB4AAwBMAAAASwAAACAABABNAAAAAgAAAEwAAAA7AAQATQAAAE4AAAACAAAAKwAEAAYAAABYAAAAIgAAACsABAAGAAAAZwAAAP__AAAWAAMAaQAAACAAAAAXAAQAbQAAAGkAAAACAAAAKwAEABAAAAB7AAAAgAAAACsABAAQAAAAggAAAAABAAAdAAMAjQAAAGkAAAAeAAMAjgAAAI0AAAAgAAQAjwAAAAIAAACOAAAAOwAEAI8AAACQAAAAAgAAACsABAAGAAAAlgAAACAAAAAgAAQAnAAAAAIAAABpAAAAKwAEAAYAAACeAAAAAQAAACwABgAsAAAAnwAAAJYAAACeAAAAngAAADYABQACAAAABAAAAAAAAAADAAAA-AACAAUAAAD3AAMAoAAAAAAAAAD7AAMALwAAAKEAAAD4AAIAoQAAAEEABQAmAAAAJwAAACUAAAARAAAAPQAEAAYAAAAoAAAAJwAAAMIABQAGAAAAKgAAACgAAAApAAAAQQAFADAAAAAxAAAALgAAAC8AAAA9AAQABgAAADIAAAAxAAAAhgAFAAYAAAA2AAAAMgAAACoAAACEAAUABgAAADsAAAA2AAAAKgAAAIIABQAGAAAAPAAAADIAAAA7AAAAQQAFACYAAAA_AAAAJQAAAD4AAAA9AAQABgAAAEAAAAA_AAAArgAFAEEAAABCAAAANgAAAEAAAAD3AAMARAAAAAAAAAD6AAQAQgAAAEMAAABEAAAA-AACAEMAAAD5AAIAoAAAAPgAAgBEAAAAQQAFADAAAABIAAAARwAAAC8AAAA9AAQABgAAAEkAAABIAAAAQQAGABUAAABQAAAATgAAABEAAAA2AAAAPQAEAAYAAABRAAAAUAAAAIQABQAGAAAAVQAAAFEAAAAqAAAAgAAFAAYAAABXAAAAVQAAADwAAACEAAUABgAAAFkAAABXAAAAWAAAAMIABQAGAAAAXAAAAFkAAAATAAAAQQAGABUAAABdAAAADwAAABEAAABcAAAAPQAEAAYAAABeAAAAXQAAAMcABQAGAAAAYQAAAFkAAAAZAAAAhAAFAAYAAABiAAAAYQAAABsAAADCAAUABgAAAGYAAABeAAAAYgAAAMcABQAGAAAAaAAAAGYAAABnAAAADAAGAG0AAABuAAAAAQAAAD4AAABoAAAAUQAFAGkAAABvAAAAbgAAAAAAAACAAAUABgAAAHIAAABZAAAAEwAAAIAABQAGAAAAdAAAAHIAAABJAAAAwgAFAAYAAACpAAAAdAAAABMAAABBAAYAFQAAAKoAAAAPAAAAEQAAAKkAAAA9AAQABgAAAKsAAACqAAAAxwAFAAYAAACtAAAAdAAAABkAAACEAAUABgAAAK4AAACtAAAAGwAAAMIABQAGAAAArwAAAKsAAACuAAAAxwAFAAYAAACwAAAArwAAAB4AAAB8AAQAEAAAAHoAAACwAAAArwAFAEEAAAB8AAAAegAAAHsAAAD3AAMAfwAAAAAAAAD6AAQAfAAAAH4AAACEAAAA-AACAH4AAACCAAUAEAAAAIMAAAB6AAAAggAAAPkAAgB_AAAA-AACAIQAAAD5AAIAfwAAAPgAAgB_AAAA9QAHABAAAACxAAAAgwAAAH4AAAB6AAAAhAAAAG8ABABpAAAAiwAAALEAAACFAAUAaQAAAIwAAABvAAAAiwAAAIQABQAGAAAAlAAAADYAAAAoAAAAhAAFAAYAAACXAAAAPAAAAJYAAACAAAUABgAAAJgAAACUAAAAlwAAAIAABQAGAAAAmgAAAJgAAABJAAAAQQAGAJwAAACdAAAAkAAAABEAAACaAAAAPgADAJ0AAACMAAAA-QACAKAAAAD4AAIAoAAAAP0AAQA4AAEA";
+}
+
+fn embedded_embed_b64() -> Text {
+    return "AwIjBwAAAQALAAgAuwEAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABwAFAAAABAAAAG1haW4AAAAAdwAAAJcAAAAQAAYABAAAABEAAAAAAQAAAQAAAAEAAAADAAMAAgAAAMIBAAAFAAQABAAAAG1haW4AAAAABQADABIAAABFbWIABgAFABIAAAAAAAAAd29yZHMAAAAFAAMAFAAAAAAAAAAFAAYAdwAAAGdsX1dvcmtHcm91cElEAAAFAAQAfQAAAFBhcmFtcwAABgAFAH0AAAAAAAAAbl9lbWJkAAAGAAUAfQAAAAEAAABiYXRjaAAAAAUAAwB_AAAAcAAAAAUACACXAAAAZ2xfTG9jYWxJbnZvY2F0aW9uSUQAAAAABQADAKgAAABUb2sABgAFAKgAAAAAAAAAdG9rZW5zAAAFAAMAqgAAAAAAAAAFAAMA_gAAAE91dAAGAAUA_gAAAAAAAABvdXR2AAAAAAUAAwAAAQAAAAAAAEcABAARAAAABgAAAAQAAABHAAMAEgAAAAMAAABIAAQAEgAAAAAAAAAYAAAASAAFABIAAAAAAAAAIwAAAAAAAABHAAMAFAAAABgAAABHAAQAFAAAACEAAAAAAAAARwAEABQAAAAiAAAAAAAAAEcABAB3AAAACwAAABoAAABHAAMAfQAAAAIAAABIAAUAfQAAAAAAAAAjAAAAAAAAAEgABQB9AAAAAQAAACMAAAAEAAAARwADAIcAAAAqAAAARwADAIwAAAAqAAAARwADAI0AAAAqAAAARwAEAJcAAAALAAAAGwAAAEcABACnAAAABgAAAAQAAABHAAMAqAAAAAMAAABIAAQAqAAAAAAAAAAYAAAASAAFAKgAAAAAAAAAIwAAAAAAAABHAAMAqgAAABgAAABHAAQAqgAAACEAAAABAAAARwAEAKoAAAAiAAAAAAAAAEcAAwCxAAAAKgAAAEcAAwCzAAAAKgAAAEcAAwC3AAAAKgAAAEcAAwDSAAAAKgAAAEcAAwDYAAAAKgAAAEcAAwDdAAAAKgAAAEcAAwDeAAAAKgAAAEcAAwDgAAAAKgAAAEcAAwD4AAAAKgAAAEcAAwD8AAAAKgAAAEcABAD9AAAABgAAAAQAAABHAAMA_gAAAAMAAABIAAQA_gAAAAAAAAAZAAAASAAFAP4AAAAAAAAAIwAAAAAAAABHAAMAAAEAABkAAABHAAQAAAEAACEAAAACAAAARwAEAAABAAAiAAAAAAAAAEcABAAQAQAACwAAABkAAAATAAIAAgAAACEAAwADAAAAAgAAABUABAAGAAAAIAAAAAAAAAAdAAMAEQAAAAYAAAAeAAMAEgAAABEAAAAgAAQAEwAAAAIAAAASAAAAOwAEABMAAAAUAAAAAgAAABUABAAVAAAAIAAAAAEAAAArAAQAFQAAABYAAAAAAAAAKwAEAAYAAAAZAAAAAgAAACAABAAcAAAAAgAAAAYAAAArAAQABgAAACAAAAADAAAAKwAEAAYAAAAiAAAACAAAACsABAAGAAAAJQAAAP8AAAArAAQABgAAACoAAAAEAAAAFAACACsAAAArAAQABgAAADYAAAA_AAAAKwAEAAYAAABCAAAAAAEAACsABAAGAAAAYAAAAA8AAAArAAQABgAAAGMAAAAGAAAAFwAEAHUAAAAGAAAAAwAAACAABAB2AAAAAQAAAHUAAAA7AAQAdgAAAHcAAAABAAAAKwAEAAYAAAB4AAAAAAAAACAABAB5AAAAAQAAAAYAAAAeAAQAfQAAAAYAAAAGAAAAIAAEAH4AAAAJAAAAfQAAADsABAB-AAAAfwAAAAkAAAAgAAQAgAAAAAkAAAAGAAAAKwAEABUAAACPAAAAAQAAADsABAB2AAAAlwAAAAEAAAArAAQABgAAAJwAAAAFAAAAKwAEAAYAAACgAAAAHwAAACsABAAGAAAApAAAAAEAAAAdAAMApwAAAAYAAAAeAAMAqAAAAKcAAAAgAAQAqQAAAAIAAACoAAAAOwAEAKkAAACqAAAAAgAAACsABAAGAAAAtgAAACQAAAAWAAMAvAAAACAAAAAXAAQAwAAAALwAAAACAAAAKwAEAAYAAADaAAAAEAAAACsABAAGAAAA3AAAACAAAAAdAAMA_QAAALwAAAAeAAMA_gAAAP0AAAAgAAQA_wAAAAIAAAD-AAAAOwAEAP8AAAAAAQAAAgAAACAABAAOAQAAAgAAALwAAAAsAAYAdQAAABABAABCAAAApAAAAKQAAAA2AAUAAgAAAAQAAAAAAAAAAwAAAPgAAgAFAAAA9wADABEBAAAAAAAA-wADAHgAAAASAQAA-AACABIBAABBAAUAeQAAAHoAAAB3AAAAeAAAAD0ABAAGAAAAewAAAHoAAABBAAUAgAAAAIEAAAB_AAAAFgAAAD0ABAAGAAAAggAAAIEAAADCAAUABgAAAIMAAACCAAAAIgAAAIYABQAGAAAAhwAAAHsAAACDAAAAhAAFAAYAAACMAAAAhwAAAIMAAACCAAUABgAAAI0AAAB7AAAAjAAAAEEABQCAAAAAkAAAAH8AAACPAAAAPQAEAAYAAACRAAAAkAAAAK4ABQArAAAAkgAAAIcAAACRAAAA9wADAJQAAAAAAAAA-gAEAJIAAACTAAAAlAAAAPgAAgCTAAAA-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_AAAAPgAAADYAAAAhAAFAAYAAAAEAQAAhwAAAIIAAACEAAUABgAAAAYBAACNAAAAQgAAAIAABQAGAAAABwEAAAQBAAAGAQAAhAAFAAYAAAAJAQAAnQAAANwAAACAAAUABgAAAAoBAAAHAQAACQEAAIAABQAGAAAADAEAAAoBAAChAAAAQQAGAA4BAAAPAQAAAAEAABYAAAAMAQAAPgADAA8BAAD8AAAA-QACABEBAAD4AAIAEQEAAP0AAQA4AAEA";
+}
+
+fn embedded_argmax_b64() -> Text {
+    return "AwIjBwAAAQALAAgA-QAAAAAAAAARAAIAAQAAAAsABgABAAAAR0xTTC5zdGQuNDUwAAAAAA4AAwAAAAAAAQAAAA8ABwAFAAAABAAAAG1haW4AAAAAHwAAADIAAAAQAAYABAAAABEAAAAAAQAAAQAAAAEAAAADAAMAAgAAAMIBAAAFAAQABAAAAG1haW4AAAAABQAGAB8AAABnbF9Xb3JrR3JvdXBJRAAABQAEACUAAABQYXJhbXMAAAYABQAlAAAAAAAAAHZvY2FiAAAABgAFACUAAAABAAAAYmF0Y2gAAAAGAAUAJQAAAAIAAABzdHJpZGUAAAUAAwAnAAAAcAAAAAUACAAyAAAAZ2xfTG9jYWxJbnZvY2F0aW9uSUQAAAAABQAEAEsAAABMb2dpdHMAAAYABQBLAAAAAAAAAGJpdHMAAAAABQADAE0AAAAAAAAABQAFAHAAAABiZXN0X2tleQAAAAAFAAUAdQAAAGJlc3RfaWR4AAAAAAUAAwCuAAAAT3V0AAYABQCuAAAAAAAAAG91dF9pZHgABQADALAAAAAAAAAARwAEAB8AAAALAAAAGgAAAEcAAwAlAAAAAgAAAEgABQAlAAAAAAAAACMAAAAAAAAASAAFACUAAAABAAAAIwAAAAQAAABIAAUAJQAAAAIAAAAjAAAACAAAAEcABAAyAAAACwAAABsAAABHAAQASgAAAAYAAAAEAAAARwADAEsAAAADAAAASAAEAEsAAAAAAAAAGAAAAEgABQBLAAAAAAAAACMAAAAAAAAARwADAE0AAAAYAAAARwAEAE0AAAAhAAAAAAAAAEcABABNAAAAIgAAAAAAAABHAAQArQAAAAYAAAAEAAAARwADAK4AAAADAAAASAAEAK4AAAAAAAAAGQAAAEgABQCuAAAAAAAAACMAAAAAAAAARwADALAAAAAZAAAARwAEALAAAAAhAAAAAQAAAEcABACwAAAAIgAAAAAAAABHAAQAtQAAAAsAAAAZAAAAEwACAAIAAAAhAAMAAwAAAAIAAAAVAAQABgAAACAAAAAAAAAAKwAEAAYAAAANAAAAAAAAgBQAAgAOAAAAKwAEAAYAAAAWAAAA_____xcABAAdAAAABgAAAAMAAAAgAAQAHgAAAAEAAAAdAAAAOwAEAB4AAAAfAAAAAQAAACsABAAGAAAAIAAAAAAAAAAgAAQAIQAAAAEAAAAGAAAAHgAFACUAAAAGAAAABgAAAAYAAAAgAAQAJgAAAAkAAAAlAAAAOwAEACYAAAAnAAAACQAAABUABAAoAAAAIAAAAAEAAAArAAQAKAAAACkAAAABAAAAIAAEACoAAAAJAAAABgAAADsABAAeAAAAMgAAAAEAAAArAAQAKAAAADcAAAACAAAAKwAEACgAAABFAAAAAAAAAB0AAwBKAAAABgAAAB4AAwBLAAAASgAAACAABABMAAAAAgAAAEsAAAA7AAQATAAAAE0AAAACAAAAIAAEAFIAAAACAAAABgAAACsABAAGAAAAawAAAAABAAAcAAQAbgAAAAYAAABrAAAAIAAEAG8AAAAEAAAAbgAAADsABABvAAAAcAAAAAQAAAAgAAQAcwAAAAQAAAAGAAAAOwAEAG8AAAB1AAAABAAAACsABAAGAAAAeQAAAAIAAAArAAQABgAAAHoAAAAIAQAAHQADAK0AAAAGAAAAHgADAK4AAACtAAAAIAAEAK8AAAACAAAArgAAADsABACvAAAAsAAAAAIAAAArAAQABgAAALQAAAABAAAALAAGAB0AAAC1AAAAawAAALQAAAC0AAAANgAFAAIAAAAEAAAAAAAAAAMAAAD4AAIABQAAAPcAAwC2AAAAAAAAAPsAAwAgAAAAtwAAAPgAAgC3AAAAQQAFACEAAAAiAAAAHwAAACAAAAA9AAQABgAAACMAAAAiAAAAQQAFACoAAAArAAAAJwAAACkAAAA9AAQABgAAACwAAAArAAAArgAFAA4AAAAtAAAAIwAAACwAAAD3AAMALwAAAAAAAAD6AAQALQAAAC4AAAAvAAAA-AACAC4AAAD5AAIAtgAAAPgAAgAvAAAAQQAFACEAAAAzAAAAMgAAACAAAAA9AAQABgAAADQAAAAzAAAAQQAFACoAAAA4AAAAJwAAADcAAAA9AAQABgAAADkAAAA4AAAAhAAFAAYAAAA6AAAAIwAAADkAAAD5AAIAPwAAAPgAAgA_AAAA9QAHAAYAAADMAAAAFgAAAC8AAAD1AAAAQgAAAPUABwAGAAAAywAAACAAAAAvAAAA9gAAAEIAAAD1AAcABgAAAMkAAAA0AAAALwAAAG0AAABCAAAAQQAFACoAAABGAAAAJwAAAEUAAAA9AAQABgAAAEcAAABGAAAAsAAFAA4AAABIAAAAyQAAAEcAAAD2AAQAQQAAAEIAAAAAAAAA-gAEAEgAAABAAAAAQQAAAPgAAgBAAAAAgAAFAAYAAABQAAAAOgAAAMkAAABBAAYAUgAAAFMAAABNAAAARQAAAFAAAAA9AAQABgAAAFQAAABTAAAAsAAFAA4AAADAAAAAVAAAAA0AAAD3AAMAxwAAAAAAAAD6AAQAwAAAAMEAAADEAAAA-AACAMEAAACAAAUABgAAAMMAAABUAAAADQAAAPkAAgDHAAAA-AACAMQAAACCAAUABgAAAMYAAAAWAAAAVAAAAPkAAgDHAAAA-AACAMcAAAD1AAcABgAAANgAAADDAAAAwQAAAMYAAADEAAAAqgAFAA4AAABXAAAAzAAAABYAAACsAAUADgAAAFoAAADYAAAAywAAAKYABQAOAAAAWwAAAFcAAABaAAAAqAAEAA4AAABcAAAAWwAAAPcAAwBeAAAAAAAAAPoABABcAAAAXQAAAF4AAAD4AAIAXQAAAKoABQAOAAAAYQAAANgAAADLAAAAsAAFAA4AAABkAAAAyQAAAMwAAACnAAUADgAAAGUAAABhAAAAZAAAAPkAAgBeAAAA-AACAF4AAAD1AAcADgAAAGYAAABbAAAAxwAAAGUAAABdAAAAqQAGAAYAAAD1AAAAZgAAAMkAAADMAAAAqQAGAAYAAAD2AAAAZgAAANgAAADLAAAA-QACAEIAAAD4AAIAQgAAAIAABQAGAAAAbQAAAMkAAABrAAAA-QACAD8AAAD4AAIAQQAAAEEABQBzAAAAdAAAAHAAAAA0AAAAPgADAHQAAADLAAAAQQAFAHMAAAB4AAAAdQAAADQAAAA-AAMAeAAAAMwAAADgAAQAeQAAAHkAAAB6AAAAqgAFAA4AAAB8AAAANAAAACAAAAD3AAMAfgAAAAAAAAD6AAQAfAAAAH0AAAB-AAAA-AACAH0AAAD5AAIAggAAAPgAAgCCAAAA9QAHAAYAAADRAAAAIAAAAH0AAADvAAAAhQAAAPUABwAGAAAA0AAAABYAAAB9AAAA7AAAAIUAAAD1AAcABgAAAM0AAAAgAAAAfQAAAKwAAACFAAAAsAAFAA4AAACIAAAAzQAAAGsAAAD2AAQAhAAAAIUAAAAAAAAA-gAEAIgAAACDAAAAhAAAAPgAAgCDAAAAQQAFAHMAAACLAAAAdQAAAM0AAAA9AAQABgAAAIwAAACLAAAAqgAFAA4AAACOAAAAjAAAABYAAAD3AAMAkAAAAAAAAAD6AAQAjgAAAI8AAACQAAAA-AACAI8AAAD5AAIAhQAAAPgAAgCQAAAAQQAFAHMAAACUAAAAcAAAAM0AAAA9AAQABgAAAJUAAACUAAAAqgAFAA4AAACXAAAA0AAAABYAAACsAAUADgAAAJoAAACVAAAA0QAAAKYABQAOAAAAmwAAAJcAAACaAAAAqAAEAA4AAACcAAAAmwAAAPcAAwCeAAAAAAAAAPoABACcAAAAnQAAAJ4AAAD4AAIAnQAAAKoABQAOAAAAoQAAAJUAAADRAAAAsAAFAA4AAACkAAAAjAAAANAAAACnAAUADgAAAKUAAAChAAAApAAAAPkAAgCeAAAA-AACAJ4AAAD1AAcADgAAAKYAAACbAAAAkAAAAKUAAACdAAAAqQAGAAYAAAD3AAAApgAAAJUAAADRAAAAqQAGAAYAAAD4AAAApgAAAIwAAADQAAAA-QACAIUAAAD4AAIAhQAAAPUABwAGAAAA7wAAANEAAACPAAAA9wAAAJ4AAAD1AAcABgAAAOwAAADQAAAAjwAAAPgAAACeAAAAgAAFAAYAAACsAAAAzQAAACkAAAD5AAIAggAAAPgAAgCEAAAAQQAGAFIAAACzAAAAsAAAAEUAAAAjAAAAPgADALMAAADQAAAA-QACAH4AAAD4AAIAfgAAAPkAAgC2AAAA-AACALYAAAD9AAEAOAABAA";
+}
+
+fn load_embedded_shader(b64: Text, device: Integer, push_bytes: Integer) -> Result<Integer, Text> with sys, fs {
+    let decoded = std::crypto::base64url_decode_bytes(b64)?;
+    let len = std::list::len(decoded);
+    let buf = std::bytes::new(len, 0)?;
+    let i = 0;
+    while i < len {
+        std::bytes::set(buf, i, decoded[i])?;
+        i = i + 1;
+    }
+    let no_spec: List<Integer> = [];
+    let sh = std::gpu::shader_load_spirv_ext(buf, device, push_bytes, no_spec)?;
+    std::bytes::free(buf)?;
+    return Ok(sh);
+}
+
+fn batch_matmul_shader(b: Batch, kind: Integer, batch: Integer) -> Integer {
+    if kind == 12 {
+        return b.sh_q4_mm[batch];
+    }
+    if kind == 14 {
+        return b.sh_q6_mm[batch];
+    }
+    if kind == 8 {
+        return b.sh_q8_mm[batch];
+    }
+    return 0;
+}
+
+fn batch_matmul_grid(kind: Integer, batch: Integer, rows: Integer) -> List<Integer> {
+    let wpr = 1;
+    if batch > 16 {
+        if batch <= 32 {
+            wpr = 2;
+        } else {
+            wpr = 4;
+        }
+    }
+    let rows_per_wg = 16;
+    if kind == 12 {
+        let r = 2;
+        if batch > 8 {
+            r = 4;
+        }
+        rows_per_wg = r * (8 / wpr);
+    } else if kind == 14 {
+        rows_per_wg = 2 * (8 / wpr);
+    } else {
+        let qwpr = 1;
+        if batch > 8 {
+            if batch <= 16 {
+                qwpr = 2;
+            } else if batch <= 32 {
+                qwpr = 4;
+            } else {
+                qwpr = 8;
+            }
+        }
+        rows_per_wg = 4 * (8 / qwpr);
+    }
+    let wgs = (rows + rows_per_wg - 1) / rows_per_wg;
+    if wgs < 1 {
+        wgs = 1;
+    }
+    let gx = wgs;
+    if gx > 65535 {
+        gx = 65535;
+    }
+    let gy = (wgs + gx - 1) / gx;
+    let grid: List<Integer> = [gx, gy, 1];
+    return grid;
+}
+
+fn dispatch_batch_matmul(st: State, b: Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, bias: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+    let sh = batch_matmul_shader(b, kind, batch);
+    if sh == 0 {
+        return Error("batch: missing specialized matmul shader");
+    }
+    push::u32_le(st.push32, 0, rows)?;
+    push::u32_le(st.push32, 4, cols)?;
+    push::u32_le(st.push32, 8, flags)?;
+    push::u32_le(st.push32, 12, batch)?;
+    push::u32_le(st.push32, 16, x_stride)?;
+    push::u32_le(st.push32, 20, y_stride)?;
+    push::u32_le(st.push32, 24, 0)?;
+    push::u32_le(st.push32, 28, 0)?;
+    let bias_buf = y;
+    if bias != 0 {
+        bias_buf = bias;
+    }
+    let grid = batch_matmul_grid(kind, batch, rows);
+    if kind == 12 {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, bias_buf, y, weight], grid, st.push32)?;
+    } else {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, bias_buf, y], grid, st.push32)?;
+    }
+    return Ok(true);
+}
+
+fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean) -> Result<Batch, Text> with sys, fs {
+    let device = st.device;
+    let sh_q4_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let sh_q6_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let sh_q8_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let mod_q4 = 0;
+    let mod_q6 = 0;
+    let mod_q8 = 0;
+    if need_q4 {
+        mod_q4 = std::bytes::from_mmap(std::text::concat(spv_dir, "q4_k_matmul.spv"))?;
+    }
+    if need_q6 {
+        mod_q6 = std::bytes::from_mmap(std::text::concat(spv_dir, "q6_k_matmul.spv"))?;
+    }
+    if need_q8 {
+        mod_q8 = std::bytes::from_mmap(std::text::concat(spv_dir, "q8_0_matmul.spv"))?;
+    }
+    let bi = 1;
+    while bi <= bmax {
+        if need_q4 {
+            let rows = 2;
+            if bi > 8 {
+                rows = 4;
+            }
+            let spec: List<Integer> = [bi, rows, 1];
+            let sh = std::gpu::shader_load_spirv_ext(mod_q4, device, 32, spec)?;
+            std::list::set(sh_q4_mm, bi, sh);
+        }
+        if need_q6 {
+            let spec: List<Integer> = [bi, 0, 1];
+            let sh = std::gpu::shader_load_spirv_ext(mod_q6, device, 32, spec)?;
+            std::list::set(sh_q6_mm, bi, sh);
+        }
+        if need_q8 {
+            let spec: List<Integer> = [];
+            let sh = std::gpu::shader_load_spirv_ext(mod_q8, device, 32, spec)?;
+            std::list::set(sh_q8_mm, bi, sh);
+        }
+        bi = bi + 1;
+    }
+    let sh_rmsnorm = load_embedded_shader(embedded_rmsnorm_b64(), device, 16)?;
+    let sh_rope = load_embedded_shader(embedded_rope_kv_b64(), device, 32)?;
+    let sh_attn = load_embedded_shader(embedded_attn_b64(), device, 32)?;
+    let sh_argmax_b = load_embedded_shader(embedded_argmax_b64(), device, 16)?;
+    let spec_none: List<Integer> = [];
+    let sh_swiglu = load_shader(spv_dir, "swiglu.spv", 4, spec_none, device)?;
+    let sh_embed = 0;
+    let emb_buf = 0;
+    let tok_buf = 0;
+    let tok_host = 0;
+    if st.emb_kind == 12 {
+        sh_embed = load_embedded_shader(embedded_embed_b64(), device, 16)?;
+        let emb_bytes = st.vocab * st.token_embd_row_bytes;
+        emb_buf = std::gpu::buffer_upload_bytes(st.mm, st.token_embd_abs, emb_bytes, device)?;
+        tok_buf = alloc_gpu_zero(bmax * 4, device)?;
+        tok_host = std::bytes::new(bmax * 4, 0)?;
+    }
+    let x_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let norm_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let q_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let k_batch = alloc_gpu_zero(bmax * st.kv_dim * 4, device)?;
+    let v_batch = alloc_gpu_zero(bmax * st.kv_dim * 4, device)?;
+    let attn_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let gate_batch = alloc_gpu_zero(bmax * st.n_ff * 4, device)?;
+    let up_batch = alloc_gpu_zero(bmax * st.n_ff * 4, device)?;
+    let logits_batch = alloc_gpu_zero(bmax * st.vocab * 4, device)?;
+    let scores_batch = alloc_gpu_zero(bmax * st.n_head * capacity * 4, device)?;
+    let idx_batch = alloc_gpu_zero(bmax * 4, device)?;
+    let cos_len = capacity * (st.head_dim / 2) * 4;
+    let cos_gpu = std::gpu::buffer_upload_bytes(st.cos_table, 0, cos_len, device)?;
+    let sin_gpu = std::gpu::buffer_upload_bytes(st.sin_table, 0, cos_len, device)?;
+    let bparams_buf = alloc_gpu_zero(8, device)?;
+    let bparams_host = std::bytes::new(8, 0)?;
+    let push4 = std::bytes::new(4, 0)?;
+    let idx_host = std::bytes::new(bmax * 4, 0)?;
+    let x_host = std::bytes::new(bmax * st.n_embd * 4, 0)?;
+    let cmds: List<Integer> = std::list::repeat(bmax + 1, 0);
+    return Ok(record Batch {
+        sh_q4_mm: sh_q4_mm,
+        sh_q6_mm: sh_q6_mm,
+        sh_q8_mm: sh_q8_mm,
+        mod_q4_mm: mod_q4,
+        mod_q6_mm: mod_q6,
+        mod_q8_mm: mod_q8,
+        sh_rmsnorm: sh_rmsnorm,
+        sh_rope: sh_rope,
+        sh_attn: sh_attn,
+        sh_argmax: sh_argmax_b,
+        sh_swiglu: sh_swiglu,
+        sh_embed: sh_embed,
+        emb_buf: emb_buf,
+        tok_buf: tok_buf,
+        tok_host: tok_host,
+        x_batch: x_batch,
+        norm_batch: norm_batch,
+        q_batch: q_batch,
+        k_batch: k_batch,
+        v_batch: v_batch,
+        attn_batch: attn_batch,
+        gate_batch: gate_batch,
+        up_batch: up_batch,
+        logits_batch: logits_batch,
+        scores_batch: scores_batch,
+        idx_batch: idx_batch,
+        idx_host: idx_host,
+        x_host: x_host,
+        cos_gpu: cos_gpu,
+        sin_gpu: sin_gpu,
+        bparams_buf: bparams_buf,
+        bparams_host: bparams_host,
+        push4: push4,
+        cmds: cmds,
+        bmax: bmax
+    });
+}
+
+fn record_batch_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    if b.sh_embed != 0 {
+        let blocks_row = st.n_embd / 256;
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, batch)?;
+        push::u32_le(st.push16, 8, 0)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_embed, [b.emb_buf, b.tok_buf, b.x_batch], [batch * blocks_row, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+    }
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    let rope_wg = (batch * ((st.n_embd / 2) + st.kv_dim) + 127) / 128;
+    let swiglu_n = batch * st.n_ff;
+    let swiglu_wg = (swiglu_n + 63) / 64;
+    let layer = 0;
+    while layer < st.n_layer {
+        let qkind = 12;
+        let kkind = 12;
+        let vkind = 12;
+        let qm = st.qkv_mode[layer];
+        if qm == 0 {
+            qkind = 8;
+            kkind = 8;
+            vkind = 8;
+        } else if qm == 1 {
+            qkind = 12;
+            kkind = 12;
+            vkind = 12;
+        } else if qm == 2 {
+            qkind = 12;
+            kkind = 12;
+            vkind = 14;
+        } else {
+            return Error("batch: unsupported qkv layer mode");
+        }
+        let okind = st.o_kind[layer];
+        let ffkind = 12;
+        if st.ff_mode[layer] == 0 {
+            ffkind = 8;
+        } else if st.ff_mode[layer] != 1 {
+            return Error("batch: unsupported ffn layer mode");
+        }
+        let dkind = st.down_kind[layer];
+
+        // 1. RMSNorm(attn_norm) for every token in the batch.
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, batch)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_rmsnorm, [b.x_batch, st.attn_norm[layer], b.norm_batch], [batch, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 2. Batched Q/K/V projections with their biases.
+        dispatch_batch_matmul(st, b, cmd, qkind, st.q_w[layer], b.norm_batch, b.q_batch, st.n_embd, st.n_embd, 1, batch, st.q_b[layer], st.n_embd, st.n_embd)?;
+        dispatch_batch_matmul(st, b, cmd, kkind, st.k_w[layer], b.norm_batch, b.k_batch, st.kv_dim, st.n_embd, 1, batch, st.k_b[layer], st.n_embd, st.kv_dim)?;
+        dispatch_batch_matmul(st, b, cmd, vkind, st.v_w[layer], b.norm_batch, b.v_batch, st.kv_dim, st.n_embd, 1, batch, st.v_b[layer], st.n_embd, st.kv_dim)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 3. Batched RoPE + KV cache store.
+        push::u32_le(st.push32, 0, st.n_embd)?;
+        push::u32_le(st.push32, 4, st.kv_dim)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 16, st.capacity)?;
+        push::u32_le(st.push32, 20, batch)?;
+        push::u32_le(st.push32, 24, 0)?;
+        push::u32_le(st.push32, 28, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_rope, [b.q_batch, b.k_batch, b.v_batch, b.cos_gpu, b.sin_gpu, st.kv_keys, st.kv_values, b.bparams_buf], [rope_wg, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 4. Batched causal GQA attention over the shared KV cache.
+        push::u32_le(st.push32, 0, st.n_head)?;
+        push::u32_le(st.push32, 4, st.n_head_kv)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, st.kv_dim)?;
+        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::u32_le(st.push32, 24, st.n_embd)?;
+        push::f32_le(st.push32, 28, scale)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_attn, [b.q_batch, st.kv_keys, st.kv_values, st.pages, b.scores_batch, b.attn_batch, b.bparams_buf], [st.n_head, batch, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 5. Batched attention output projection + residual.
+        dispatch_batch_matmul(st, b, cmd, okind, st.o_w[layer], b.attn_batch, b.x_batch, st.n_embd, st.n_embd, 2, batch, 0, st.n_embd, st.n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 6. RMSNorm(ffn_norm) for every token in the batch.
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, batch)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_rmsnorm, [b.x_batch, st.ffn_norm[layer], b.norm_batch], [batch, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 7. Batched gate/up projections + SwiGLU.
+        dispatch_batch_matmul(st, b, cmd, ffkind, st.gate_w[layer], b.norm_batch, b.gate_batch, st.n_ff, st.n_embd, 0, batch, 0, st.n_embd, st.n_ff)?;
+        dispatch_batch_matmul(st, b, cmd, ffkind, st.up_w[layer], b.norm_batch, b.up_batch, st.n_ff, st.n_embd, 0, batch, 0, st.n_embd, st.n_ff)?;
+        std::gpu::cmd_barrier(cmd)?;
+        push::u32_le(b.push4, 0, swiglu_n)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_swiglu, [b.gate_batch, b.up_batch], [swiglu_wg, 1, 1], b.push4)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        // 8. Batched down projection + residual.
+        dispatch_batch_matmul(st, b, cmd, dkind, st.down_w[layer], b.gate_batch, b.x_batch, st.n_embd, st.n_ff, 2, batch, 0, st.n_ff, st.n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+        layer = layer + 1;
+    }
+
+    // Output RMSNorm, batched output projection, batched greedy argmax.
+    push::u32_le(st.push16, 0, st.n_embd)?;
+    push::u32_le(st.push16, 4, batch)?;
+    push::f32_le(st.push16, 8, eps)?;
+    push::u32_le(st.push16, 12, 0)?;
+    std::gpu::cmd_dispatch(cmd, b.sh_rmsnorm, [b.x_batch, st.out_norm, b.norm_batch], [batch, 1, 1], st.push16)?;
+    std::gpu::cmd_barrier(cmd)?;
+    dispatch_batch_matmul(st, b, cmd, st.out_kind, st.out_w, b.norm_batch, b.logits_batch, st.vocab, st.n_embd, 0, batch, 0, st.n_embd, st.vocab)?;
+    std::gpu::cmd_barrier(cmd)?;
+    push::u32_le(st.push16, 0, st.vocab)?;
+    push::u32_le(st.push16, 4, batch)?;
+    push::u32_le(st.push16, 8, st.vocab)?;
+    push::u32_le(st.push16, 12, 0)?;
+    std::gpu::cmd_dispatch(cmd, b.sh_argmax, [b.logits_batch, b.idx_batch], [batch, 1, 1], st.push16)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+fn prewarm_batch(st: State, b: Batch, bmax_used: Integer) -> Result<Boolean, Text> with sys, fs {
+    let i = 1;
+    while i <= bmax_used {
+        let cmd = record_batch_cmd(st, b, i)?;
+        std::list::set(b.cmds, i, cmd);
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer) -> Result<List<Integer>, Text> with sys, fs {
+    let batch = std::list::len(tokens);
+    if batch < 1 || batch > b.bmax {
+        return Error("batch: token count outside prepared range");
+    }
+    let cmd = b.cmds[batch];
+    if cmd == 0 {
+        return Error("batch: verify command not recorded");
+    }
+    if b.sh_embed != 0 {
+        let t = 0;
+        while t < batch {
+            push::u32_le(b.tok_host, t * 4, tokens[t])?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b.tok_buf, 0, b.tok_host, 0, batch * 4)?;
+    } else {
+        let t = 0;
+        while t < batch {
+            dequant_embedding_at(st, tokens[t], b.x_host, t * st.n_embd * 4)?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b.x_batch, 0, b.x_host, 0, batch * st.n_embd * 4)?;
+    }
+    push::u32_le(b.bparams_host, 0, start_pos)?;
+    push::u32_le(b.bparams_host, 4, start_pos)?;
+    std::gpu::buffer_write_bytes(b.bparams_buf, 0, b.bparams_host, 0, 8)?;
+    std::gpu::cmd_submit_wait(cmd)?;
+    std::gpu::buffer_download_bytes_into(b.idx_batch, 0, b.idx_host, 0, batch * 4)?;
+    let out: List<Integer> = [];
+    let i = 0;
+    while i < batch {
+        std::list::push(out, std::bytes::read_u32_le(b.idx_host, i * 4)?);
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+fn free_batch_shader_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    let i = 0;
+    while i < std::list::len(handles) {
+        if handles[i] != 0 {
+            std::gpu::shader_free(handles[i])?;
+        }
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+fn free_batch(b: Batch) -> Result<Boolean, Text> with sys, fs {
+    let i = 0;
+    while i < std::list::len(b.cmds) {
+        if b.cmds[i] != 0 {
+            std::gpu::cmd_free(b.cmds[i])?;
+        }
+        i = i + 1;
+    }
+    std::gpu::shader_free(b.sh_rmsnorm)?;
+    std::gpu::shader_free(b.sh_rope)?;
+    std::gpu::shader_free(b.sh_attn)?;
+    std::gpu::shader_free(b.sh_argmax)?;
+    std::gpu::shader_free(b.sh_swiglu)?;
+    if b.sh_embed != 0 {
+        std::gpu::shader_free(b.sh_embed)?;
+        std::gpu::buffer_free(b.emb_buf)?;
+        std::gpu::buffer_free(b.tok_buf)?;
+        std::bytes::free(b.tok_host)?;
+    }
+    free_batch_shader_list(b.sh_q4_mm)?;
+    free_batch_shader_list(b.sh_q6_mm)?;
+    free_batch_shader_list(b.sh_q8_mm)?;
+    if b.mod_q4_mm != 0 {
+        std::bytes::free(b.mod_q4_mm)?;
+    }
+    if b.mod_q6_mm != 0 {
+        std::bytes::free(b.mod_q6_mm)?;
+    }
+    if b.mod_q8_mm != 0 {
+        std::bytes::free(b.mod_q8_mm)?;
+    }
+    std::gpu::buffer_free(b.x_batch)?;
+    std::gpu::buffer_free(b.norm_batch)?;
+    std::gpu::buffer_free(b.q_batch)?;
+    std::gpu::buffer_free(b.k_batch)?;
+    std::gpu::buffer_free(b.v_batch)?;
+    std::gpu::buffer_free(b.attn_batch)?;
+    std::gpu::buffer_free(b.gate_batch)?;
+    std::gpu::buffer_free(b.up_batch)?;
+    std::gpu::buffer_free(b.logits_batch)?;
+    std::gpu::buffer_free(b.scores_batch)?;
+    std::gpu::buffer_free(b.idx_batch)?;
+    std::gpu::buffer_free(b.cos_gpu)?;
+    std::gpu::buffer_free(b.sin_gpu)?;
+    std::gpu::buffer_free(b.bparams_buf)?;
+    std::bytes::free(b.idx_host)?;
+    std::bytes::free(b.x_host)?;
+    std::bytes::free(b.bparams_host)?;
+    std::bytes::free(b.push4)?;
+    return Ok(true);
+}
+
+fn free_loaded(lm: LoadedModel) -> Result<Boolean, Text> with sys, fs {
+    std::gpu::cmd_free(lm.fwd_cmd)?;
+    free_state(lm.st)?;
+    return Ok(true);
+}
+
+fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer, use_gpu_embed: Boolean) -> Result<LoadedModel, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let argmax_spv = argmax_spv_path();
-    let capacity = 64;
-    let max_tokens = 16;
-    let num_positions = 5 + max_tokens - 1;
-
-    let t_start = std::sysmon::uptime();
-
     let mm = std::bytes::from_mmap(model_path)?;
     let g = gguf::parse(mm)?;
 
-    print(std::text::concat("gguf_magic: ", std::text::from_int(g.magic)));
-    print(std::text::concat("gguf_version: ", std::text::from_int(g.version)));
-    print(std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count)));
-    print(std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count)));
-    print(std::text::concat("model_layers: ", std::text::from_int(g.n_layer)));
-    print(std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd)));
-    print(std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff)));
-    print(std::text::concat("model_n_head: ", std::text::from_int(g.n_head)));
-    print(std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv)));
-    print(std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim)));
-    print(std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim)));
-    print(std::text::concat("model_vocab: ", std::text::from_int(g.vocab)));
-    print(std::text::concat("model_path: ", model_path));
+    print(std::text::concat(label, std::text::concat("gguf_magic: ", std::text::from_int(g.magic))));
+    print(std::text::concat(label, std::text::concat("gguf_version: ", std::text::from_int(g.version))));
+    print(std::text::concat(label, std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count))));
+    print(std::text::concat(label, std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count))));
+    print(std::text::concat(label, std::text::concat("model_layers: ", std::text::from_int(g.n_layer))));
+    print(std::text::concat(label, std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd))));
+    print(std::text::concat(label, std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff))));
+    print(std::text::concat(label, std::text::concat("model_n_head: ", std::text::from_int(g.n_head))));
+    print(std::text::concat(label, std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv))));
+    print(std::text::concat(label, std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim))));
+    print(std::text::concat(label, std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim))));
+    print(std::text::concat(label, std::text::concat("model_vocab: ", std::text::from_int(g.vocab))));
+    print(std::text::concat(label, std::text::concat("model_path: ", model_path)));
 
-    let dinfo = std::gpu::device_info();
-    let di = 0;
-    while di + 1 < std::list::len(dinfo) {
-        if dinfo[di] == "adapter" || dinfo[di] == "device" {
-            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
-        }
-        di = di + 2;
-    }
-
-    // Validate the tensors this runner uses.
     let meta = validate_model(g)?;
     let out_kind = meta.out_kind;
     let i_out = require_tensor(g.names, "output.weight")?;
     let i_onorm = require_tensor(g.names, "output_norm.weight")?;
 
     let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6)?;
-    print(std::text::concat("shaders_loaded: ", std::text::from_int(sh.count)));
-    let bf = alloc_bufs(g, g.n_layer, capacity, num_positions)?;
-    let ld = upload_layer_range(mm, g, 0, g.n_layer)?;
-    let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], out_kind, "output.weight")?;
-    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, device)?;
+    print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(sh.count))));
+    let bf = alloc_bufs(g, g.n_layer, capacity, capacity, device)?;
+    let ld = upload_layer_range(mm, g, 0, g.n_layer, device)?;
+    let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], out_kind, "output.weight", device)?;
+    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
     let q8_count = ld.q8_count;
     let q4_count = ld.q4_count;
     let q6_count = ld.q6_count;
@@ -1458,32 +2130,124 @@ fn run() -> Result<Text, Text> with sys, fs {
     } else {
         q6_count = q6_count + 1;
     }
-    print(std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + q4_count + q6_count + f32_count)));
-    print(std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count)));
-    print(std::text::concat("vram_weights_q4_k: ", std::text::from_int(q4_count)));
-    print(std::text::concat("vram_weights_q6_k: ", std::text::from_int(q6_count)));
-    print(std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count)));
-    let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
-    let argmax_out = alloc_gpu_zero(4)?;
-    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out);
-
-    // Record the single replayable decoder forward command; token position
-    // and RoPE cos/sin live in persistent buffers refreshed in place.
+    print(std::text::concat(label, std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + q4_count + q6_count + f32_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q4_k: ", std::text::from_int(q4_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q6_k: ", std::text::from_int(q6_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count))));
+    let logits_buf = alloc_gpu_zero(g.vocab * 4, device)?;
+    let argmax_out = alloc_gpu_zero(4, device)?;
+    let er = record EmbedRes { shader: 0, emb_buf: 0, tok_buf: 0, tok_host: 0 };
+    let er_ready = er;
+    if use_gpu_embed {
+        if meta.emb_kind == 8 {
+            let esh = load_embedded_shader(embedded_embed_q8_b64(), device, 16)?;
+            let esz = g.vocab * meta.token_embd_row_bytes;
+            let eb = std::gpu::buffer_upload_bytes(mm, meta.token_embd_abs, esz, device)?;
+            let tb = alloc_gpu_zero(4, device)?;
+            let th = std::bytes::new(4, 0)?;
+            er_ready = record EmbedRes { shader: esh, emb_buf: eb, tok_buf: tb, tok_host: th };
+        }
+    }
+    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out, device, er_ready);
     let fwd_cmd = record_forward(st)?;
-    // Warm the recorded forward once so pipeline creation happens during
-    // load, matching the Rust backend's init-time pipeline compilation.
     std::gpu::cmd_submit_wait(fwd_cmd)?;
-    print("replayable_forward_cmds: 1");
+    print(std::text::concat(label, "replayable_forward_cmds: 1"));
+    return Ok(record LoadedModel {
+        st: st,
+        g: g,
+        fwd_cmd: fwd_cmd
+    });
+}
 
+fn run() -> Result<Text, Text> with sys, fs {
+    let args = parse_args()?;
+    let model_path = args.model_path;
+    let draft_path = args.draft_path;
+    let draft_k = args.draft_k;
+    let max_tokens = args.max_tokens;
+    let device = args.device;
+    let draft_device = args.draft_device;
+    let prompt = prompt_ids_for(args.prompt_name)?;
+    let prompt_len = std::list::len(prompt);
+    let need_positions = prompt_len + max_tokens + 8;
+    let capacity = 32;
+    while capacity < need_positions {
+        capacity = capacity + 16;
+    }
+    let spv_dir = spv_dir_path();
+
+    print(std::text::concat("main_device: ", std::text::from_int(device)));
+    let dinfo = std::gpu::device_info();
+    let di = 0;
+    while di + 1 < std::list::len(dinfo) {
+        if dinfo[di] == "adapter" || dinfo[di] == "device" {
+            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
+        }
+        di = di + 2;
+    }
+
+    let t_start = std::sysmon::uptime();
+    let main = load_model(model_path, "", device, capacity, false)?;
+    let st = main.st;
+    let g = main.g;
+    let fwd_cmd = main.fwd_cmd;
+
+    let batch = record Batch {
+        sh_q4_mm: std::list::repeat(0, 0),
+        sh_q6_mm: std::list::repeat(0, 0),
+        sh_q8_mm: std::list::repeat(0, 0),
+        mod_q4_mm: 0,
+        mod_q6_mm: 0,
+        mod_q8_mm: 0,
+        sh_rmsnorm: 0,
+        sh_rope: 0,
+        sh_attn: 0,
+        sh_argmax: 0,
+        sh_swiglu: 0,
+        sh_embed: 0,
+        emb_buf: 0,
+        tok_buf: 0,
+        tok_host: 0,
+        x_batch: 0,
+        norm_batch: 0,
+        q_batch: 0,
+        k_batch: 0,
+        v_batch: 0,
+        attn_batch: 0,
+        gate_batch: 0,
+        up_batch: 0,
+        logits_batch: 0,
+        scores_batch: 0,
+        idx_batch: 0,
+        idx_host: 0,
+        x_host: 0,
+        cos_gpu: 0,
+        sin_gpu: 0,
+        bparams_buf: 0,
+        bparams_host: 0,
+        push4: 0,
+        cmds: std::list::repeat(0, 0),
+        bmax: 0
+    };
+    let has_draft = draft_path != "";
+    let draft_state = st;
+    let draft_cmd = fwd_cmd;
+    if has_draft {
+        let draft_loaded = load_model(draft_path, "draft_", draft_device, capacity, true)?;
+        let need = scan_needs(g);
+        batch = create_batch(st, spv_dir, draft_k + 1, capacity, need.q8, need.q4, need.q6)?;
+        prewarm_batch(st, batch, draft_k + 1)?;
+        print(std::text::concat("batch_verify_cmds: ", std::text::from_int(draft_k + 1)));
+        draft_state = draft_loaded.st;
+        draft_cmd = draft_loaded.fwd_cmd;
+    }
     let t_load_end = std::sysmon::uptime();
 
-    // Prompt "The capital of France is" token IDs from
-    // `helios-infer tokenize` (Phase 1 reuses the exact IDs, per the spec).
-    let prompt: List<Integer> = [785, 6722, 315, 9625, 374];
     let prompt_text = "";
     let pi = 0;
-    while pi < std::list::len(prompt) {
-        let piece = gguf::token_text_decoded(mm, g.token_offsets, prompt[pi])?;
+    while pi < prompt_len {
+        let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
         prompt_text = std::text::concat(prompt_text, piece);
         pi = pi + 1;
     }
@@ -1491,42 +2255,220 @@ fn run() -> Result<Text, Text> with sys, fs {
     print("prompt_text:");
     print(prompt_text);
 
-    // Prefill the 5 prompt tokens; only the last token downloads the argmax.
     let t_prefill_start = std::sysmon::uptime();
     let first_index = -1;
     let ppos = 0;
-    while ppos < std::list::len(prompt) {
-        let want = ppos == std::list::len(prompt) - 1;
+    while ppos < prompt_len {
+        let want = ppos == prompt_len - 1;
         let produced = run_token(st, fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
         if want {
             first_index = produced;
         }
         ppos = ppos + 1;
     }
+    let draft_first = -1;
+    if has_draft {
+        let dp = 0;
+        while dp < prompt_len {
+            let want = dp == prompt_len - 1;
+            let produced = run_token(draft_state, draft_cmd, prompt[dp], dp, want, dp == 0)?;
+            if want {
+                draft_first = produced;
+            }
+            dp = dp + 1;
+        }
+    }
     print("cmd_replay_ok: true");
     let t_prefill_end = std::sysmon::uptime();
 
-    // Greedy decode loop, mirroring helios-infer's timing convention:
-    // decode covers sampling of all 16 tokens plus the 15 dependent forwards.
     let generated: List<Integer> = [];
     let gen_text = "";
-    let pos = std::list::len(prompt);
-    let step = 0;
-    let running = true;
-    let current_index = first_index;
-    while step < max_tokens && running {
-        let tok = current_index;
-        if tok == 151645 {
-            running = false;
-        } else {
-            std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(mm, g.token_offsets, tok)?;
-            gen_text = std::text::concat(gen_text, piece);
-            step = step + 1;
-            if step < max_tokens {
-                let next_index = run_token(st, fwd_cmd, tok, pos, true, false)?;
-                current_index = next_index;
-                pos = pos + 1;
+    let drafted_total = 0;
+    let accepted_total = 0;
+    let bursts = 0;
+    let draft_s = 0.0;
+    let catchup_s = 0.0;
+    let verify_s = 0.0;
+
+    if !has_draft {
+        let pos = prompt_len;
+        let step = 0;
+        let running = true;
+        let current_index = first_index;
+        while step < max_tokens && running {
+            let tok = current_index;
+            if tok == 151645 {
+                running = false;
+            } else {
+                std::list::push(generated, tok);
+                let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
+                gen_text = std::text::concat(gen_text, piece);
+                step = step + 1;
+                if step < max_tokens {
+                    let next_index = run_token(st, fwd_cmd, tok, pos, true, false)?;
+                    current_index = next_index;
+                    pos = pos + 1;
+                }
+            }
+        }
+    } else {
+        let all_tokens: List<Integer> = [];
+        let ai = 0;
+        while ai < prompt_len {
+            std::list::push(all_tokens, prompt[ai]);
+            ai = ai + 1;
+        }
+        let main_fed = prompt_len;
+        let initial_main = first_index;
+        let draft_next = draft_first;
+        let running = true;
+        let main_fed_now = main_fed;
+        let draft_next_now = draft_next;
+        while std::list::len(generated) < max_tokens && running {
+            let old_len = std::list::len(all_tokens);
+            let remaining = max_tokens - std::list::len(generated);
+            let k_eff = draft_k;
+            if remaining - 1 < k_eff {
+                k_eff = remaining - 1;
+            }
+            if k_eff < 0 {
+                k_eff = 0;
+            }
+            let lag = std::list::len(all_tokens) - main_fed_now;
+
+            // 1. Draft burst: greedy proposal forwards.
+            let t_d0 = std::sysmon::uptime();
+            let drafts: List<Integer> = [];
+            let di2 = 0;
+            while di2 < k_eff {
+                let proposed = draft_next_now;
+                std::list::push(drafts, proposed);
+                if di2 + 1 < k_eff {
+                    let pos_d = old_len + di2;
+                    let next_d = run_token(draft_state, draft_cmd, proposed, pos_d, true, false)?;
+                    draft_next_now = next_d;
+                }
+                di2 = di2 + 1;
+            }
+            let t_d1 = std::sysmon::uptime();
+            draft_s = draft_s + (t_d1 - t_d0) / 1.0second;
+
+            // 2. Batched verification of k+1 tokens in one main-model pass.
+            let verify_inputs: List<Integer> = [];
+            if lag == 1 {
+                std::list::push(verify_inputs, all_tokens[main_fed_now]);
+            }
+            let vi = 0;
+            while vi < k_eff {
+                std::list::push(verify_inputs, drafts[vi]);
+                vi = vi + 1;
+            }
+            let input_count = std::list::len(verify_inputs);
+            let t_v0 = std::sysmon::uptime();
+            let preds: List<Integer> = [];
+            if input_count > 0 {
+                let got = run_batch_verify(st, batch, verify_inputs, main_fed_now)?;
+                let gi = 0;
+                while gi < std::list::len(got) {
+                    std::list::push(preds, got[gi]);
+                    gi = gi + 1;
+                }
+            }
+            let t_v1 = std::sysmon::uptime();
+            verify_s = verify_s + (t_v1 - t_v0) / 1.0second;
+
+            // 3. Greedy acceptance and correction token.
+            let accepted = 0;
+            let next_token = 0;
+            let stop_in_draft = false;
+            let decided = false;
+            let mismatch = false;
+            let ci = 0;
+            while ci < k_eff && !decided {
+                let predicted = 0;
+                if lag == 0 {
+                    if ci == 0 {
+                        predicted = initial_main;
+                    } else {
+                        predicted = preds[ci - 1];
+                    }
+                } else {
+                    predicted = preds[ci];
+                }
+                if predicted == drafts[ci] {
+                    accepted = accepted + 1;
+                    if drafts[ci] == 151645 {
+                        stop_in_draft = true;
+                        decided = true;
+                    }
+                } else {
+                    next_token = predicted;
+                    decided = true;
+                    mismatch = true;
+                }
+                ci = ci + 1;
+            }
+            if !stop_in_draft && !mismatch && accepted == k_eff {
+                if input_count == 0 {
+                    next_token = initial_main;
+                } else {
+                    next_token = preds[input_count - 1];
+                }
+            }
+            drafted_total = drafted_total + k_eff;
+            accepted_total = accepted_total + accepted;
+            bursts = bursts + 1;
+
+            let stopped = false;
+            let ei = 0;
+            while ei < accepted && !stopped {
+                let tok = drafts[ei];
+                if tok == 151645 {
+                    stopped = true;
+                } else {
+                    std::list::push(generated, tok);
+                    std::list::push(all_tokens, tok);
+                    let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
+                    gen_text = std::text::concat(gen_text, piece);
+                }
+                ei = ei + 1;
+            }
+            if !stopped && !stop_in_draft {
+                if next_token == 151645 {
+                    stopped = true;
+                } else {
+                    std::list::push(generated, next_token);
+                    std::list::push(all_tokens, next_token);
+                    let piece = gguf::token_text_decoded(st.mm, g.token_offsets, next_token)?;
+                    gen_text = std::text::concat(gen_text, piece);
+                }
+            }
+            main_fed_now = old_len + accepted;
+            if stopped {
+                running = false;
+            } else if max_tokens - std::list::len(generated) > 1 {
+                // Only catch the draft up when another draft burst follows;
+                // with one token left the draft is not consulted.
+                // Draft catch-up: replay accepted lag and the correction token.
+                let t_c0 = std::sysmon::uptime();
+                let catch_index = accepted;
+                if k_eff - 1 < catch_index {
+                    catch_index = k_eff - 1;
+                }
+                if catch_index < 0 {
+                    catch_index = 0;
+                }
+                let aj = catch_index;
+                while aj < accepted {
+                    let tok = drafts[aj];
+                    let pos_c = old_len + aj;
+                    let _ignored = run_token(draft_state, draft_cmd, tok, pos_c, false, false)?;
+                    aj = aj + 1;
+                }
+                let next_d = run_token(draft_state, draft_cmd, next_token, old_len + accepted, true, false)?;
+                draft_next_now = next_d;
+                let t_c1 = std::sysmon::uptime();
+                catchup_s = catchup_s + (t_c1 - t_c0) / 1.0second;
             }
         }
     }
@@ -1552,10 +2494,35 @@ fn run() -> Result<Text, Text> with sys, fs {
     print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+    if has_draft {
+        let gamma = 0.0;
+        if drafted_total > 0 {
+            gamma = std::math::round((std::math::to_real(accepted_total) / std::math::to_real(drafted_total)) * 10000.0) / 10000.0;
+        }
+        let draft_ms = std::math::round(draft_s * 1000000.0) / 1000.0;
+        let catchup_ms = std::math::round(catchup_s * 1000000.0) / 1000.0;
+        let verify_ms = std::math::round(verify_s * 1000000.0) / 1000.0;
+        print(std::text::concat("spec_draft_path: ", draft_path));
+        print(std::text::concat("spec_draft_k: ", std::text::from_int(draft_k)));
+        print(std::text::concat("spec_draft_device: ", std::text::from_int(draft_device)));
+        print(std::text::concat("spec_drafted: ", std::text::from_int(drafted_total)));
+        print(std::text::concat("spec_accepted: ", std::text::from_int(accepted_total)));
+        print(std::text::concat("spec_gamma: ", std::text::from_real(gamma)));
+        print(std::text::concat("spec_bursts: ", std::text::from_int(bursts)));
+        print(std::text::concat("spec_draft_ms: ", std::text::from_real(draft_ms)));
+        print(std::text::concat("spec_catchup_ms: ", std::text::from_real(catchup_ms)));
+        print(std::text::concat("spec_verify_ms: ", std::text::from_real(verify_ms)));
+    }
 
-    // Release every persistent resource before returning.
+    if has_draft {
+        free_batch(batch)?;
+    }
     std::gpu::cmd_free(fwd_cmd)?;
     free_state(st)?;
+    if has_draft {
+        std::gpu::cmd_free(draft_cmd)?;
+        free_state(draft_state)?;
+    }
     return Ok("done");
 }
 

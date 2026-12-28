@@ -5,6 +5,7 @@ use helios_infer::quant::{
     dequantize_row, Kernel, QuantType, Q4_K_BLOCK_SIZE, Q4_K_TYPE_SIZE, Q8_0_BLOCK_SIZE,
     Q8_0_TYPE_SIZE,
 };
+use helios_infer::server::{self, ServeOptions, StdioOptions};
 use helios_infer::ternary::{TernaryMatrix, TernaryScale};
 use helios_infer::{
     CacheStats, DeviceMode, Engine, EngineOptions, GenerateParams, GpuLayers, InferError, KvQuant,
@@ -35,11 +36,14 @@ fn run() -> Result<(), InferError> {
     let Some(command) = args.first().map(String::as_str) else {
         print_usage();
         return Err(InferError::InvalidArgument(
-            "missing subcommand (expected info, tokenize, generate or bench)".to_string(),
+            "missing subcommand (expected serve, stdio, info, tokenize, generate or bench)"
+                .to_string(),
         ));
     };
     let rest = &args[1..];
     match command {
+        "serve" => cmd_serve(rest),
+        "stdio" => cmd_stdio(rest),
         "info" => cmd_info(rest),
         "tokenize" => cmd_tokenize(rest),
         "generate" => cmd_generate(rest),
@@ -50,7 +54,8 @@ fn run() -> Result<(), InferError> {
             Ok(())
         }
         other => Err(InferError::InvalidArgument(format!(
-            "unknown subcommand `{other}` (expected info, tokenize, generate, bench or bench-ternary)"
+            "unknown subcommand `{other}` (expected serve, stdio, info, tokenize, generate, \
+             bench or bench-ternary)"
         ))),
     }
 }
@@ -60,6 +65,13 @@ fn print_usage() {
         "helios-infer — zero-dependency GGUF loader and CPU quantized inference
 
 USAGE:
+  helios-infer serve <model.gguf> [--host <addr>] [--port <n>] [--prefix-file <path>]
+      [--ctx-limit <n>] [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto]
+      [--gpu-layers <n|auto>] [--draft-model <draft.gguf>] [--draft-k <n>]
+      [--draft-device cpu|vulkan|auto]
+  helios-infer stdio <model.gguf> [--prefix-file <path>] [--ctx-limit <n>]
+      [--kv-quant q8_0|f16|f32] [--device cpu|vulkan|auto] [--gpu-layers <n|auto>]
+      [--draft-model <draft.gguf>] [--draft-k <n>] [--draft-device cpu|vulkan|auto]
   helios-infer info <model.gguf>
   helios-infer tokenize <model.gguf> [--prompt <text> | <text>...]
   helios-infer generate <model.gguf> [--prompt <text>] [--max-tokens <n>] [--temp <f>] [--seed <n>]
@@ -79,6 +91,7 @@ against Q8_0 and Q4_K on 4096x4096 and 11008x4096 synthetic matrices
 (bytes/weight, ms/matvec, effective GB/s, numerical accuracy).
 
 DEFAULTS:
+  serve:    host=127.0.0.1 port=8081 (loopback only unless --host is explicit)
   generate: max-tokens=16 temp=0 seed=42 ctx-limit=4096 kv-quant=f32
             device=cpu gpu-layers=auto
   bench:    max-tokens=32 temp=0 seed=42 runs=3 ctx-limit=4096 kv-quant=f32
@@ -98,7 +111,12 @@ SPECULATIVE DECODING:
 PREFIX CACHE:
   --prefix-file pins a shared prefix at slot 0. Prompts that do not already
   start with that exact text are treated as variable tails and receive the
-  pinned prefix prepended."
+  pinned prefix prepended.
+
+LOCAL SERVER:
+  serve exposes GET /health, /v1/models, /stats and POST /completion,
+  /v1/completions, /v1/chat/completions (JSON or SSE with `stream: true`).
+  stdio speaks JSONL on stdin/stdout and opens no sockets (nano-jail !net)."
     );
 }
 
@@ -120,6 +138,8 @@ struct Options {
     draft_model: Option<String>,
     draft_k: Option<usize>,
     spec_stats: bool,
+    host: Option<String>,
+    port: Option<u16>,
 }
 
 fn flag_value<'a>(
@@ -211,6 +231,22 @@ fn parse_options(args: &[String]) -> Result<Options, InferError> {
                     )));
                 }
                 options.draft_k = Some(k);
+            }
+            "--host" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                if raw.trim().is_empty() {
+                    return Err(InferError::InvalidArgument(
+                        "--host must not be empty".to_string(),
+                    ));
+                }
+                options.host = Some(raw.to_string());
+            }
+            "--port" => {
+                let raw = flag_value(args, &mut index, arg)?;
+                options.port =
+                    Some(raw.parse::<u16>().map_err(|_| {
+                        InferError::InvalidArgument(format!("invalid --port `{raw}`"))
+                    })?);
             }
             "--spec-stats" => options.spec_stats = true,
             "--cache-stats" => options.cache_stats = true,
@@ -433,6 +469,8 @@ fn cmd_tokenize(args: &[String]) -> Result<(), InferError> {
         || options.draft_model.is_some()
         || options.draft_k.is_some()
         || options.spec_stats
+        || options.host.is_some()
+        || options.port.is_some()
     {
         return Err(InferError::InvalidArgument(
             "tokenize accepts only --prompt".to_string(),
@@ -454,6 +492,11 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
     if options.runs.is_some() {
         return Err(InferError::InvalidArgument(
             "generate does not accept --runs".to_string(),
+        ));
+    }
+    if options.host.is_some() || options.port.is_some() {
+        return Err(InferError::InvalidArgument(
+            "--host/--port are only valid for serve".to_string(),
         ));
     }
     validate_spec_flags(&options)?;
@@ -520,9 +563,86 @@ fn cmd_generate(args: &[String]) -> Result<(), InferError> {
     Ok(())
 }
 
+fn cmd_serve(args: &[String]) -> Result<(), InferError> {
+    let model = model_path(args)?;
+    let options = parse_options(&args[1..])?;
+    if !options.positional.is_empty() {
+        return Err(InferError::InvalidArgument(
+            "serve does not accept positional arguments".to_string(),
+        ));
+    }
+    if options.runs.is_some() {
+        return Err(InferError::InvalidArgument(
+            "serve does not accept --runs".to_string(),
+        ));
+    }
+    validate_spec_flags(&options)?;
+    let prefix_text = read_prefix_file(&options)?;
+    let (engine, pinned_tokens) = open_engine(model, &options, prefix_text.as_deref())?;
+    let draft = match &options.draft_model {
+        Some(draft_model) => {
+            Some(open_draft_engine(draft_model, &options, prefix_text.as_deref())?.0)
+        }
+        None => None,
+    };
+    let host = options
+        .host
+        .clone()
+        .unwrap_or_else(|| server::DEFAULT_HOST.to_string());
+    let port = options.port.unwrap_or(server::DEFAULT_PORT);
+    let serve_options = ServeOptions {
+        host,
+        port,
+        prefix_text,
+        pinned_tokens,
+        draft_k: spec_params_for(&options).draft_k,
+    };
+    server::serve(engine, draft, serve_options)
+}
+
+fn cmd_stdio(args: &[String]) -> Result<(), InferError> {
+    let model = model_path(args)?;
+    let options = parse_options(&args[1..])?;
+    if !options.positional.is_empty() {
+        return Err(InferError::InvalidArgument(
+            "stdio does not accept positional arguments".to_string(),
+        ));
+    }
+    if options.runs.is_some() {
+        return Err(InferError::InvalidArgument(
+            "stdio does not accept --runs".to_string(),
+        ));
+    }
+    if options.host.is_some() || options.port.is_some() {
+        return Err(InferError::InvalidArgument(
+            "stdio does not accept --host/--port (no sockets are opened)".to_string(),
+        ));
+    }
+    validate_spec_flags(&options)?;
+    let prefix_text = read_prefix_file(&options)?;
+    let (engine, pinned_tokens) = open_engine(model, &options, prefix_text.as_deref())?;
+    let draft = match &options.draft_model {
+        Some(draft_model) => {
+            Some(open_draft_engine(draft_model, &options, prefix_text.as_deref())?.0)
+        }
+        None => None,
+    };
+    let stdio_options = StdioOptions {
+        prefix_text,
+        pinned_tokens,
+        draft_k: spec_params_for(&options).draft_k,
+    };
+    server::stdio(engine, draft, stdio_options)
+}
+
 fn cmd_bench(args: &[String]) -> Result<(), InferError> {
     let model = model_path(args)?;
     let options = parse_options(&args[1..])?;
+    if options.host.is_some() || options.port.is_some() {
+        return Err(InferError::InvalidArgument(
+            "--host/--port are only valid for serve".to_string(),
+        ));
+    }
     validate_spec_flags(&options)?;
     let prefix_text = read_prefix_file(&options)?;
     let prompts: Vec<String> = resolve_prompts(&options, Some("The capital of France is"))?

@@ -7,12 +7,14 @@
 pub mod dispatcher;
 pub mod error;
 pub mod gguf;
+pub mod json;
 pub mod kv_arena;
 pub mod mmap;
 pub mod model;
 pub mod prefix_cache;
 pub mod quant;
 pub mod sampler;
+pub mod server;
 pub mod speculative;
 pub mod ternary;
 pub mod tokenizer;
@@ -302,20 +304,26 @@ impl Engine {
         &self,
         prompt: &str,
         params: &GenerateParams,
+        on_text: F,
+    ) -> Result<GenerateResult, InferError> {
+        validate_generate_params(params)?;
+        let prompt_ids = self.tokenizer.encode(prompt)?;
+        self.generate_token_ids(&prompt_ids, params, on_text)
+    }
+
+    /// Run greedy or seeded sampling generation from pre-tokenized prompt ids.
+    ///
+    /// This is the entry point for prompts that embed tokenizer control tokens
+    /// (such as ChatML `<|im_start|>` / `<|im_end|>`) which the byte-level BPE
+    /// encoder cannot produce by merging plain text. `on_text` receives decoded
+    /// text pieces as tokens are produced.
+    pub fn generate_token_ids<F: FnMut(&str)>(
+        &self,
+        prompt_ids: &[u32],
+        params: &GenerateParams,
         mut on_text: F,
     ) -> Result<GenerateResult, InferError> {
-        if params.max_tokens == 0 {
-            return Err(InferError::InvalidArgument(
-                "max_tokens must be greater than zero".to_string(),
-            ));
-        }
-        if !params.temperature.is_finite() || params.temperature < 0.0 {
-            return Err(InferError::InvalidArgument(format!(
-                "temperature {} must be finite and non-negative",
-                params.temperature
-            )));
-        }
-        let prompt_ids = self.tokenizer.encode(prompt)?;
+        validate_generate_params(params)?;
         if prompt_ids.is_empty() {
             return Err(InferError::InvalidArgument(
                 "prompt tokenized to zero tokens".to_string(),
@@ -329,15 +337,15 @@ impl Engine {
             scratch,
         } = &mut *runtime;
         let context_limit = arena.capacity();
-        if prompt_ids.len() > context_limit {
+        let prompt_tokens = prompt_ids.len();
+        if prompt_tokens > context_limit {
             return Err(InferError::KvBudgetExceeded {
-                requested_bytes: prompt_ids.len().saturating_mul(arena.page_bytes()),
+                requested_bytes: prompt_tokens.saturating_mul(arena.page_bytes()),
                 budget_bytes: arena.total_bytes(),
                 context: "prompt exceeds ctx_limit",
             });
         }
-        let needed_len = prompt_ids
-            .len()
+        let needed_len = prompt_tokens
             .checked_add(params.max_tokens - 1)
             .ok_or(InferError::Overflow("generation capacity"))?;
         if needed_len > context_limit {
@@ -349,15 +357,15 @@ impl Engine {
         }
 
         let prefill_start = Instant::now();
-        let reused = prefix.begin_sequence(&prompt_ids, needed_len)?;
+        let reused = prefix.begin_sequence(prompt_ids, needed_len)?;
         let prefill_result =
-            prefill_sequence(self, bytes, arena, prefix, scratch, &prompt_ids, reused);
+            prefill_sequence(self, bytes, arena, prefix, scratch, prompt_ids, reused);
         if let Err(error) = prefill_result {
             prefix.release_active();
             return Err(error);
         }
         let prefill = prefill_start.elapsed();
-        let mut pos = prompt_ids.len();
+        let mut pos = prompt_tokens;
 
         let decode_start = Instant::now();
         let decode_result = (|| -> Result<(Vec<u32>, String), InferError> {
@@ -397,7 +405,7 @@ impl Engine {
                 return Err(error);
             }
         };
-        if let Err(error) = prefix.cache_prompt(&prompt_ids) {
+        if let Err(error) = prefix.cache_prompt(prompt_ids) {
             prefix.release_active();
             return Err(error);
         }
@@ -405,7 +413,7 @@ impl Engine {
         let decode = decode_start.elapsed();
 
         Ok(GenerateResult {
-            prompt_tokens: prompt_ids.len(),
+            prompt_tokens,
             tokens: generated,
             text,
             prefill,
@@ -415,6 +423,23 @@ impl Engine {
             spec: None,
         })
     }
+}
+
+/// Validate generation parameters shared by [`Engine::generate`] and
+/// [`Engine::generate_token_ids`].
+fn validate_generate_params(params: &GenerateParams) -> Result<(), InferError> {
+    if params.max_tokens == 0 {
+        return Err(InferError::InvalidArgument(
+            "max_tokens must be greater than zero".to_string(),
+        ));
+    }
+    if !params.temperature.is_finite() || params.temperature < 0.0 {
+        return Err(InferError::InvalidArgument(format!(
+            "temperature {} must be finite and non-negative",
+            params.temperature
+        )));
+    }
+    Ok(())
 }
 
 /// Evaluate `tokens[reused..]` into the KV cache and leave the last token's

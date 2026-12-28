@@ -70,6 +70,8 @@ pub enum InferError {
     },
     /// The in-process work dispatcher failed or was misconfigured.
     Dispatcher(String),
+    /// Malformed JSON, HTTP or `stdio` protocol input.
+    Protocol(String),
 }
 
 impl fmt::Display for InferError {
@@ -154,6 +156,7 @@ impl fmt::Display for InferError {
                  budget {budget_bytes} bytes"
             ),
             InferError::Dispatcher(message) => write!(f, "dispatcher error: {message}"),
+            InferError::Protocol(message) => write!(f, "protocol error: {message}"),
         }
     }
 }

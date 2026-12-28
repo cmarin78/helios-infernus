@@ -24,6 +24,7 @@
 | **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
 | **Phase 9** — Local Server (`HTTP` + `stdio`) | `feat/phase9-local-server` | `../helios-infer-phase9` | [`specs/PHASE_9_LOCAL_SERVER.md`](../specs/PHASE_9_LOCAL_SERVER.md) | [`prompts/PHASE_9_DEEPSEEK.md`](../prompts/PHASE_9_DEEPSEEK.md) | `DONE` (merged `14b2b11`) |
 | **Phase 10** — Spec Chat + Multi-GPU (NV+AMD) | `feat/phase10-multigpu-spec-chat` | `../helios-infer-phase10` | [`specs/PHASE_10_MULTIGPU_SPEC_CHAT.md`](../specs/PHASE_10_MULTIGPU_SPEC_CHAT.md) | [`prompts/PHASE_10_DEEPSEEK.md`](../prompts/PHASE_10_DEEPSEEK.md) | `DONE` (merged `a86c142`) |
+| **Phase 11** — RDNA2 Tuning + Async Overlap | `feat/phase11-rdna2-overlap` | `../helios-infer-phase11` | [`specs/PHASE_11_RDNA2_OVERLAP.md`](../specs/PHASE_11_RDNA2_OVERLAP.md) | [`prompts/PHASE_11_DEEPSEEK.md`](../prompts/PHASE_11_DEEPSEEK.md) | `READY_TO_DISPATCH` |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -171,4 +172,4 @@
 
 ## Next Single Action
 
-`helios-infer` (`1.415 MiB`, `0` C/CUDA/ROCm deps, `100/100` tests) is **feature-complete** across Phases 0–10. Next: **(a)** smoke-test it live behind Synap (`SYNAP_GPU_MASTER_URL`) or **(b)** optional Phase 11 (2-GPU layer split to run `32B` models across `28 GB` combined VRAM, or clean up merged worktrees).
+Dispatch `prompts/PHASE_11_DEEPSEEK.md` inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase11` (tune `Q8_0` for AMD RDNA2 `384 GB/s` + overlap multi-GPU draft/verify so `4060 Ti + 6700 XT` beats single-GPU `65.09 / 67.64 tok/s`).

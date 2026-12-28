@@ -1,0 +1,446 @@
+// gguf.hl — GGUF v3 header, metadata and tensor-directory parser over
+// std::bytes::from_mmap.
+//
+// Every scalar comes from the zero-copy mapping. String keys, tensor names
+// and tokenizer entries are read with std::filesystem::read_bytes_range,
+// because Helios v4.15.0 has no bytes->Text conversion rule. All offsets and
+// counts are bounds-checked before use and every failure is an explicit
+// Error.
+
+struct GgufInfo {
+    magic: Integer,
+    version: Integer,
+    metadata_count: Integer,
+    tensor_count: Integer,
+    alignment: Integer,
+    data_offset: Integer,
+    n_layer: Integer,
+    n_embd: Integer,
+    n_ff: Integer,
+    n_head: Integer,
+    n_head_kv: Integer,
+    head_dim: Integer,
+    kv_dim: Integer,
+    eps_bits: Integer,
+    rope_theta_bits: Integer,
+    vocab: Integer,
+    tokens_data_off: Integer,
+    tokens_count: Integer,
+    token_offsets: List<Integer>,
+    names: List<Text>,
+    rel_offsets: List<Integer>,
+    byte_sizes: List<Integer>,
+    cols: List<Integer>,
+    rows: List<Integer>,
+    types: List<Integer>
+}
+
+fn align_up(value: Integer, alignment: Integer) -> Integer {
+    let rem = value % alignment;
+    if rem == 0 {
+        return value;
+    }
+    return value + (alignment - rem);
+}
+
+// Read a little-endian u64 as a Helios Integer. The mapped file is capped at
+// 64 GiB, so a high word above 4095 cannot be a valid file offset or size.
+fn read_u64_le(mm: Integer, offset: Integer) -> Result<Integer, Text> {
+    let lo = std::bytes::read_u32_le(mm, offset)?;
+    let hi = std::bytes::read_u32_le(mm, offset + 4)?;
+    if hi > 4095 {
+        return Error("gguf: u64 value is out of range");
+    }
+    if hi == 0 {
+        return Ok(lo);
+    }
+    return Ok(lo + hi * 4294967296);
+}
+
+fn skip_value(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> Result<Integer, Text> {
+    if pos < 0 {
+        return Error("gguf: negative value offset");
+    }
+    if vtype == 0 || vtype == 1 || vtype == 7 {
+        return Ok(pos + 1);
+    }
+    if vtype == 2 || vtype == 3 {
+        return Ok(pos + 2);
+    }
+    if vtype == 4 || vtype == 5 || vtype == 6 {
+        return Ok(pos + 4);
+    }
+    if vtype == 10 || vtype == 11 || vtype == 12 {
+        return Ok(pos + 8);
+    }
+    if vtype == 8 {
+        let len = read_u64_le(mm, pos)?;
+        let end_pos = pos + 8 + len;
+        if end_pos > limit {
+            return Error("gguf: string value extends past the end of the file");
+        }
+        return Ok(end_pos);
+    }
+    if vtype == 9 {
+        let elem_type = std::bytes::read_u32_le(mm, pos)?;
+        let count = read_u64_le(mm, pos + 4)?;
+        let base = pos + 12;
+        if elem_type == 8 {
+            let cur = base;
+            let i = 0;
+            while i < count {
+                let slen = read_u64_le(mm, cur)?;
+                cur = cur + 8 + slen;
+                if cur > limit {
+                    return Error("gguf: string array extends past the end of the file");
+                }
+                i = i + 1;
+            }
+            return Ok(cur);
+        }
+        let width = 0;
+        if elem_type == 0 || elem_type == 1 || elem_type == 7 {
+            width = 1;
+        } else if elem_type == 2 || elem_type == 3 {
+            width = 2;
+        } else if elem_type == 4 || elem_type == 5 || elem_type == 6 {
+            width = 4;
+        } else if elem_type == 10 || elem_type == 11 || elem_type == 12 {
+            width = 8;
+        } else {
+            return Error("gguf: unsupported metadata array element type");
+        }
+        let end_pos = base + count * width;
+        if end_pos > limit {
+            return Error("gguf: metadata array extends past the end of the file");
+        }
+        return Ok(end_pos);
+    }
+    return Error("gguf: unsupported metadata value type");
+}
+
+// Extract a metadata integer from u8/u16/u32/u64 (little-endian).
+fn meta_int(mm: Integer, pos: Integer, vtype: Integer) -> Result<Integer, Text> {
+    if vtype == 0 {
+        return Ok(std::bytes::get(mm, pos)?);
+    }
+    if vtype == 2 {
+        let lo = std::bytes::get(mm, pos)?;
+        let hi = std::bytes::get(mm, pos + 1)?;
+        return Ok(lo + hi * 256);
+    }
+    if vtype == 4 {
+        let v = std::bytes::read_u32_le(mm, pos)?;
+        return Ok(v);
+    }
+    if vtype == 10 {
+        let v = read_u64_le(mm, pos)?;
+        return Ok(v);
+    }
+    return Error("gguf: metadata key has an unexpected integer type");
+}
+
+fn parse(path: Text, mm: Integer) -> Result<GgufInfo, Text> with fs {
+    let file_len = std::bytes::len(mm)?;
+    if file_len < 24 {
+        return Error("gguf: file is smaller than the 24-byte header");
+    }
+    let magic = std::bytes::read_u32_le(mm, 0)?;
+    if magic != 1179993927 {
+        return Error("gguf: bad magic (expected GGUF little-endian 0x46554747)");
+    }
+    let version = std::bytes::read_u32_le(mm, 4)?;
+    if version != 3 {
+        return Error("gguf: unsupported version (expected 3)");
+    }
+    let tensor_count = read_u64_le(mm, 8)?;
+    let kv_count = read_u64_le(mm, 16)?;
+    if tensor_count > file_len / 24 {
+        return Error("gguf: tensor count exceeds the file size");
+    }
+    if kv_count > file_len / 13 {
+        return Error("gguf: metadata count exceeds the file size");
+    }
+
+    let alignment = 32;
+    let n_layer = -1;
+    let n_embd = -1;
+    let n_ff = -1;
+    let n_head = -1;
+    let n_head_kv = -1;
+    let eps_bits = -1;
+    let rope_theta_bits = -1;
+    let tokens_data_off = -1;
+    let tokens_count = -1;
+    let arch = "";
+    let token_offsets: List<Integer> = [];
+
+    let pos = 24;
+    let k = 0;
+    while k < kv_count {
+        let key_len = read_u64_le(mm, pos)?;
+        let key_start = pos + 8;
+        if key_start + key_len > file_len {
+            return Error("gguf: metadata key extends past the end of the file");
+        }
+        let key = std::filesystem::read_bytes_range(path, key_start, key_len)?;
+        pos = key_start + key_len;
+        let vtype = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+
+        if key == "general.architecture" {
+            if vtype != 8 {
+                return Error("gguf: general.architecture is not a string");
+            }
+            let slen = read_u64_le(mm, pos)?;
+            if pos + 8 + slen > file_len {
+                return Error("gguf: general.architecture extends past the file");
+            }
+            arch = std::filesystem::read_bytes_range(path, pos + 8, slen)?;
+            pos = pos + 8 + slen;
+        } else if key == "general.alignment" {
+            let value = meta_int(mm, pos, vtype)?;
+            if value <= 0 || value > 65536 {
+                return Error("gguf: general.alignment is out of range");
+            }
+            alignment = value;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.block_count" {
+            n_layer = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.embedding_length" {
+            n_embd = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.feed_forward_length" {
+            n_ff = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.attention.head_count" {
+            n_head = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.attention.head_count_kv" {
+            n_head_kv = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.attention.layer_norm_rms_epsilon" {
+            if vtype != 6 {
+                return Error("gguf: rms epsilon is not f32");
+            }
+            eps_bits = std::bytes::read_u32_le(mm, pos)?;
+            pos = pos + 4;
+        } else if key == "qwen2.rope.freq_base" {
+            if vtype != 6 {
+                return Error("gguf: rope.freq_base is not f32");
+            }
+            rope_theta_bits = std::bytes::read_u32_le(mm, pos)?;
+            pos = pos + 4;
+        } else if key == "tokenizer.ggml.tokens" {
+            if vtype != 9 {
+                return Error("gguf: tokenizer.ggml.tokens is not an array");
+            }
+            let elem_type = std::bytes::read_u32_le(mm, pos)?;
+            if elem_type != 8 {
+                return Error("gguf: tokenizer.ggml.tokens is not an array of strings");
+            }
+            let count = read_u64_le(mm, pos + 4)?;
+            if count > 1048576 {
+                return Error("gguf: tokenizer vocabulary is too large");
+            }
+            let cur = pos + 12;
+            let ti = 0;
+            while ti < count {
+                std::list::push(token_offsets, cur);
+                let slen = read_u64_le(mm, cur)?;
+                cur = cur + 8 + slen;
+                if cur > file_len {
+                    return Error("gguf: tokenizer string extends past the end of the file");
+                }
+                ti = ti + 1;
+            }
+            tokens_data_off = pos + 12;
+            tokens_count = count;
+            pos = cur;
+        } else {
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        }
+        k = k + 1;
+    }
+
+    if arch != "qwen2" {
+        return Error("gguf: unsupported architecture (expected qwen2)");
+    }
+    if n_layer <= 0 || n_embd <= 0 || n_ff <= 0 || n_head <= 0 || n_head_kv <= 0 {
+        return Error("gguf: missing qwen2 model metadata");
+    }
+    if n_head_kv > n_head || n_head % n_head_kv != 0 {
+        return Error("gguf: invalid head_count / head_count_kv");
+    }
+    if n_embd % n_head != 0 {
+        return Error("gguf: embedding_length is not divisible by head_count");
+    }
+    let head_dim = n_embd / n_head;
+    if head_dim <= 0 || head_dim % 2 != 0 {
+        return Error("gguf: head_dim must be positive and even");
+    }
+    if n_embd % 32 != 0 || n_ff % 32 != 0 {
+        return Error("gguf: Q8_0 kernels require n_embd and n_ff multiples of 32");
+    }
+    if eps_bits < 0 || rope_theta_bits < 0 {
+        return Error("gguf: missing rms epsilon or rope freq_base");
+    }
+    if tokens_count <= 0 || tokens_data_off < 0 {
+        return Error("gguf: missing tokenizer vocabulary");
+    }
+    let kv_dim = n_head_kv * head_dim;
+
+    let names: List<Text> = [];
+    let rel_offsets: List<Integer> = [];
+    let byte_sizes: List<Integer> = [];
+    let cols: List<Integer> = [];
+    let rows: List<Integer> = [];
+    let types: List<Integer> = [];
+
+    let t = 0;
+    while t < tensor_count {
+        let name_len = read_u64_le(mm, pos)?;
+        if name_len <= 0 || name_len > 4096 {
+            return Error("gguf: tensor name length is out of range");
+        }
+        let name_start = pos + 8;
+        if name_start + name_len > file_len {
+            return Error("gguf: tensor name extends past the end of the file");
+        }
+        let tensor_name = std::filesystem::read_bytes_range(path, name_start, name_len)?;
+        pos = name_start + name_len;
+
+        let ndims = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        if ndims < 1 || ndims > 8 {
+            return Error("gguf: tensor rank is out of range");
+        }
+        let dims: List<Integer> = [];
+        let d = 0;
+        while d < ndims {
+            let dim = read_u64_le(mm, pos)?;
+            if dim < 0 {
+                return Error("gguf: negative tensor dimension");
+            }
+            pos = pos + 8;
+            std::list::push(dims, dim);
+            d = d + 1;
+        }
+        let ggml_type = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        let rel_off = read_u64_le(mm, pos)?;
+        pos = pos + 8;
+
+        let c = dims[0];
+        let r = 1;
+        let di = 1;
+        while di < ndims {
+            r = r * dims[di];
+            di = di + 1;
+        }
+        let elems = c * r;
+        let size = 0;
+        if ggml_type == 0 {
+            size = elems * 4;
+        } else if ggml_type == 8 {
+            if elems % 32 != 0 {
+                return Error("gguf: Q8_0 tensor element count is not a multiple of 32");
+            }
+            size = (elems / 32) * 34;
+        } else {
+            return Error(std::text::concat("gguf: unsupported ggml tensor type ", std::text::from_int(ggml_type)));
+        }
+        std::list::push(names, tensor_name);
+        std::list::push(rel_offsets, rel_off);
+        std::list::push(byte_sizes, size);
+        std::list::push(cols, c);
+        std::list::push(rows, r);
+        std::list::push(types, ggml_type);
+        t = t + 1;
+    }
+
+    let data_offset = align_up(pos, alignment);
+    if data_offset > file_len {
+        return Error("gguf: tensor data offset exceeds the file size");
+    }
+    let check = 0;
+    while check < tensor_count {
+        let start = data_offset + rel_offsets[check];
+        let end_pos = start + byte_sizes[check];
+        if start < data_offset || end_pos > file_len {
+            return Error("gguf: tensor payload extends past the end of the file");
+        }
+        check = check + 1;
+    }
+
+    return Ok(record GgufInfo {
+        magic: magic,
+        version: version,
+        metadata_count: kv_count,
+        tensor_count: tensor_count,
+        alignment: alignment,
+        data_offset: data_offset,
+        n_layer: n_layer,
+        n_embd: n_embd,
+        n_ff: n_ff,
+        n_head: n_head,
+        n_head_kv: n_head_kv,
+        head_dim: head_dim,
+        kv_dim: kv_dim,
+        eps_bits: eps_bits,
+        rope_theta_bits: rope_theta_bits,
+        vocab: tokens_count,
+        tokens_data_off: tokens_data_off,
+        tokens_count: tokens_count,
+        token_offsets: token_offsets,
+        names: names,
+        rel_offsets: rel_offsets,
+        byte_sizes: byte_sizes,
+        cols: cols,
+        rows: rows,
+        types: types
+    });
+}
+
+fn find_tensor(names: List<Text>, name: Text) -> Integer {
+    let n = std::list::len(names);
+    let i = 0;
+    while i < n {
+        if names[i] == name {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn token_text(path: Text, mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> with fs {
+    let n = std::list::len(offsets);
+    if id < 0 || id >= n {
+        return Error("gguf: token id is out of range");
+    }
+    let pos = offsets[id];
+    let len = read_u64_le(mm, pos)?;
+    if len < 0 || len > 1048576 {
+        return Error("gguf: token string length is out of range");
+    }
+    let text = std::filesystem::read_bytes_range(path, pos + 8, len)?;
+    return Ok(text);
+}
+
+// Decode the GPT-2 byte-level vocabulary escapes that matter for ASCII
+// English output. The vocabulary stores space/newline/tab/CR as U+0120,
+// U+010A, U+0109 and U+010D.
+fn decode_token(text: Text) -> Text {
+    let s = std::text::replace(text, "Ġ", " ");
+    s = std::text::replace(s, "Ċ", "\n");
+    s = std::text::replace(s, "ĉ", "\t");
+    s = std::text::replace(s, "č", "\r");
+    return s;
+}
+
+fn token_text_decoded(path: Text, mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> with fs {
+    let raw = token_text(path, mm, offsets, id)?;
+    return Ok(decode_token(raw));
+}

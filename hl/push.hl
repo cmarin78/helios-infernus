@@ -1,0 +1,20 @@
+// push.hl — little-endian push-constant packer over std::bytes.
+//
+// Helios v4.15.0 exposes std::bytes::set/get, read_u32_le, read_f16,
+// read_f32 and write_f32 but no write_u32_le. The u32 writer is therefore
+// built from four byte stores; f32_le routes through std::bits::f32_to_bits
+// so GPU push constants carry the exact IEEE-754 f32 bit pattern.
+
+fn u32_le(buf: Integer, offset: Integer, value: Integer) -> Result<Boolean, Text> {
+    std::bytes::set(buf, offset, value & 255)?;
+    std::bytes::set(buf, offset + 1, (value >> 8) & 255)?;
+    std::bytes::set(buf, offset + 2, (value >> 16) & 255)?;
+    std::bytes::set(buf, offset + 3, (value >> 24) & 255)?;
+    return Ok(true);
+}
+
+fn f32_le(buf: Integer, offset: Integer, value: Real) -> Result<Boolean, Text> {
+    let bits = std::bits::f32_to_bits(value);
+    let ok = u32_le(buf, offset, bits)?;
+    return Ok(ok);
+}

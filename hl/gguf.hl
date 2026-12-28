@@ -348,6 +348,16 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
                 return Error("gguf: Q8_0 tensor element count is not a multiple of 32");
             }
             size = (elems / 32) * 34;
+        } else if ggml_type == 12 {
+            if elems % 256 != 0 {
+                return Error("gguf: Q4_K tensor element count is not a multiple of 256");
+            }
+            size = (elems / 256) * 144;
+        } else if ggml_type == 14 {
+            if elems % 256 != 0 {
+                return Error("gguf: Q6_K tensor element count is not a multiple of 256");
+            }
+            size = (elems / 256) * 210;
         } else {
             return Error(std::text::concat("gguf: unsupported ggml tensor type ", std::text::from_int(ggml_type)));
         }

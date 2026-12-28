@@ -1,13 +1,16 @@
-// runner.hl — pure Helios (.hl) Qwen2.5-0.5B-Instruct Q8_0 inference runner.
+// runner.hl — pure Helios (.hl) Qwen2.5 inference runner (Q8_0, Q4_K, Q6_K).
 //
 // Pipeline:
 //   1. mmap the GGUF with std::bytes::from_mmap and parse header/metadata/
 //      tensor directory with gguf.hl;
 //   2. repack GGUF Q8_0 blocks (f16 scale + 32 int8 = 34 B) into the shader
-//      device layout (f32 scale + 32 int8 = 36 B) and upload every weight
-//      straight to Vulkan VRAM with std::gpu::buffer_upload_bytes;
+//      device layout (f32 scale + 32 int8 = 36 B), de-interleave Q4_K blocks
+//      (144 B) into the two-plane qs + meta layout (144 B/block) and word-align
+//      Q6_K blocks (210 -> 212 B), then upload every weight straight to Vulkan
+//      VRAM with std::gpu::buffer_upload_bytes;
 //   3. load the repository's real SPIR-V shaders with
-//      std::gpu::shader_load_spirv_ext (NVIDIA SPLIT=0 specialization);
+//      std::gpu::shader_load_spirv_ext (NVIDIA SPLIT=0 specialization, plus
+//      the Q4_K fused QKV V_Q6 specialization for mixed Q4_K/Q6_K layers);
 //   4. pre-record a single replayable decoder forward command buffer with
 //      cmd_begin/cmd_dispatch/cmd_barrier over one persistent params buffer
 //      and persistent x/cos/sin buffers, refresh those inputs in place with
@@ -39,9 +42,18 @@ struct State {
     mm: Integer,
     token_embd_abs: Integer,
     token_embd_row_bytes: Integer,
+    emb_kind: Integer,
+    out_kind: Integer,
+    do_layers: Boolean,
+    do_output: Boolean,
     sh_matvec: Integer,
     sh_qkv: Integer,
     sh_ffn: Integer,
+    sh_q4_matvec: Integer,
+    sh_q6_matvec: Integer,
+    sh_q4_ffn: Integer,
+    sh_q4_qkv0: Integer,
+    sh_q4_qkv1: Integer,
     sh_rmsnorm: Integer,
     sh_attn: Integer,
     sh_argmax: Integer,
@@ -54,7 +66,6 @@ struct State {
     params_buf: Integer,
     cos_buf: Integer,
     sin_buf: Integer,
-    argmax_out: Integer,
     x_host: Integer,
     params_host: Integer,
     idx_host: Integer,
@@ -62,14 +73,16 @@ struct State {
     sin_table: Integer,
     attn_out_buf: Integer,
     ffn_out_buf: Integer,
-    logits_buf: Integer,
     scores: Integer,
     kv_keys: Integer,
     kv_values: Integer,
     kv_staging: Integer,
     pages: Integer,
-    out_w: Integer,
     out_norm: Integer,
+    out_slices: List<Integer>,
+    out_slice_rows: List<Integer>,
+    out_slice_logits: List<Integer>,
+    out_slice_argmax: List<Integer>,
     q_w: List<Integer>,
     k_w: List<Integer>,
     v_w: List<Integer>,
@@ -81,7 +94,49 @@ struct State {
     ffn_norm: List<Integer>,
     q_b: List<Integer>,
     k_b: List<Integer>,
-    v_b: List<Integer>
+    v_b: List<Integer>,
+    qkv_mode: List<Integer>,
+    o_kind: List<Integer>,
+    ff_mode: List<Integer>,
+    down_kind: List<Integer>
+}
+
+struct LayerData {
+    q_w: List<Integer>,
+    k_w: List<Integer>,
+    v_w: List<Integer>,
+    o_w: List<Integer>,
+    gate_w: List<Integer>,
+    up_w: List<Integer>,
+    down_w: List<Integer>,
+    attn_norm: List<Integer>,
+    ffn_norm: List<Integer>,
+    q_b: List<Integer>,
+    k_b: List<Integer>,
+    v_b: List<Integer>,
+    qkv_mode: List<Integer>,
+    o_kind: List<Integer>,
+    ff_mode: List<Integer>,
+    down_kind: List<Integer>,
+    q8_count: Integer,
+    q4_count: Integer,
+    q6_count: Integer,
+    f32_count: Integer
+}
+
+struct ShaderSet {
+    sh_matvec: Integer,
+    sh_qkv: Integer,
+    sh_ffn: Integer,
+    sh_q4_matvec: Integer,
+    sh_q6_matvec: Integer,
+    sh_q4_ffn: Integer,
+    sh_q4_qkv0: Integer,
+    sh_q4_qkv1: Integer,
+    sh_rmsnorm: Integer,
+    sh_attn: Integer,
+    sh_argmax: Integer,
+    count: Integer
 }
 
 fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
@@ -92,15 +147,24 @@ fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
     return Ok(idx);
 }
 
-fn check_q8(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
-    if gtype != 8 {
-        return Error(std::text::concat("expected Q8_0 tensor: ", name));
+fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
+    if gtype != 8 && gtype != 12 && gtype != 14 {
+        return Error(std::text::concat("unsupported tensor type for: ", name));
     }
     if cols != want_cols {
         return Error(std::text::concat("unexpected cols for tensor: ", name));
     }
     if rows != want_rows {
         return Error(std::text::concat("unexpected rows for tensor: ", name));
+    }
+    if gtype == 8 {
+        if cols % 32 != 0 {
+            return Error(std::text::concat("Q8_0 cols are not a multiple of 32: ", name));
+        }
+    } else {
+        if cols % 256 != 0 {
+            return Error(std::text::concat("Q4_K/Q6_K cols are not a multiple of 256: ", name));
+        }
     }
     return Ok(true);
 }
@@ -237,351 +301,279 @@ fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer)
     return Ok(handle);
 }
 
+// De-interleave GGUF Q4_K super-blocks (144 B: f16 d, f16 dmin, 12 packed
+// scale bytes, 128 qs bytes) into the shader's two-plane device layout:
+// `blocks * 128` qs bytes followed by `blocks * 16` meta bytes
+// (`[d/dmin 4][four 24-bit groups]`). The scale groups are transformed in
+// place after two native strided repacks so the whole matrix costs two
+// repack_strided passes plus 3 u32 reads/writes per block.
+fn repack_q4_k(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
+    std::bytes::repack_strided(dst, 0, src, src_off + 16, blocks, 144, 128, 128)?;
+    let meta_base = blocks * 128;
+    std::bytes::repack_strided(dst, meta_base, src, src_off, blocks, 144, 16, 4)?;
+    std::bytes::repack_strided(dst, meta_base + 4, src, src_off + 4, blocks, 144, 16, 12)?;
+    let i = 0;
+    let off = meta_base + 4;
+    while i < blocks {
+        let w0 = std::bytes::read_u32_le(dst, off)?;
+        let w1 = std::bytes::read_u32_le(dst, off + 4)?;
+        let w2 = std::bytes::read_u32_le(dst, off + 8)?;
+
+        let a0 = w0 & 63;
+        let a1 = (w0 >> 8) & 63;
+        let a2 = (w0 >> 16) & 63;
+        let a3 = (w0 >> 24) & 63;
+        let b0 = w1 & 63;
+        let b1 = (w1 >> 8) & 63;
+        let b2 = (w1 >> 16) & 63;
+        let b3 = (w1 >> 24) & 63;
+        let c0 = w2 & 15;
+        let c1 = (w2 >> 8) & 15;
+        let c2 = (w2 >> 16) & 15;
+        let c3 = (w2 >> 24) & 15;
+        let hi0 = (w0 >> 6) & 3;
+        let hi1 = (w0 >> 14) & 3;
+        let hi2 = (w0 >> 22) & 3;
+        let hi3 = (w0 >> 30) & 3;
+        let mh0 = (w1 >> 6) & 3;
+        let mh1 = (w1 >> 14) & 3;
+        let mh2 = (w1 >> 22) & 3;
+        let mh3 = (w1 >> 30) & 3;
+        let mn0 = (w2 >> 4) & 15;
+        let mn1 = (w2 >> 12) & 15;
+        let mn2 = (w2 >> 20) & 15;
+        let mn3 = (w2 >> 28) & 15;
+
+        let s4 = c0 | (hi0 << 4);
+        let s5 = c1 | (hi1 << 4);
+        let s6 = c2 | (hi2 << 4);
+        let s7 = c3 | (hi3 << 4);
+        let m4 = mn0 | (mh0 << 4);
+        let m5 = mn1 | (mh1 << 4);
+        let m6 = mn2 | (mh2 << 4);
+        let m7 = mn3 | (mh3 << 4);
+
+        let bits0 = a0 | (a1 << 6) | (b0 << 12) | (b1 << 18);
+        let bits1 = a2 | (a3 << 6) | (b2 << 12) | (b3 << 18);
+        let bits2 = s4 | (s5 << 6) | (m4 << 12) | (m5 << 18);
+        let bits3 = s6 | (s7 << 6) | (m6 << 12) | (m7 << 18);
+
+        let word_a = (bits0 | (bits1 << 24)) & 4294967295;
+        let word_b = ((bits1 >> 8) | (bits2 << 16)) & 4294967295;
+        let word_c = ((bits2 >> 16) | (bits3 << 8)) & 4294967295;
+        std::bytes::write_u32_le(dst, off, word_a)?;
+        std::bytes::write_u32_le(dst, off + 4, word_b)?;
+        std::bytes::write_u32_le(dst, off + 8, word_c)?;
+        i = i + 1;
+        off = off + 16;
+    }
+    return Ok(true);
+}
+
+fn upload_q4_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks = (cols / 256) * rows;
+    let dev_bytes = blocks * 144;
+    let tmp = std::bytes::new(dev_bytes, 0)?;
+    repack_q4_k(mm, abs_off, tmp, blocks)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+// Word-align GGUF Q6_K super-blocks (210 B -> 212 B, two zero pad bytes)
+// with one native strided repack.
+fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks = (cols / 256) * rows;
+    let dev_bytes = blocks * 212;
+    let tmp = std::bytes::new(dev_bytes, 0)?;
+    std::bytes::repack_strided(tmp, 0, mm, abs_off, blocks, 210, 212, 210)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text) -> Result<Integer, Text> with sys, fs {
+    if gtype == 8 {
+        let h = upload_q8_matrix(mm, abs_off, cols, rows)?;
+        return Ok(h);
+    }
+    if gtype == 12 {
+        let h = upload_q4_k_matrix(mm, abs_off, cols, rows)?;
+        return Ok(h);
+    }
+    if gtype == 14 {
+        let h = upload_q6_k_matrix(mm, abs_off, cols, rows)?;
+        return Ok(h);
+    }
+    return Error(std::text::concat("unsupported matrix tensor type for: ", name));
+}
+
+// Large matrices (output.weight: 451 MiB at 7B, 615 MiB at 14B) cannot be
+// repacked through one std::bytes buffer: std::bytes::new caps a single
+// allocation at 268,435,456 bytes. Split such a matrix by rows into device
+// buffers below that cap; the output worker runs one matvec + GPU argmax per
+// slice and combines the winners on the host.
+fn upload_quant_matrix_sliced(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text) -> Result<OutputSlices, Text> with sys, fs {
+    let blocks_per_row = 0;
+    let src_block = 0;
+    let dev_block = 0;
+    if gtype == 8 {
+        blocks_per_row = cols / 32;
+        src_block = 34;
+        dev_block = 36;
+    } else if gtype == 12 {
+        blocks_per_row = cols / 256;
+        src_block = 144;
+        dev_block = 144;
+    } else if gtype == 14 {
+        blocks_per_row = cols / 256;
+        src_block = 210;
+        dev_block = 212;
+    } else {
+        return Error(std::text::concat("unsupported sliced matrix type for: ", name));
+    }
+    let src_row = blocks_per_row * src_block;
+    let dev_row = blocks_per_row * dev_block;
+    let slice_limit = 240000000;
+    let mut_rows = slice_limit / dev_row;
+    if mut_rows < 1 {
+        return Error(std::text::concat("matrix row exceeds the repack slice limit: ", name));
+    }
+    if mut_rows > rows {
+        mut_rows = rows;
+    }
+    let weights: List<Integer> = [];
+    let starts: List<Integer> = [];
+    let counts: List<Integer> = [];
+    let row = 0;
+    while row < rows {
+        let count = mut_rows;
+        if row + count > rows {
+            count = rows - row;
+        }
+        let src_off = abs_off + row * src_row;
+        let h = upload_quant_matrix(mm, src_off, cols, count, gtype, name)?;
+        std::list::push(weights, h);
+        std::list::push(starts, row);
+        std::list::push(counts, count);
+        row = row + count;
+    }
+    return Ok(record OutputSlices { weights: weights, row_starts: starts, row_counts: counts });
+}
+
 fn upload_f32_raw(mm: Integer, abs_off: Integer, size: Integer) -> Result<Integer, Text> with sys, fs {
     let handle = std::gpu::buffer_upload_bytes(mm, abs_off, size, 0)?;
     return Ok(handle);
 }
 
-fn alloc_gpu_zero(size: Integer) -> Result<Integer, Text> with sys, fs {
-    let tmp = std::bytes::new(size, 0)?;
-    let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, 0)?;
-    std::bytes::free(tmp)?;
-    return Ok(handle);
-}
-
-fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
-    let path = std::text::concat(dir, file);
-    let spv = std::bytes::from_mmap(path)?;
-    let shader = std::gpu::shader_load_spirv_ext(spv, 0, push_bytes, spec)?;
-    std::bytes::free(spv)?;
-    return Ok(shader);
-}
-
-fn free_gpu_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
-    let n = std::list::len(handles);
-    let i = 0;
-    while i < n {
-        std::gpu::buffer_free(handles[i])?;
-        i = i + 1;
+fn tensor_dev_bytes(g: gguf::GgufInfo, idx: Integer) -> Integer {
+    let t = g.types[idx];
+    if t == 0 {
+        return g.byte_sizes[idx];
     }
-    return Ok(true);
-}
-
-
-// Dequantize the token embedding row into the persistent host x buffer; the
-// caller copies it into VRAM in place with std::gpu::buffer_write_bytes.
-fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
-    let blocks = st.n_embd / 32;
-    let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
-    let b = 0;
-    let out_i = 0;
-    while b < blocks {
-        let s = row_off + b * 34;
-        let scale = std::bytes::read_f16(st.mm, s)?;
-        let d32 = std::bits::f32_from_bits(std::bits::f32_to_bits(scale));
-        let j = 0;
-        while j < 32 {
-            let qb = std::bytes::get(st.mm, s + 2 + j)?;
-            let qi = qb - (qb / 128) * 256;
-            let val = d32 * std::math::to_real(qi);
-            std::bytes::write_f32(st.x_host, out_i * 4, val)?;
-            out_i = out_i + 1;
-            j = j + 1;
-        }
-        b = b + 1;
+    if t == 8 {
+        return (g.cols[idx] / 32) * g.rows[idx] * 36;
     }
-    return Ok(true);
+    if t == 12 {
+        return (g.cols[idx] / 256) * g.rows[idx] * 144;
+    }
+    if t == 14 {
+        return (g.cols[idx] / 256) * g.rows[idx] * 212;
+    }
+    return 0;
 }
 
+fn named_dev_bytes(g: gguf::GgufInfo, name: Text) -> Result<Integer, Text> {
+    let idx = gguf::find_tensor(g.names, name);
+    if idx < 0 {
+        return Error(std::text::concat("missing tensor: ", name));
+    }
+    return Ok(tensor_dev_bytes(g, idx));
+}
 
-// Record (without submitting) the single replayable decoder forward pass.
-// The token position and RoPE cos/sin enter the shaders only through the
-// persistent params/cos/sin buffers, refreshed in place per token with
-// std::gpu::buffer_write_bytes, so every buffer handle and push constant
-// stays fixed across tokens. The final dispatch runs greedy argmax on GPU.
-fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
-    let eps = std::bits::f32_from_bits(st.eps_bits);
-    let cmd = std::gpu::cmd_begin(0)?;
+fn layer_dev_bytes(g: gguf::GgufInfo, layer: Integer) -> Result<Integer, Text> {
+    let prefix = std::text::concat("blk.", std::text::from_int(layer));
+    let total = 0;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_q.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_k.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_v.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_output.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_gate.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_up.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_down.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_norm.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_norm.weight"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_q.bias"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_k.bias"))?;
+    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_v.bias"))?;
+    return Ok(total);
+}
 
-    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
-    let qkv_grid = (st.n_embd / 2 + st.kv_dim + 7) / 8;
-    let embd_grid = (st.n_embd + 7) / 8;
-    let ffn_grid = (st.n_ff + 7) / 8;
-    let out_grid = (st.vocab + 7) / 8;
-
+fn estimate_single_bytes(g: gguf::GgufInfo, capacity: Integer) -> Result<Integer, Text> {
+    let total = 0;
     let layer = 0;
-    while layer < st.n_layer {
-        push::u32_le(st.push32, 0, st.n_embd)?;
-        push::u32_le(st.push32, 4, st.kv_dim)?;
-        push::u32_le(st.push32, 8, st.head_dim)?;
-        push::u32_le(st.push32, 12, layer)?;
-        push::u32_le(st.push32, 16, 0)?;
-        push::u32_le(st.push32, 20, st.capacity)?;
-        push::f32_le(st.push32, 24, eps)?;
-        push::u32_le(st.push32, 28, 7)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_qkv, [
-            st.q_w[layer],
-            st.k_w[layer],
-            st.v_w[layer],
-            st.x_buf,
-            st.attn_norm[layer],
-            st.act_q,
-            st.cos_buf,
-            st.sin_buf,
-            st.kv_keys,
-            st.kv_values,
-            st.kv_staging,
-            st.q_b[layer],
-            st.k_b[layer],
-            st.v_b[layer],
-            st.params_buf
-        ], [qkv_grid, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
-
-        push::u32_le(st.push32, 0, st.n_head)?;
-        push::u32_le(st.push32, 4, st.n_head_kv)?;
-        push::u32_le(st.push32, 8, st.head_dim)?;
-        push::u32_le(st.push32, 12, st.kv_dim)?;
-        push::u32_le(st.push32, 16, layer)?;
-        push::u32_le(st.push32, 20, st.capacity)?;
-        push::u32_le(st.push32, 24, 0)?;
-        push::f32_le(st.push32, 28, scale)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_attn, [
-            st.act_q,
-            st.kv_keys,
-            st.kv_values,
-            st.pages,
-            st.scores,
-            st.attn_out_buf,
-            st.params_buf
-        ], [st.n_head, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
-
-        push::u32_le(st.push16, 0, st.n_embd)?;
-        push::u32_le(st.push16, 4, st.n_embd)?;
-        push::u32_le(st.push16, 8, 2)?;
-        push::u32_le(st.push16, 12, 0)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
-            st.o_w[layer],
-            st.attn_out_buf,
-            st.x_buf,
-            st.x_buf,
-            st.x_buf
-        ], [embd_grid, 1, 1], st.push16)?;
-        std::gpu::cmd_barrier(cmd)?;
-
-        push::u32_le(st.push16, 0, st.n_ff)?;
-        push::u32_le(st.push16, 4, st.n_embd)?;
-        push::f32_le(st.push16, 8, eps)?;
-        push::u32_le(st.push16, 12, 0)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_ffn, [
-            st.gate_w[layer],
-            st.x_buf,
-            st.ffn_out_buf,
-            st.up_w[layer],
-            st.ffn_norm[layer]
-        ], [ffn_grid, 1, 1], st.push16)?;
-        std::gpu::cmd_barrier(cmd)?;
-
-        push::u32_le(st.push16, 0, st.n_embd)?;
-        push::u32_le(st.push16, 4, st.n_ff)?;
-        push::u32_le(st.push16, 8, 2)?;
-        push::u32_le(st.push16, 12, 0)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
-            st.down_w[layer],
-            st.ffn_out_buf,
-            st.x_buf,
-            st.x_buf,
-            st.x_buf
-        ], [embd_grid, 1, 1], st.push16)?;
-        std::gpu::cmd_barrier(cmd)?;
-
+    while layer < g.n_layer {
+        total = total + layer_dev_bytes(g, layer)?;
         layer = layer + 1;
     }
-
-    push::u32_le(st.push8, 0, st.n_embd)?;
-    push::f32_le(st.push8, 4, eps)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
-        st.x_buf,
-        st.out_norm,
-        st.norm_buf
-    ], [1, 1, 1], st.push8)?;
-    std::gpu::cmd_barrier(cmd)?;
-
-    push::u32_le(st.push16, 0, st.vocab)?;
-    push::u32_le(st.push16, 4, st.n_embd)?;
-    push::u32_le(st.push16, 8, 0)?;
-    push::u32_le(st.push16, 12, 0)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_matvec, [
-        st.out_w,
-        st.norm_buf,
-        st.logits_buf,
-        st.logits_buf,
-        st.logits_buf
-    ], [out_grid, 1, 1], st.push16)?;
-    std::gpu::cmd_barrier(cmd)?;
-
-    push::u32_le(st.push8, 0, st.vocab)?;
-    push::u32_le(st.push8, 4, 0)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_argmax, [
-        st.logits_buf,
-        st.argmax_out
-    ], [1, 1, 1], st.push8)?;
-    std::gpu::cmd_barrier(cmd)?;
-    return Ok(cmd);
+    total = total + named_dev_bytes(g, "output.weight")?;
+    total = total + named_dev_bytes(g, "output_norm.weight")?;
+    total = total + g.n_embd * 16;
+    total = total + g.n_ff * 4;
+    total = total + g.vocab * 4;
+    total = total + g.n_head * capacity * 4;
+    total = total + g.n_layer * capacity * g.kv_dim * 4 * 2;
+    total = total + g.n_layer * 2 * g.kv_dim * 4;
+    total = total + capacity * 4;
+    total = total + (g.head_dim / 2) * 8;
+    total = total + 24;
+    return Ok(total);
 }
 
-// Execute one token: refresh x, params and RoPE cos/sin in place with
-// std::gpu::buffer_write_bytes, submit (or replay) the single pre-recorded
-// forward command, and optionally download the 4-byte GPU argmax result.
-// With `replay_check`, the forward command is submitted a second time to
-// prove replayability.
-fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
-    dequant_embedding(st, token_id)?;
-    push::u32_le(st.params_host, 0, pos)?;
-    push::u32_le(st.params_host, 4, pos)?;
-    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
-    std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
-    let half_dim = st.head_dim / 2;
-    let rope_off = pos * half_dim * 4;
-    let rope_len = half_dim * 4;
-    std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
-    std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
-    std::gpu::cmd_submit_wait(fwd_cmd)?;
-    if replay_check {
-        // The forward pass overwrites x_buf with its final hidden state, so
-        // re-seed the token input before replaying the same command buffer.
-        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
-        std::gpu::cmd_submit_wait(fwd_cmd)?;
+fn shard_bounds(g: gguf::GgufInfo) -> Result<List<Integer>, Text> {
+    // Each worker holds its shard's persistent buffers under the runtime's
+    // 1 GiB cap; 1.05 GB leaves room for the activation and KV buffers.
+    let limit = 1050000000;
+    let out_bytes = named_dev_bytes(g, "output.weight")?;
+    let last_start = g.n_layer;
+    let acc_last = out_bytes;
+    while last_start > 0 {
+        let prev = last_start - 1;
+        let bytes = layer_dev_bytes(g, prev)?;
+        if acc_last + bytes > limit {
+            break;
+        }
+        acc_last = acc_last + bytes;
+        last_start = prev;
     }
-    let idx = -1;
-    if want_index {
-        std::gpu::buffer_download_bytes_into(st.argmax_out, 0, st.idx_host, 0, 4)?;
-        idx = std::bytes::read_u32_le(st.idx_host, 0)?;
+    if last_start == g.n_layer {
+        return Error("runner: output.weight does not fit with any layer in a shard");
     }
-    return Ok(idx);
+    let bounds: List<Integer> = [];
+    let layer = 0;
+    let chunk_start = 0;
+    let acc = 0;
+    while layer < last_start {
+        let bytes = layer_dev_bytes(g, layer)?;
+        if bytes >= limit {
+            return Error("runner: one layer exceeds the shard buffer limit");
+        }
+        if layer > chunk_start && acc + bytes > limit {
+            std::list::push(bounds, layer);
+            chunk_start = layer;
+            acc = 0;
+        }
+        acc = acc + bytes;
+        layer = layer + 1;
+    }
+    if last_start > 0 {
+        std::list::push(bounds, last_start);
+    }
+    std::list::push(bounds, g.n_layer);
+    return Ok(bounds);
 }
 
-fn run() -> Result<Text, Text> with sys, fs {
-    let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
-    let spv_dir = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-v2/shaders/";
-    let argmax_spv = "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-v2/hl/argmax.spv";
-    let capacity = 64;
-    let max_tokens = 16;
-    let num_positions = 5 + max_tokens - 1;
-
-    let t_start = std::sysmon::uptime();
-
-    let mm = std::bytes::from_mmap(model_path)?;
-    let g = gguf::parse(mm)?;
-
-    print(std::text::concat("gguf_magic: ", std::text::from_int(g.magic)));
-    print(std::text::concat("gguf_version: ", std::text::from_int(g.version)));
-    print(std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count)));
-    print(std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count)));
-    print(std::text::concat("model_layers: ", std::text::from_int(g.n_layer)));
-    print(std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd)));
-    print(std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff)));
-    print(std::text::concat("model_n_head: ", std::text::from_int(g.n_head)));
-    print(std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv)));
-    print(std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim)));
-    print(std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim)));
-    print(std::text::concat("model_vocab: ", std::text::from_int(g.vocab)));
-
-    let dinfo = std::gpu::device_info();
-    let di = 0;
-    while di + 1 < std::list::len(dinfo) {
-        if dinfo[di] == "adapter" || dinfo[di] == "device" {
-            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
-        }
-        di = di + 2;
-    }
-
-    // Validate the tensors this runner uses.
-    let i_tok = require_tensor(g.names, "token_embd.weight")?;
-    check_q8(g.types[i_tok], g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
-    let i_out = require_tensor(g.names, "output.weight")?;
-    check_q8(g.types[i_out], g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
-    let i_onorm = require_tensor(g.names, "output_norm.weight")?;
-    check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
-
-    let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
-    let token_embd_row_bytes = (g.n_embd / 32) * 34;
-    if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
-        return Error("gguf: token_embd byte size does not match row layout");
-    }
-
-    // Load the real SPIR-V shaders (NVIDIA RTX 4060 Ti: SPLIT=0).
-    let spec_nv: List<Integer> = [0];
-    let spec_none: List<Integer> = [];
-    let sh_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv)?;
-    let sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv)?;
-    let sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv)?;
-    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none)?;
-    let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none)?;
-    let sh_argmax = load_shader("", argmax_spv, 8, spec_none)?;
-    print("shaders_loaded: 6");
-
-    let push8 = std::bytes::new(8, 0)?;
-    let push16 = std::bytes::new(16, 0)?;
-    let push32 = std::bytes::new(32, 0)?;
-
-    // Persistent activation, GQA KV cache and attention scratch buffers.
-    let act_q = alloc_gpu_zero(g.n_embd * 4)?;
-    let norm_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    // Persistent x/params/cos/sin and argmax output: the single pre-recorded
-    // forward command replays across tokens while buffer_write_bytes refreshes
-    // these inputs in place and the GPU writes the 4-byte winning token index.
-    let half_dim = g.head_dim / 2;
-    let rope_len = half_dim * 4;
-    let x_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    let params_buf = alloc_gpu_zero(8)?;
-    let cos_buf = alloc_gpu_zero(rope_len)?;
-    let sin_buf = alloc_gpu_zero(rope_len)?;
-    let argmax_out = alloc_gpu_zero(4)?;
-    let x_host = std::bytes::new(g.n_embd * 4, 0)?;
-    let params_host = std::bytes::new(8, 0)?;
-    let idx_host = std::bytes::new(4, 0)?;
-    let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
-    let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
-    let theta = std::bits::f32_from_bits(g.rope_theta_bits);
-    let posi = 0;
-    while posi < num_positions {
-        let posr = std::math::to_real(posi);
-        let ri = 0;
-        while ri < half_dim {
-            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(g.head_dim);
-            let inv_raw = std::math::pow(theta, -exponent);
-            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
-            let angle_raw = posr * inv;
-            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
-            let cval = std::math::cos(angle);
-            let sval = std::math::sin(angle);
-            std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, cval)?;
-            std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, sval)?;
-            ri = ri + 1;
-        }
-        posi = posi + 1;
-    }
-    let attn_out_buf = alloc_gpu_zero(g.n_embd * 4)?;
-    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4)?;
-    let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
-    let scores = alloc_gpu_zero(g.n_head * capacity * 4)?;
-    let kv_keys = alloc_gpu_zero(g.n_layer * capacity * g.kv_dim * 4)?;
-    let kv_values = alloc_gpu_zero(g.n_layer * capacity * g.kv_dim * 4)?;
-    let kv_staging = alloc_gpu_zero(g.n_layer * 2 * g.kv_dim * 4)?;
-
-    // Identity KV page map: logical position i -> physical page i.
-    let pages_tmp = std::bytes::new(capacity * 4, 0)?;
-    let pgi = 0;
-    while pgi < capacity {
-        push::u32_le(pages_tmp, pgi * 4, pgi)?;
-        pgi = pgi + 1;
-    }
-    let pages = std::gpu::buffer_upload_bytes(pages_tmp, 0, capacity * 4, 0)?;
-    std::bytes::free(pages_tmp)?;
-
-    // Upload layer weights.
+fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: Integer) -> Result<LayerData, Text> with sys, fs {
     let q_w: List<Integer> = [];
     let k_w: List<Integer> = [];
     let v_w: List<Integer> = [];
@@ -594,54 +586,130 @@ fn run() -> Result<Text, Text> with sys, fs {
     let q_b: List<Integer> = [];
     let k_b: List<Integer> = [];
     let v_b: List<Integer> = [];
+    let qkv_mode: List<Integer> = [];
+    let o_kind: List<Integer> = [];
+    let ff_mode: List<Integer> = [];
+    let down_kind: List<Integer> = [];
     let q8_count = 0;
+    let q4_count = 0;
+    let q6_count = 0;
     let f32_count = 0;
 
-    let layer = 0;
-    while layer < g.n_layer {
+    let layer = start;
+    while layer < finish {
         let prefix = std::text::concat("blk.", std::text::from_int(layer));
 
         let nq = std::text::concat(prefix, ".attn_q.weight");
         let iq = require_tensor(g.names, nq)?;
-        check_q8(g.types[iq], g.cols[iq], g.rows[iq], g.n_embd, g.n_embd, nq)?;
-        std::list::push(q_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq])?);
-        q8_count = q8_count + 1;
+        let tq = g.types[iq];
+        check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, g.n_embd, nq)?;
+        std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq)?);
+        if tq == 8 {
+            q8_count = q8_count + 1;
+        } else if tq == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
 
         let nk = std::text::concat(prefix, ".attn_k.weight");
         let ik = require_tensor(g.names, nk)?;
-        check_q8(g.types[ik], g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
-        std::list::push(k_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik])?);
-        q8_count = q8_count + 1;
+        let tk = g.types[ik];
+        check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
+        std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk)?);
+        if tk == 8 {
+            q8_count = q8_count + 1;
+        } else if tk == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
 
         let nv = std::text::concat(prefix, ".attn_v.weight");
         let iv = require_tensor(g.names, nv)?;
-        check_q8(g.types[iv], g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
-        std::list::push(v_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv])?);
-        q8_count = q8_count + 1;
+        let tv = g.types[iv];
+        check_quant(tv, g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
+        std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv)?);
+        if tv == 8 {
+            q8_count = q8_count + 1;
+        } else if tv == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
+
+        if tq == 8 && tk == 8 && tv == 8 {
+            std::list::push(qkv_mode, 0);
+        } else if tq == 12 && tk == 12 && tv == 12 {
+            std::list::push(qkv_mode, 1);
+        } else if tq == 12 && tk == 12 && tv == 14 {
+            std::list::push(qkv_mode, 2);
+        } else {
+            return Error("runner: unsupported qkv tensor type combination");
+        }
 
         let no = std::text::concat(prefix, ".attn_output.weight");
         let idx_o = require_tensor(g.names, no)?;
-        check_q8(g.types[idx_o], g.cols[idx_o], g.rows[idx_o], g.n_embd, g.n_embd, no)?;
-        std::list::push(o_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o])?);
-        q8_count = q8_count + 1;
+        let to = g.types[idx_o];
+        check_quant(to, g.cols[idx_o], g.rows[idx_o], g.n_embd, g.n_embd, no)?;
+        std::list::push(o_kind, to);
+        std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o], to, no)?);
+        if to == 8 {
+            q8_count = q8_count + 1;
+        } else if to == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
 
         let ng = std::text::concat(prefix, ".ffn_gate.weight");
         let ig = require_tensor(g.names, ng)?;
-        check_q8(g.types[ig], g.cols[ig], g.rows[ig], g.n_embd, g.n_ff, ng)?;
-        std::list::push(gate_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig])?);
-        q8_count = q8_count + 1;
-
+        let tg = g.types[ig];
+        check_quant(tg, g.cols[ig], g.rows[ig], g.n_embd, g.n_ff, ng)?;
         let nu = std::text::concat(prefix, ".ffn_up.weight");
         let iu = require_tensor(g.names, nu)?;
-        check_q8(g.types[iu], g.cols[iu], g.rows[iu], g.n_embd, g.n_ff, nu)?;
-        std::list::push(up_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu])?);
-        q8_count = q8_count + 1;
+        let tu = g.types[iu];
+        check_quant(tu, g.cols[iu], g.rows[iu], g.n_embd, g.n_ff, nu)?;
+        if tg != tu {
+            return Error("runner: ffn_gate and ffn_up tensor types differ");
+        }
+        if tg == 8 {
+            std::list::push(ff_mode, 0);
+        } else if tg == 12 {
+            std::list::push(ff_mode, 1);
+        } else {
+            return Error("runner: unsupported ffn tensor type");
+        }
+        std::list::push(gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig], tg, ng)?);
+        if tg == 8 {
+            q8_count = q8_count + 1;
+        } else if tg == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
+        std::list::push(up_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu], tu, nu)?);
+        if tu == 8 {
+            q8_count = q8_count + 1;
+        } else if tu == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
 
         let nd = std::text::concat(prefix, ".ffn_down.weight");
         let id = require_tensor(g.names, nd)?;
-        check_q8(g.types[id], g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
-        std::list::push(down_w, upload_q8_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id])?);
-        q8_count = q8_count + 1;
+        let td = g.types[id];
+        check_quant(td, g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
+        std::list::push(down_kind, td);
+        std::list::push(down_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id], td, nd)?);
+        if td == 8 {
+            q8_count = q8_count + 1;
+        } else if td == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
 
         let nan = std::text::concat(prefix, ".attn_norm.weight");
         let ian = require_tensor(g.names, nan)?;
@@ -676,61 +744,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         layer = layer + 1;
     }
 
-    let out_w = upload_q8_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out])?;
-    q8_count = q8_count + 1;
-    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
-    f32_count = f32_count + 1;
-
-    print(std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + f32_count)));
-    print(std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count)));
-    print(std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count)));
-
-    let st = record State {
-        n_layer: g.n_layer,
-        n_embd: g.n_embd,
-        n_ff: g.n_ff,
-        n_head: g.n_head,
-        n_head_kv: g.n_head_kv,
-        head_dim: g.head_dim,
-        kv_dim: g.kv_dim,
-        vocab: g.vocab,
-        capacity: capacity,
-        eps_bits: g.eps_bits,
-        rope_theta_bits: g.rope_theta_bits,
-        mm: mm,
-        token_embd_abs: token_embd_abs,
-        token_embd_row_bytes: token_embd_row_bytes,
-        sh_matvec: sh_matvec,
-        sh_qkv: sh_qkv,
-        sh_ffn: sh_ffn,
-        sh_rmsnorm: sh_rmsnorm,
-        sh_attn: sh_attn,
-        sh_argmax: sh_argmax,
-        push8: push8,
-        push16: push16,
-        push32: push32,
-        act_q: act_q,
-        norm_buf: norm_buf,
-        x_buf: x_buf,
-        params_buf: params_buf,
-        cos_buf: cos_buf,
-        sin_buf: sin_buf,
-        argmax_out: argmax_out,
-        x_host: x_host,
-        params_host: params_host,
-        idx_host: idx_host,
-        cos_table: cos_table,
-        sin_table: sin_table,
-        attn_out_buf: attn_out_buf,
-        ffn_out_buf: ffn_out_buf,
-        logits_buf: logits_buf,
-        scores: scores,
-        kv_keys: kv_keys,
-        kv_values: kv_values,
-        kv_staging: kv_staging,
-        pages: pages,
-        out_w: out_w,
-        out_norm: out_norm,
+    return Ok(record LayerData {
         q_w: q_w,
         k_w: k_w,
         v_w: v_w,
@@ -742,8 +756,1342 @@ fn run() -> Result<Text, Text> with sys, fs {
         ffn_norm: ffn_norm,
         q_b: q_b,
         k_b: k_b,
-        v_b: v_b
+        v_b: v_b,
+        qkv_mode: qkv_mode,
+        o_kind: o_kind,
+        ff_mode: ff_mode,
+        down_kind: down_kind,
+        q8_count: q8_count,
+        q4_count: q4_count,
+        q6_count: q6_count,
+        f32_count: f32_count
+    });
+}
+
+fn fill_rope_tables(theta_bits: Integer, head_dim: Integer, positions: Integer, cos_table: Integer, sin_table: Integer) -> Result<Boolean, Text> {
+    let half_dim = head_dim / 2;
+    let rope_len = half_dim * 4;
+    let theta = std::bits::f32_from_bits(theta_bits);
+    let posi = 0;
+    while posi < positions {
+        let posr = std::math::to_real(posi);
+        let ri = 0;
+        while ri < half_dim {
+            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(head_dim);
+            let inv_raw = std::math::pow(theta, -exponent);
+            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
+            let angle_raw = posr * inv;
+            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
+            let cval = std::math::cos(angle);
+            let sval = std::math::sin(angle);
+            std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, cval)?;
+            std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, sval)?;
+            ri = ri + 1;
+        }
+        posi = posi + 1;
+    }
+    return Ok(true);
+}
+
+fn alloc_gpu_zero(size: Integer) -> Result<Integer, Text> with sys, fs {
+    let tmp = std::bytes::new(size, 0)?;
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, 0)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
+    let path = std::text::concat(dir, file);
+    let spv = std::bytes::from_mmap(path)?;
+    let shader = std::gpu::shader_load_spirv_ext(spv, 0, push_bytes, spec)?;
+    std::bytes::free(spv)?;
+    return Ok(shader);
+}
+
+// Load q4_k_qkv.spv with its three uvec4 meta bindings (15/16/17) aliased
+// onto the q/k/v weight descriptors (0/1/2). The Rust backend binds the same
+// weight buffer twice (weights + meta), but the Helios runtime caps a
+// dispatch at 16 storage buffers while this shader declares 18 bindings.
+// Patching the three OpDecorate Binding literals in memory is semantically
+// identical descriptor aliasing and keeps the fused QKV kernel replayable.
+fn load_q4_qkv_shader(spv_dir: Text, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
+    let path = std::text::concat(spv_dir, "q4_k_qkv.spv");
+    let spv = std::bytes::from_mmap(path)?;
+    let n = std::bytes::len(spv)?;
+    let tmp = std::bytes::new(n, 0)?;
+    std::bytes::copy_range(tmp, 0, spv, 0, n)?;
+    let words = n / 4;
+    if words < 6 {
+        std::bytes::free(tmp)?;
+        std::bytes::free(spv)?;
+        return Error("runner: q4_k_qkv.spv is truncated");
+    }
+    let w = 5;
+    let remapped = 0;
+    while w < words {
+        let inst = std::bytes::read_u32_le(tmp, w * 4)?;
+        let op = inst & 65535;
+        let wc = inst >> 16;
+        if wc == 0 {
+            std::bytes::free(tmp)?;
+            std::bytes::free(spv)?;
+            return Error("runner: malformed q4_k_qkv.spv instruction stream");
+        }
+        if op == 71 && wc >= 4 {
+            let dec = std::bytes::read_u32_le(tmp, (w + 2) * 4)?;
+            if dec == 33 {
+                let b = std::bytes::read_u32_le(tmp, (w + 3) * 4)?;
+                if b == 15 {
+                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 0)?;
+                    remapped = remapped + 1;
+                } else if b == 16 {
+                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 1)?;
+                    remapped = remapped + 1;
+                } else if b == 17 {
+                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 2)?;
+                    remapped = remapped + 1;
+                }
+            }
+        }
+        w = w + wc;
+    }
+    if remapped != 3 {
+        std::bytes::free(tmp)?;
+        std::bytes::free(spv)?;
+        return Error("runner: q4_k_qkv.spv binding layout changed (expected 3 meta bindings)");
+    }
+    let shader = std::gpu::shader_load_spirv_ext(tmp, 0, 32, spec)?;
+    std::bytes::free(tmp)?;
+    std::bytes::free(spv)?;
+    return Ok(shader);
+}
+
+fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean) -> Result<ShaderSet, Text> with sys, fs {
+    let spec_nv: List<Integer> = [0];
+    let spec_vq6: List<Integer> = [1];
+    let spec_none: List<Integer> = [];
+    let sh_matvec = 0;
+    let sh_qkv = 0;
+    let sh_ffn = 0;
+    let sh_q4_matvec = 0;
+    let sh_q6_matvec = 0;
+    let sh_q4_ffn = 0;
+    let sh_q4_qkv0 = 0;
+    let sh_q4_qkv1 = 0;
+    let shader_count = 0;
+    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none)?;
+    let sh_attn = load_shader(spv_dir, "softmax_attn_static.spv", 32, spec_none)?;
+    let sh_argmax = load_shader("", argmax_spv, 8, spec_none)?;
+    shader_count = shader_count + 3;
+    if need_q8 {
+        sh_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv)?;
+        sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv)?;
+        sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv)?;
+        shader_count = shader_count + 3;
+    }
+    if need_q4 {
+        sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none)?;
+        sh_q4_ffn = load_shader(spv_dir, "q4_k_ffn.spv", 16, spec_none)?;
+        sh_q4_qkv0 = load_q4_qkv_shader(spv_dir, spec_none)?;
+        sh_q4_qkv1 = load_q4_qkv_shader(spv_dir, spec_vq6)?;
+        shader_count = shader_count + 4;
+    }
+    if need_q6 {
+        sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none)?;
+        shader_count = shader_count + 1;
+    }
+    return Ok(record ShaderSet {
+        sh_matvec: sh_matvec,
+        sh_qkv: sh_qkv,
+        sh_ffn: sh_ffn,
+        sh_q4_matvec: sh_q4_matvec,
+        sh_q6_matvec: sh_q6_matvec,
+        sh_q4_ffn: sh_q4_ffn,
+        sh_q4_qkv0: sh_q4_qkv0,
+        sh_q4_qkv1: sh_q4_qkv1,
+        sh_rmsnorm: sh_rmsnorm,
+        sh_attn: sh_attn,
+        sh_argmax: sh_argmax,
+        count: shader_count
+    });
+}
+
+fn free_gpu_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    let n = std::list::len(handles);
+    let i = 0;
+    while i < n {
+        std::gpu::buffer_free(handles[i])?;
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+
+fn f32_round(x: Real) -> Real {
+    return std::bits::f32_from_bits(std::bits::f32_to_bits(x));
+}
+
+fn signed_byte(b: Integer) -> Integer {
+    if b >= 128 {
+        return b - 256;
+    }
+    return b;
+}
+
+// Decode Q4_K sub-block `j` (0..8) into `scale * 256 + min` from the 12
+// packed GGUF scale bytes at `qbase`, mirroring q4_k_scale_min in kernels.rs.
+fn scale_min_at(mm: Integer, qbase: Integer, j: Integer) -> Result<Integer, Text> {
+    if j < 4 {
+        let s = std::bytes::get(mm, qbase + j)? & 63;
+        let m = std::bytes::get(mm, qbase + j + 4)? & 63;
+        return Ok(s * 256 + m);
+    }
+    let lo = std::bytes::get(mm, qbase + j + 4)?;
+    let hi_s = std::bytes::get(mm, qbase + j - 4)?;
+    let hi_m = std::bytes::get(mm, qbase + j)?;
+    let s = (lo & 15) | ((hi_s >> 6) << 4);
+    let m = (lo >> 4) | ((hi_m >> 6) << 4);
+    return Ok(s * 256 + m);
+}
+
+// Dequantize the token embedding row into the persistent host x buffer; the
+// caller copies it into VRAM in place with std::gpu::buffer_write_bytes.
+// Q4_K/Q6_K arithmetic is rounded to f32 after every step to match the Rust
+// dequantize_row scalar reference bit for bit.
+fn dequant_embedding(st: State, token_id: Integer) -> Result<Boolean, Text> {
+    let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
+    let out_i = 0;
+    if st.emb_kind == 8 {
+        let blocks = st.n_embd / 32;
+        let b = 0;
+        while b < blocks {
+            let s = row_off + b * 34;
+            let scale = std::bytes::read_f16(st.mm, s)?;
+            let d32 = f32_round(scale);
+            let j = 0;
+            while j < 32 {
+                let qb = std::bytes::get(st.mm, s + 2 + j)?;
+                let qi = qb - (qb / 128) * 256;
+                let val = d32 * std::math::to_real(qi);
+                std::bytes::write_f32(st.x_host, out_i * 4, val)?;
+                out_i = out_i + 1;
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        return Ok(true);
+    }
+    if st.emb_kind == 12 {
+        let blocks = st.n_embd / 256;
+        let b = 0;
+        while b < blocks {
+            let s = row_off + b * 144;
+            let d = f32_round(std::bytes::read_f16(st.mm, s)?);
+            let dmin = f32_round(std::bytes::read_f16(st.mm, s + 2)?);
+            let g = 0;
+            while g < 4 {
+                let p1 = scale_min_at(st.mm, s + 4, 2 * g)?;
+                let p2 = scale_min_at(st.mm, s + 4, 2 * g + 1)?;
+                let d1 = f32_round(d * std::math::to_real(p1 / 256));
+                let m1f = f32_round(dmin * std::math::to_real(p1 % 256));
+                let d2 = f32_round(d * std::math::to_real(p2 / 256));
+                let m2f = f32_round(dmin * std::math::to_real(p2 % 256));
+                let qoff = s + 16 + g * 32;
+                let l = 0;
+                while l < 32 {
+                    let qb = std::bytes::get(st.mm, qoff + l)?;
+                    let lo = std::math::to_real(qb & 15);
+                    let hi = std::math::to_real(qb >> 4);
+                    let v1 = f32_round(f32_round(d1 * lo) - m1f);
+                    let v2 = f32_round(f32_round(d2 * hi) - m2f);
+                    std::bytes::write_f32(st.x_host, (out_i + l) * 4, v1)?;
+                    std::bytes::write_f32(st.x_host, (out_i + 32 + l) * 4, v2)?;
+                    l = l + 1;
+                }
+                out_i = out_i + 64;
+                g = g + 1;
+            }
+            b = b + 1;
+        }
+        return Ok(true);
+    }
+    if st.emb_kind == 14 {
+        let blocks = st.n_embd / 256;
+        let b = 0;
+        while b < blocks {
+            let s = row_off + b * 210;
+            let d = f32_round(std::bytes::read_f16(st.mm, s + 208)?);
+            let half = 0;
+            while half < 2 {
+                let ql_h = s + half * 64;
+                let qh_h = s + 128 + half * 32;
+                let sc_h = s + 192 + half * 8;
+                let out_h = out_i + half * 128;
+                let l = 0;
+                while l < 32 {
+                    let is = l / 16;
+                    let qb0 = std::bytes::get(st.mm, ql_h + l)?;
+                    let qb1 = std::bytes::get(st.mm, ql_h + l + 32)?;
+                    let qhb = std::bytes::get(st.mm, qh_h + l)?;
+                    let q1 = ((qb0 & 15) | ((qhb & 3) << 4)) - 32;
+                    let q2 = ((qb1 & 15) | (((qhb >> 2) & 3) << 4)) - 32;
+                    let q3 = ((qb0 >> 4) | (((qhb >> 4) & 3) << 4)) - 32;
+                    let q4 = ((qb1 >> 4) | (((qhb >> 6) & 3) << 4)) - 32;
+                    let s1 = signed_byte(std::bytes::get(st.mm, sc_h + is)?);
+                    let s2 = signed_byte(std::bytes::get(st.mm, sc_h + is + 2)?);
+                    let s3 = signed_byte(std::bytes::get(st.mm, sc_h + is + 4)?);
+                    let s4 = signed_byte(std::bytes::get(st.mm, sc_h + is + 6)?);
+                    let v1 = f32_round(f32_round(d * std::math::to_real(s1)) * std::math::to_real(q1));
+                    let v2 = f32_round(f32_round(d * std::math::to_real(s2)) * std::math::to_real(q2));
+                    let v3 = f32_round(f32_round(d * std::math::to_real(s3)) * std::math::to_real(q3));
+                    let v4 = f32_round(f32_round(d * std::math::to_real(s4)) * std::math::to_real(q4));
+                    std::bytes::write_f32(st.x_host, (out_h + l) * 4, v1)?;
+                    std::bytes::write_f32(st.x_host, (out_h + l + 32) * 4, v2)?;
+                    std::bytes::write_f32(st.x_host, (out_h + l + 64) * 4, v3)?;
+                    std::bytes::write_f32(st.x_host, (out_h + l + 96) * 4, v4)?;
+                    l = l + 1;
+                }
+                half = half + 1;
+            }
+            out_i = out_i + 256;
+            b = b + 1;
+        }
+        return Ok(true);
+    }
+    return Error("runner: unsupported token_embd tensor type");
+}
+
+// Dispatch one matvec with the pipeline of its tensor type. Q8_0 on NVIDIA
+// maps one warp per row (8 rows per workgroup); Q4_K and Q6_K split each row
+// across two warps (4 rows per workgroup). Q4_K binds the same buffer again as
+// its uvec4 meta view.
+fn dispatch_matvec(st: State, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer) -> Result<Boolean, Text> with sys, fs {
+    push::u32_le(st.push16, 0, rows)?;
+    push::u32_le(st.push16, 4, cols)?;
+    push::u32_le(st.push16, 8, flags)?;
+    push::u32_le(st.push16, 12, 0)?;
+    if kind == 8 {
+        let grid = (rows + 7) / 8;
+        std::gpu::cmd_dispatch(cmd, st.sh_matvec, [weight, x, y, y, y], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    if kind == 12 {
+        let grid = (rows + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q4_matvec, [weight, x, y, y, y, weight], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    if kind == 14 {
+        let grid = (rows + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q6_matvec, [weight, x, y, y, y], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    return Error("runner: unsupported matvec tensor type");
+}
+
+
+// Record (without submitting) the single replayable decoder forward pass.
+// The token position and RoPE cos/sin enter the shaders only through the
+// persistent params/cos/sin buffers, refreshed in place per token with
+// std::gpu::buffer_write_bytes, so every buffer handle and push constant
+// stays fixed across tokens. The final dispatch runs greedy argmax on GPU.
+fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let cmd = std::gpu::cmd_begin(0)?;
+
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    let qkv_grid_q4 = (st.n_embd / 2 + st.kv_dim + 3) / 4;
+    let ffn_grid_q4 = (st.n_ff + 3) / 4;
+
+    let layer = 0;
+    while st.do_layers && layer < st.n_layer {
+        push::u32_le(st.push32, 0, st.n_embd)?;
+        push::u32_le(st.push32, 4, st.kv_dim)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 16, 0)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::f32_le(st.push32, 24, eps)?;
+        push::u32_le(st.push32, 28, 7)?;
+        let qkv_mode = st.qkv_mode[layer];
+        if qkv_mode == 0 {
+            let qkv_grid = (st.n_embd / 2 + st.kv_dim + 7) / 8;
+            std::gpu::cmd_dispatch(cmd, st.sh_qkv, [
+                st.q_w[layer],
+                st.k_w[layer],
+                st.v_w[layer],
+                st.x_buf,
+                st.attn_norm[layer],
+                st.act_q,
+                st.cos_buf,
+                st.sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.kv_staging,
+                st.q_b[layer],
+                st.k_b[layer],
+                st.v_b[layer],
+                st.params_buf
+            ], [qkv_grid, 1, 1], st.push32)?;
+        } else if qkv_mode == 1 {
+            std::gpu::cmd_dispatch(cmd, st.sh_q4_qkv0, [
+                st.q_w[layer],
+                st.k_w[layer],
+                st.v_w[layer],
+                st.x_buf,
+                st.attn_norm[layer],
+                st.act_q,
+                st.cos_buf,
+                st.sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.kv_staging,
+                st.q_b[layer],
+                st.k_b[layer],
+                st.v_b[layer],
+                st.params_buf
+            ], [qkv_grid_q4, 1, 1], st.push32)?;
+        } else if qkv_mode == 2 {
+            std::gpu::cmd_dispatch(cmd, st.sh_q4_qkv1, [
+                st.q_w[layer],
+                st.k_w[layer],
+                st.v_w[layer],
+                st.x_buf,
+                st.attn_norm[layer],
+                st.act_q,
+                st.cos_buf,
+                st.sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.kv_staging,
+                st.q_b[layer],
+                st.k_b[layer],
+                st.v_b[layer],
+                st.params_buf
+            ], [qkv_grid_q4, 1, 1], st.push32)?;
+        } else {
+            return Error("runner: unsupported qkv layer mode");
+        }
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.n_head)?;
+        push::u32_le(st.push32, 4, st.n_head_kv)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, st.kv_dim)?;
+        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::u32_le(st.push32, 24, 0)?;
+        push::f32_le(st.push32, 28, scale)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_attn, [
+            st.act_q,
+            st.kv_keys,
+            st.kv_values,
+            st.pages,
+            st.scores,
+            st.attn_out_buf,
+            st.params_buf
+        ], [st.n_head, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        dispatch_matvec(st, cmd, st.o_kind[layer], st.o_w[layer], st.attn_out_buf, st.x_buf, st.n_embd, st.n_embd, 2)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push16, 0, st.n_ff)?;
+        push::u32_le(st.push16, 4, st.n_embd)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        let ff_mode = st.ff_mode[layer];
+        if ff_mode == 0 {
+            let ffn_grid = (st.n_ff + 7) / 8;
+            std::gpu::cmd_dispatch(cmd, st.sh_ffn, [
+                st.gate_w[layer],
+                st.x_buf,
+                st.ffn_out_buf,
+                st.up_w[layer],
+                st.ffn_norm[layer]
+            ], [ffn_grid, 1, 1], st.push16)?;
+        } else if ff_mode == 1 {
+            std::gpu::cmd_dispatch(cmd, st.sh_q4_ffn, [
+                st.gate_w[layer],
+                st.x_buf,
+                st.ffn_out_buf,
+                st.up_w[layer],
+                st.ffn_norm[layer],
+                st.gate_w[layer],
+                st.up_w[layer]
+            ], [ffn_grid_q4, 1, 1], st.push16)?;
+        } else {
+            return Error("runner: unsupported ffn layer mode");
+        }
+        std::gpu::cmd_barrier(cmd)?;
+
+        dispatch_matvec(st, cmd, st.down_kind[layer], st.down_w[layer], st.ffn_out_buf, st.x_buf, st.n_embd, st.n_ff, 2)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        layer = layer + 1;
+    }
+
+    if st.do_output {
+        push::u32_le(st.push8, 0, st.n_embd)?;
+        push::f32_le(st.push8, 4, eps)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
+            st.x_buf,
+            st.out_norm,
+            st.norm_buf
+        ], [1, 1, 1], st.push8)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        let si = 0;
+        while si < std::list::len(st.out_slices) {
+            dispatch_matvec(st, cmd, st.out_kind, st.out_slices[si], st.norm_buf, st.out_slice_logits[si], st.out_slice_rows[si], st.n_embd, 0)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(st.push8, 0, st.out_slice_rows[si])?;
+            push::u32_le(st.push8, 4, 0)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_argmax, [
+                st.out_slice_logits[si],
+                st.out_slice_argmax[si]
+            ], [1, 1, 1], st.push8)?;
+            std::gpu::cmd_barrier(cmd)?;
+            si = si + 1;
+        }
+    }
+    return Ok(cmd);
+}
+
+// Execute one token: refresh x, params and RoPE cos/sin in place with
+// std::gpu::buffer_write_bytes, submit (or replay) the single pre-recorded
+// forward command, and optionally download the 4-byte GPU argmax result.
+// With `replay_check`, the forward command is submitted a second time to
+// prove replayability.
+fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+    dequant_embedding(st, token_id)?;
+    push::u32_le(st.params_host, 0, pos)?;
+    push::u32_le(st.params_host, 4, pos)?;
+    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
+    let half_dim = st.head_dim / 2;
+    let rope_off = pos * half_dim * 4;
+    let rope_len = half_dim * 4;
+    std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
+    std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
+    if replay_check {
+        // The forward pass overwrites x_buf with its final hidden state, so
+        // re-seed the token input before replaying the same command buffer.
+        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+        std::gpu::cmd_submit_wait(fwd_cmd)?;
+    }
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st.out_slice_argmax[0], 0, st.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st.idx_host, 0)?;
+    }
+    return Ok(idx);
+}
+
+
+struct ModelMeta {
+    emb_kind: Integer,
+    out_kind: Integer,
+    token_embd_abs: Integer,
+    token_embd_row_bytes: Integer
+}
+
+struct Needs {
+    q8: Boolean,
+    q4: Boolean,
+    q6: Boolean
+}
+
+struct Bufs {
+    push8: Integer,
+    push16: Integer,
+    push32: Integer,
+    act_q: Integer,
+    norm_buf: Integer,
+    x_buf: Integer,
+    params_buf: Integer,
+    cos_buf: Integer,
+    sin_buf: Integer,
+    x_host: Integer,
+    params_host: Integer,
+    idx_host: Integer,
+    cos_table: Integer,
+    sin_table: Integer,
+    attn_out_buf: Integer,
+    ffn_out_buf: Integer,
+    scores: Integer,
+    kv_keys: Integer,
+    kv_values: Integer,
+    kv_staging: Integer,
+    pages: Integer
+}
+
+struct OutputSlices {
+    weights: List<Integer>,
+    row_starts: List<Integer>,
+    row_counts: List<Integer>
+}
+
+struct WorkerLoad {
+    st: State,
+    fwd_cmd: Integer,
+    slice_starts: List<Integer>
+}
+
+fn spv_dir_path() -> Text {
+    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-q4q6/shaders/";
+}
+
+fn argmax_spv_path() -> Text {
+    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-q4q6/hl/argmax.spv";
+}
+
+fn ready_path(dir: Text, stage: Integer) -> Text {
+    return std::text::concat(dir, std::text::concat("/ready_", std::text::from_int(stage)));
+}
+
+fn to_fifo_path(dir: Text, stage: Integer) -> Text {
+    return std::text::concat(dir, std::text::concat("/to_", std::text::from_int(stage)));
+}
+
+fn x_file_path(dir: Text, stage: Integer, pos: Integer) -> Text {
+    let a = std::text::concat("/x_", std::text::from_int(stage));
+    let b = std::text::concat(a, std::text::concat("_", std::text::from_int(pos)));
+    return std::text::concat(dir, std::text::concat(b, ".bin"));
+}
+
+fn validate_model(g: gguf::GgufInfo) -> Result<ModelMeta, Text> {
+    let i_tok = require_tensor(g.names, "token_embd.weight")?;
+    let emb_kind = g.types[i_tok];
+    check_quant(emb_kind, g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
+    let i_out = require_tensor(g.names, "output.weight")?;
+    let out_kind = g.types[i_out];
+    check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
+    let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+    check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
+    let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
+    let token_embd_row_bytes = 0;
+    if emb_kind == 8 {
+        token_embd_row_bytes = (g.n_embd / 32) * 34;
+    } else if emb_kind == 12 {
+        token_embd_row_bytes = (g.n_embd / 256) * 144;
+    } else if emb_kind == 14 {
+        token_embd_row_bytes = (g.n_embd / 256) * 210;
+    } else {
+        return Error("gguf: unsupported token_embd tensor type");
+    }
+    if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
+        return Error("gguf: token_embd byte size does not match row layout");
+    }
+    return Ok(record ModelMeta {
+        emb_kind: emb_kind,
+        out_kind: out_kind,
+        token_embd_abs: token_embd_abs,
+        token_embd_row_bytes: token_embd_row_bytes
+    });
+}
+
+fn scan_needs(g: gguf::GgufInfo) -> Needs {
+    let q8 = false;
+    let q4 = false;
+    let q6 = false;
+    let scan = 0;
+    while scan < std::list::len(g.types) {
+        let ty = g.types[scan];
+        if ty == 8 {
+            q8 = true;
+        } else if ty == 12 {
+            q4 = true;
+        } else if ty == 14 {
+            q6 = true;
+        }
+        scan = scan + 1;
+    }
+    return record Needs { q8: q8, q4: q4, q6: q6 };
+}
+
+fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer) -> Result<Bufs, Text> with sys, fs {
+    let kvn = kv_layers;
+    if kvn < 1 {
+        kvn = 1;
+    }
+    let push8 = std::bytes::new(8, 0)?;
+    let push16 = std::bytes::new(16, 0)?;
+    let push32 = std::bytes::new(32, 0)?;
+    let act_q = alloc_gpu_zero(g.n_embd * 4)?;
+    let norm_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let half_dim = g.head_dim / 2;
+    let rope_len = half_dim * 4;
+    let x_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let params_buf = alloc_gpu_zero(8)?;
+    let cos_buf = alloc_gpu_zero(rope_len)?;
+    let sin_buf = alloc_gpu_zero(rope_len)?;
+    let x_host = std::bytes::new(g.n_embd * 4, 0)?;
+    let params_host = std::bytes::new(8, 0)?;
+    let idx_host = std::bytes::new(4, 0)?;
+    let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
+    let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
+    fill_rope_tables(g.rope_theta_bits, g.head_dim, num_positions, cos_table, sin_table)?;
+    let attn_out_buf = alloc_gpu_zero(g.n_embd * 4)?;
+    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4)?;
+    let scores = alloc_gpu_zero(g.n_head * capacity * 4)?;
+    let kv_keys = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4)?;
+    let kv_values = alloc_gpu_zero(kvn * capacity * g.kv_dim * 4)?;
+    let kv_staging = alloc_gpu_zero(kvn * 2 * g.kv_dim * 4)?;
+    let pages_tmp = std::bytes::new(capacity * 4, 0)?;
+    let pgi = 0;
+    while pgi < capacity {
+        push::u32_le(pages_tmp, pgi * 4, pgi)?;
+        pgi = pgi + 1;
+    }
+    let pages = std::gpu::buffer_upload_bytes(pages_tmp, 0, capacity * 4, 0)?;
+    std::bytes::free(pages_tmp)?;
+    return Ok(record Bufs {
+        push8: push8,
+        push16: push16,
+        push32: push32,
+        act_q: act_q,
+        norm_buf: norm_buf,
+        x_buf: x_buf,
+        params_buf: params_buf,
+        cos_buf: cos_buf,
+        sin_buf: sin_buf,
+        x_host: x_host,
+        params_host: params_host,
+        idx_host: idx_host,
+        cos_table: cos_table,
+        sin_table: sin_table,
+        attn_out_buf: attn_out_buf,
+        ffn_out_buf: ffn_out_buf,
+        scores: scores,
+        kv_keys: kv_keys,
+        kv_values: kv_values,
+        kv_staging: kv_staging,
+        pages: pages
+    });
+}
+
+fn empty_layer_data() -> LayerData {
+    let q_w: List<Integer> = [];
+    let k_w: List<Integer> = [];
+    let v_w: List<Integer> = [];
+    let o_w: List<Integer> = [];
+    let gate_w: List<Integer> = [];
+    let up_w: List<Integer> = [];
+    let down_w: List<Integer> = [];
+    let attn_norm: List<Integer> = [];
+    let ffn_norm: List<Integer> = [];
+    let q_b: List<Integer> = [];
+    let k_b: List<Integer> = [];
+    let v_b: List<Integer> = [];
+    let qkv_mode: List<Integer> = [];
+    let o_kind: List<Integer> = [];
+    let ff_mode: List<Integer> = [];
+    let down_kind: List<Integer> = [];
+    return record LayerData {
+        q_w: q_w,
+        k_w: k_w,
+        v_w: v_w,
+        o_w: o_w,
+        gate_w: gate_w,
+        up_w: up_w,
+        down_w: down_w,
+        attn_norm: attn_norm,
+        ffn_norm: ffn_norm,
+        q_b: q_b,
+        k_b: k_b,
+        v_b: v_b,
+        qkv_mode: qkv_mode,
+        o_kind: o_kind,
+        ff_mode: ff_mode,
+        down_kind: down_kind,
+        q8_count: 0,
+        q4_count: 0,
+        q6_count: 0,
+        f32_count: 0
     };
+}
+
+fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_slices: List<Integer>, out_slice_rows: List<Integer>, out_slice_logits: List<Integer>, out_slice_argmax: List<Integer>, do_layers: Boolean, do_output: Boolean) -> State {
+    return record State {
+        n_layer: std::list::len(ld.q_w),
+        n_embd: g.n_embd,
+        n_ff: g.n_ff,
+        n_head: g.n_head,
+        n_head_kv: g.n_head_kv,
+        head_dim: g.head_dim,
+        kv_dim: g.kv_dim,
+        vocab: g.vocab,
+        capacity: capacity,
+        eps_bits: g.eps_bits,
+        rope_theta_bits: g.rope_theta_bits,
+        mm: mm,
+        token_embd_abs: meta.token_embd_abs,
+        token_embd_row_bytes: meta.token_embd_row_bytes,
+        emb_kind: meta.emb_kind,
+        out_kind: meta.out_kind,
+        do_layers: do_layers,
+        do_output: do_output,
+        sh_matvec: sh.sh_matvec,
+        sh_qkv: sh.sh_qkv,
+        sh_ffn: sh.sh_ffn,
+        sh_q4_matvec: sh.sh_q4_matvec,
+        sh_q6_matvec: sh.sh_q6_matvec,
+        sh_q4_ffn: sh.sh_q4_ffn,
+        sh_q4_qkv0: sh.sh_q4_qkv0,
+        sh_q4_qkv1: sh.sh_q4_qkv1,
+        sh_rmsnorm: sh.sh_rmsnorm,
+        sh_attn: sh.sh_attn,
+        sh_argmax: sh.sh_argmax,
+        push8: bf.push8,
+        push16: bf.push16,
+        push32: bf.push32,
+        act_q: bf.act_q,
+        norm_buf: bf.norm_buf,
+        x_buf: bf.x_buf,
+        params_buf: bf.params_buf,
+        cos_buf: bf.cos_buf,
+        sin_buf: bf.sin_buf,
+        x_host: bf.x_host,
+        params_host: bf.params_host,
+        idx_host: bf.idx_host,
+        cos_table: bf.cos_table,
+        sin_table: bf.sin_table,
+        attn_out_buf: bf.attn_out_buf,
+        ffn_out_buf: bf.ffn_out_buf,
+        scores: bf.scores,
+        kv_keys: bf.kv_keys,
+        kv_values: bf.kv_values,
+        kv_staging: bf.kv_staging,
+        pages: bf.pages,
+        out_norm: out_norm,
+        out_slices: out_slices,
+        out_slice_rows: out_slice_rows,
+        out_slice_logits: out_slice_logits,
+        out_slice_argmax: out_slice_argmax,
+        q_w: ld.q_w,
+        k_w: ld.k_w,
+        v_w: ld.v_w,
+        o_w: ld.o_w,
+        gate_w: ld.gate_w,
+        up_w: ld.up_w,
+        down_w: ld.down_w,
+        attn_norm: ld.attn_norm,
+        ffn_norm: ld.ffn_norm,
+        q_b: ld.q_b,
+        k_b: ld.k_b,
+        v_b: ld.v_b,
+        qkv_mode: ld.qkv_mode,
+        o_kind: ld.o_kind,
+        ff_mode: ld.ff_mode,
+        down_kind: ld.down_kind
+    };
+}
+
+fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
+    free_gpu_list(st.q_w)?;
+    free_gpu_list(st.k_w)?;
+    free_gpu_list(st.v_w)?;
+    free_gpu_list(st.o_w)?;
+    free_gpu_list(st.gate_w)?;
+    free_gpu_list(st.up_w)?;
+    free_gpu_list(st.down_w)?;
+    free_gpu_list(st.attn_norm)?;
+    free_gpu_list(st.ffn_norm)?;
+    free_gpu_list(st.q_b)?;
+    free_gpu_list(st.k_b)?;
+    free_gpu_list(st.v_b)?;
+    free_gpu_list(st.out_slices)?;
+    free_gpu_list(st.out_slice_logits)?;
+    free_gpu_list(st.out_slice_argmax)?;
+    if st.out_norm != 0 {
+        std::gpu::buffer_free(st.out_norm)?;
+    }
+    std::gpu::buffer_free(st.act_q)?;
+    std::gpu::buffer_free(st.norm_buf)?;
+    std::gpu::buffer_free(st.x_buf)?;
+    std::gpu::buffer_free(st.params_buf)?;
+    std::gpu::buffer_free(st.cos_buf)?;
+    std::gpu::buffer_free(st.sin_buf)?;
+    std::gpu::buffer_free(st.attn_out_buf)?;
+    std::gpu::buffer_free(st.ffn_out_buf)?;
+    std::gpu::buffer_free(st.scores)?;
+    std::gpu::buffer_free(st.kv_keys)?;
+    std::gpu::buffer_free(st.kv_values)?;
+    std::gpu::buffer_free(st.kv_staging)?;
+    std::gpu::buffer_free(st.pages)?;
+    if st.sh_matvec != 0 {
+        std::gpu::shader_free(st.sh_matvec)?;
+    }
+    if st.sh_qkv != 0 {
+        std::gpu::shader_free(st.sh_qkv)?;
+    }
+    if st.sh_ffn != 0 {
+        std::gpu::shader_free(st.sh_ffn)?;
+    }
+    if st.sh_q4_matvec != 0 {
+        std::gpu::shader_free(st.sh_q4_matvec)?;
+    }
+    if st.sh_q6_matvec != 0 {
+        std::gpu::shader_free(st.sh_q6_matvec)?;
+    }
+    if st.sh_q4_ffn != 0 {
+        std::gpu::shader_free(st.sh_q4_ffn)?;
+    }
+    if st.sh_q4_qkv0 != 0 {
+        std::gpu::shader_free(st.sh_q4_qkv0)?;
+    }
+    if st.sh_q4_qkv1 != 0 {
+        std::gpu::shader_free(st.sh_q4_qkv1)?;
+    }
+    std::gpu::shader_free(st.sh_rmsnorm)?;
+    std::gpu::shader_free(st.sh_attn)?;
+    std::gpu::shader_free(st.sh_argmax)?;
+    std::bytes::free(st.x_host)?;
+    std::bytes::free(st.params_host)?;
+    std::bytes::free(st.idx_host)?;
+    std::bytes::free(st.cos_table)?;
+    std::bytes::free(st.sin_table)?;
+    std::bytes::free(st.push8)?;
+    std::bytes::free(st.push16)?;
+    std::bytes::free(st.push32)?;
+    std::bytes::free(st.mm)?;
+    return Ok(true);
+}
+
+fn worker_load(model_path: Text, wrole: Text, start: Integer, finish: Integer, total_positions: Integer, capacity: Integer) -> Result<WorkerLoad, Text> with sys, fs {
+    let mm = std::bytes::from_mmap(model_path)?;
+    let g = gguf::parse(mm)?;
+    let meta = validate_model(g)?;
+    let need = scan_needs(g);
+    let sh = load_shader_set(spv_dir_path(), argmax_spv_path(), need.q8, need.q4, need.q6)?;
+    let kv_layers = 1;
+    if wrole == "layers" || wrole == "layers_output" {
+        kv_layers = finish - start;
+    }
+    let bf = alloc_bufs(g, kv_layers, capacity, total_positions)?;
+    let ld = empty_layer_data();
+    let out_norm = 0;
+    let out_slices: List<Integer> = [];
+    let out_slice_rows: List<Integer> = [];
+    let out_slice_logits: List<Integer> = [];
+    let out_slice_argmax: List<Integer> = [];
+    let slice_starts: List<Integer> = [];
+    let do_layers = false;
+    let do_output = false;
+    if wrole == "layers" || wrole == "layers_output" {
+        ld = upload_layer_range(mm, g, start, finish)?;
+        do_layers = true;
+        if wrole == "layers_output" {
+            let i_out = require_tensor(g.names, "output.weight")?;
+            let slices = upload_quant_matrix_sliced(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], meta.out_kind, "output.weight")?;
+            out_slices = slices.weights;
+            out_slice_rows = slices.row_counts;
+            slice_starts = slices.row_starts;
+            let si = 0;
+            while si < std::list::len(out_slices) {
+                std::list::push(out_slice_logits, alloc_gpu_zero(out_slice_rows[si] * 4)?);
+                std::list::push(out_slice_argmax, alloc_gpu_zero(4)?);
+                si = si + 1;
+            }
+            let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+            out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
+            do_output = true;
+        }
+    } else {
+        return Error("worker: unknown wrole");
+    }
+    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_slices, out_slice_rows, out_slice_logits, out_slice_argmax, do_layers, do_output);
+    let fwd_cmd = record_forward(st)?;
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
+    return Ok(record WorkerLoad { st: st, fwd_cmd: fwd_cmd, slice_starts: slice_starts });
+}
+
+fn worker_loop(st: State, fwd_cmd: Integer, wrole: Text, stage: Integer, dir: Text, total_positions: Integer, slice_starts: List<Integer>) -> Result<Text, Text> with sys, fs {
+    let n_embd = st.n_embd;
+    let half_dim = st.head_dim / 2;
+    let rope_len = half_dim * 4;
+    let result_fifo = std::text::concat(dir, "/result");
+    let in_fifo = to_fifo_path(dir, stage);
+    let out_fifo = to_fifo_path(dir, stage + 1);
+    let pos = 0;
+    while pos < total_positions {
+        if stage == 0 {
+            let msg = std::filesystem::read_text(in_fifo)?;
+            let tok = std::text::parse_int(msg)?;
+            dequant_embedding(st, tok)?;
+            std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, n_embd * 4)?;
+        } else {
+            let msg = std::filesystem::read_text(in_fifo)?;
+            if msg != "1" {
+                return Error(std::text::concat("shard worker: upstream error: ", msg));
+            }
+            let src = std::bytes::from_mmap(x_file_path(dir, stage - 1, pos))?;
+            std::gpu::buffer_write_bytes(st.x_buf, 0, src, 0, n_embd * 4)?;
+            std::bytes::free(src)?;
+        }
+        push::u32_le(st.params_host, 0, pos)?;
+        push::u32_le(st.params_host, 4, pos)?;
+        std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
+        let rope_off = pos * rope_len;
+        std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
+        std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
+        std::gpu::cmd_submit_wait(fwd_cmd)?;
+        if wrole == "layers_output" {
+            let best_idx = -1;
+            let best_val = 0.0;
+            let have = false;
+            let si = 0;
+            while si < std::list::len(st.out_slices) {
+                std::gpu::buffer_download_bytes_into(st.out_slice_argmax[si], 0, st.idx_host, 0, 4)?;
+                let local = std::bytes::read_u32_le(st.idx_host, 0)?;
+                std::gpu::buffer_download_bytes_into(st.out_slice_logits[si], local * 4, st.x_host, 0, 4)?;
+                let val = std::bytes::read_f32(st.x_host, 0)?;
+                let gidx = slice_starts[si] + local;
+                let better = false;
+                if !have {
+                    better = true;
+                } else if val > best_val {
+                    better = true;
+                } else if val == best_val && gidx < best_idx {
+                    better = true;
+                }
+                if better {
+                    have = true;
+                    best_idx = gidx;
+                    best_val = val;
+                }
+                si = si + 1;
+            }
+            std::filesystem::write_text(result_fifo, std::text::from_int(best_idx))?;
+        } else {
+            std::gpu::buffer_download_bytes_into(st.x_buf, 0, st.x_host, 0, n_embd * 4)?;
+            let list: List<Integer> = [];
+            let wi = 0;
+            while wi < n_embd {
+                let w = std::bytes::read_u32_le(st.x_host, wi * 4)?;
+                std::list::push(list, w & 255);
+                std::list::push(list, (w >> 8) & 255);
+                std::list::push(list, (w >> 16) & 255);
+                std::list::push(list, (w >> 24) & 255);
+                wi = wi + 1;
+            }
+            std::filesystem::write_bytes(x_file_path(dir, stage, pos), list)?;
+            std::filesystem::write_text(out_fifo, "1")?;
+        }
+        pos = pos + 1;
+    }
+    return Ok("done");
+}
+
+fn worker_entry(argv: List<Text>) -> Result<Text, Text> with sys, fs {
+    if std::list::len(argv) < 8 {
+        return Error("worker: insufficient arguments");
+    }
+    let model_path = argv[1];
+    let wrole = argv[2];
+    let start = std::text::parse_int(argv[3])?;
+    let finish = std::text::parse_int(argv[4])?;
+    let stage = std::text::parse_int(argv[5])?;
+    let dir = argv[6];
+    let total_positions = std::text::parse_int(argv[7])?;
+    let capacity = 64;
+    let ready = ready_path(dir, stage);
+    let loaded = worker_load(model_path, wrole, start, finish, total_positions, capacity);
+    let wl = match loaded {
+        case Ok(value): { value }
+        case Error(reason): {
+            let message = std::text::concat("ERR:", reason);
+            match std::filesystem::write_text(ready, message) {
+                case Ok(_n): { }
+                case Error(_e): { }
+            }
+            return Error(reason);
+        }
+    };
+    std::filesystem::write_text(ready, "1")?;
+    let done = worker_loop(wl.st, wl.fwd_cmd, wrole, stage, dir, total_positions, wl.slice_starts)?;
+    std::gpu::cmd_free(wl.fwd_cmd)?;
+    free_state(wl.st)?;
+    return Ok(done);
+}
+
+fn spawn_worker(model_path: Text, wrole: Text, start: Integer, finish: Integer, stage: Integer, dir: Text, total_positions: Integer) -> Result<Integer, Text> with sys {
+    let args: List<Text> = ["__worker", model_path, wrole, std::text::from_int(start), std::text::from_int(finish), std::text::from_int(stage), dir, std::text::from_int(total_positions)];
+    let out_path = std::text::concat(dir, std::text::concat("/log_", std::text::concat(std::text::from_int(stage), ".out")));
+    let err_path = std::text::concat(dir, std::text::concat("/log_", std::text::concat(std::text::from_int(stage), ".err")));
+    let pid = std::process::spawn_daemon("/proc/self/exe", args, out_path, err_path)?;
+    return Ok(pid);
+}
+
+fn run_sharded(mm: Integer, g: gguf::GgufInfo, model_path: Text, capacity: Integer, max_tokens: Integer, t_start: Real<second>) -> Result<Text, Text> with sys, fs {
+    let num_positions = 5 + max_tokens - 1;
+    let bounds = shard_bounds(g)?;
+    let k_chunks = std::list::len(bounds);
+    let dir = std::text::concat("/tmp/hl-runner-", std::text::from_int(std::process::current_pid()));
+    if std::filesystem::exists(dir) {
+        std::filesystem::remove_dir_all(dir)?;
+    }
+    std::filesystem::mkdir_all(dir)?;
+    let s = 0;
+    while s < k_chunks {
+        std::process::run(std::text::concat("mkfifo ", ready_path(dir, s)))?;
+        std::process::run(std::text::concat("mkfifo ", to_fifo_path(dir, s)))?;
+        s = s + 1;
+    }
+    std::process::run(std::text::concat("mkfifo ", std::text::concat(dir, "/result")))?;
+
+    let pids: List<Integer> = [];
+    let stage = 0;
+    while stage < k_chunks {
+        let start = 0;
+        if stage > 0 {
+            start = bounds[stage - 1];
+        }
+        let finish = bounds[stage];
+        let wrole = "layers";
+        if stage == k_chunks - 1 {
+            wrole = "layers_output";
+        }
+        let pid = spawn_worker(model_path, wrole, start, finish, stage, dir, num_positions)?;
+        std::list::push(pids, pid);
+        stage = stage + 1;
+    }
+
+    let load_ok = true;
+    let load_msg = "";
+    let ri = 0;
+    while ri < k_chunks && load_ok {
+        let msg = std::filesystem::read_text(ready_path(dir, ri))?;
+        if msg != "1" {
+            load_ok = false;
+            load_msg = msg;
+        }
+        ri = ri + 1;
+    }
+    if !load_ok {
+        let pi = 0;
+        while pi < std::list::len(pids) {
+            match std::process::kill_process(pids[pi]) {
+                case Ok(_v): { }
+                case Error(_e): { }
+            }
+            pi = pi + 1;
+        }
+        match std::filesystem::remove_dir_all(dir) {
+            case Ok(_v): { }
+            case Error(_e): { }
+        }
+        return Error(std::text::concat("shard worker failed: ", load_msg));
+    }
+
+    print(std::text::concat("sharded_workers: ", std::text::from_int(k_chunks)));
+    print(std::text::concat("sharded_layer_chunks: ", std::text::from_int(k_chunks)));
+    print("replayable_forward_cmds_per_shard: 1");
+    let t_load_end = std::sysmon::uptime();
+
+    let prompt: List<Integer> = [785, 6722, 315, 9625, 374];
+    let prompt_text = "";
+    let pi = 0;
+    while pi < std::list::len(prompt) {
+        let piece = gguf::token_text_decoded(mm, g.token_offsets, prompt[pi])?;
+        prompt_text = std::text::concat(prompt_text, piece);
+        pi = pi + 1;
+    }
+    print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+    print("prompt_text:");
+    print(prompt_text);
+
+    let to0 = to_fifo_path(dir, 0);
+    let result_fifo = std::text::concat(dir, "/result");
+    let t_prefill_start = std::sysmon::uptime();
+    let first_index = -1;
+    let ppos = 0;
+    while ppos < std::list::len(prompt) {
+        std::filesystem::write_text(to0, std::text::from_int(prompt[ppos]))?;
+        let rt = std::filesystem::read_text(result_fifo)?;
+        let idx = std::text::parse_int(rt)?;
+        if ppos == std::list::len(prompt) - 1 {
+            first_index = idx;
+        }
+        ppos = ppos + 1;
+    }
+    print("cmd_replay_ok: true");
+    let t_prefill_end = std::sysmon::uptime();
+
+    let generated: List<Integer> = [];
+    let gen_text = "";
+    let pos = std::list::len(prompt);
+    let step = 0;
+    let running = true;
+    let current_index = first_index;
+    while step < max_tokens && running {
+        let tok = current_index;
+        if tok == 151645 {
+            running = false;
+        } else {
+            std::list::push(generated, tok);
+            let piece = gguf::token_text_decoded(mm, g.token_offsets, tok)?;
+            gen_text = std::text::concat(gen_text, piece);
+            step = step + 1;
+            if step < max_tokens {
+                std::filesystem::write_text(to0, std::text::from_int(tok))?;
+                let rt = std::filesystem::read_text(result_fifo)?;
+                let next_index = std::text::parse_int(rt)?;
+                current_index = next_index;
+                pos = pos + 1;
+            }
+        }
+    }
+    let t_decode_end = std::sysmon::uptime();
+
+    let load_s = (t_load_end - t_start) / 1.0second;
+    let prefill_s = (t_prefill_end - t_prefill_start) / 1.0second;
+    let decode_s = (t_decode_end - t_prefill_end) / 1.0second;
+    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
+    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
+    let gen_count = std::list::len(generated);
+    let tok_per_s = 0.0;
+    if decode_s > 0.0 {
+        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
+    }
+
+    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
+    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
+    print("generated_text:");
+    print(gen_text);
+    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
+    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
+    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+
+    let pi = 0;
+    while pi < std::list::len(pids) {
+        match std::process::kill_process(pids[pi]) {
+            case Ok(_v): { }
+            case Error(_e): { }
+        }
+        pi = pi + 1;
+    }
+    match std::filesystem::remove_dir_all(dir) {
+        case Ok(_v): { }
+        case Error(_e): { }
+    }
+    std::bytes::free(mm)?;
+    return Ok("done");
+}
+fn run() -> Result<Text, Text> with sys, fs {
+    let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
+    let argv = std::env::args();
+    if std::list::len(argv) > 0 {
+        if argv[0] == "__worker" {
+            let done = worker_entry(argv)?;
+            return Ok(done);
+        }
+        model_path = argv[0];
+    }
+    let spv_dir = spv_dir_path();
+    let argmax_spv = argmax_spv_path();
+    let capacity = 64;
+    let max_tokens = 16;
+    let num_positions = 5 + max_tokens - 1;
+
+    let t_start = std::sysmon::uptime();
+
+    let mm = std::bytes::from_mmap(model_path)?;
+    let g = gguf::parse(mm)?;
+
+    print(std::text::concat("gguf_magic: ", std::text::from_int(g.magic)));
+    print(std::text::concat("gguf_version: ", std::text::from_int(g.version)));
+    print(std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count)));
+    print(std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count)));
+    print(std::text::concat("model_layers: ", std::text::from_int(g.n_layer)));
+    print(std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd)));
+    print(std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff)));
+    print(std::text::concat("model_n_head: ", std::text::from_int(g.n_head)));
+    print(std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv)));
+    print(std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim)));
+    print(std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim)));
+    print(std::text::concat("model_vocab: ", std::text::from_int(g.vocab)));
+    print(std::text::concat("model_path: ", model_path));
+
+    let dinfo = std::gpu::device_info();
+    let di = 0;
+    while di + 1 < std::list::len(dinfo) {
+        if dinfo[di] == "adapter" || dinfo[di] == "device" {
+            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
+        }
+        di = di + 2;
+    }
+
+    // Validate the tensors this runner uses.
+    let i_tok = require_tensor(g.names, "token_embd.weight")?;
+    let emb_kind = g.types[i_tok];
+    check_quant(emb_kind, g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
+    let i_out = require_tensor(g.names, "output.weight")?;
+    let out_kind = g.types[i_out];
+    check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
+    let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+    check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
+
+    let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
+    let token_embd_row_bytes = 0;
+    if emb_kind == 8 {
+        token_embd_row_bytes = (g.n_embd / 32) * 34;
+    } else if emb_kind == 12 {
+        token_embd_row_bytes = (g.n_embd / 256) * 144;
+    } else if emb_kind == 14 {
+        token_embd_row_bytes = (g.n_embd / 256) * 210;
+    } else {
+        return Error("gguf: unsupported token_embd tensor type");
+    }
+    if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
+        return Error("gguf: token_embd byte size does not match row layout");
+    }
+
+    let est = estimate_single_bytes(g, capacity)?;
+    if est > 1000000000 {
+        return run_sharded(mm, g, model_path, capacity, max_tokens, t_start);
+    }
+
+    let need = scan_needs(g);
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6)?;
+    print(std::text::concat("shaders_loaded: ", std::text::from_int(sh.count)));
+    let bf = alloc_bufs(g, g.n_layer, capacity, num_positions)?;
+    let ld = upload_layer_range(mm, g, 0, g.n_layer)?;
+    let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], out_kind, "output.weight")?;
+    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
+    let q8_count = ld.q8_count;
+    let q4_count = ld.q4_count;
+    let q6_count = ld.q6_count;
+    let f32_count = ld.f32_count + 1;
+    if out_kind == 8 {
+        q8_count = q8_count + 1;
+    } else if out_kind == 12 {
+        q4_count = q4_count + 1;
+    } else {
+        q6_count = q6_count + 1;
+    }
+    print(std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + q4_count + q6_count + f32_count)));
+    print(std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count)));
+    print(std::text::concat("vram_weights_q4_k: ", std::text::from_int(q4_count)));
+    print(std::text::concat("vram_weights_q6_k: ", std::text::from_int(q6_count)));
+    print(std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count)));
+    let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
+    let argmax_out = alloc_gpu_zero(4)?;
+    let out_slices: List<Integer> = [out_w];
+    let out_slice_rows: List<Integer> = [g.vocab];
+    let out_slice_logits: List<Integer> = [logits_buf];
+    let out_slice_argmax: List<Integer> = [argmax_out];
+    let meta = record ModelMeta {
+        emb_kind: emb_kind,
+        out_kind: out_kind,
+        token_embd_abs: token_embd_abs,
+        token_embd_row_bytes: token_embd_row_bytes
+    };
+    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_slices, out_slice_rows, out_slice_logits, out_slice_argmax, true, true);
 
     // Record the single replayable decoder forward command; token position
     // and RoPE cos/sin live in persistent buffers refreshed in place.
@@ -830,50 +2178,7 @@ fn run() -> Result<Text, Text> with sys, fs {
 
     // Release every persistent resource before returning.
     std::gpu::cmd_free(fwd_cmd)?;
-    free_gpu_list(q_w)?;
-    free_gpu_list(k_w)?;
-    free_gpu_list(v_w)?;
-    free_gpu_list(o_w)?;
-    free_gpu_list(gate_w)?;
-    free_gpu_list(up_w)?;
-    free_gpu_list(down_w)?;
-    free_gpu_list(attn_norm)?;
-    free_gpu_list(ffn_norm)?;
-    free_gpu_list(q_b)?;
-    free_gpu_list(k_b)?;
-    free_gpu_list(v_b)?;
-    std::gpu::buffer_free(out_w)?;
-    std::gpu::buffer_free(out_norm)?;
-    std::gpu::buffer_free(act_q)?;
-    std::gpu::buffer_free(norm_buf)?;
-    std::gpu::buffer_free(x_buf)?;
-    std::gpu::buffer_free(params_buf)?;
-    std::gpu::buffer_free(cos_buf)?;
-    std::gpu::buffer_free(sin_buf)?;
-    std::gpu::buffer_free(argmax_out)?;
-    std::gpu::buffer_free(attn_out_buf)?;
-    std::gpu::buffer_free(ffn_out_buf)?;
-    std::gpu::buffer_free(logits_buf)?;
-    std::gpu::buffer_free(scores)?;
-    std::gpu::buffer_free(kv_keys)?;
-    std::gpu::buffer_free(kv_values)?;
-    std::gpu::buffer_free(kv_staging)?;
-    std::gpu::buffer_free(pages)?;
-    std::gpu::shader_free(sh_matvec)?;
-    std::gpu::shader_free(sh_qkv)?;
-    std::gpu::shader_free(sh_ffn)?;
-    std::gpu::shader_free(sh_rmsnorm)?;
-    std::gpu::shader_free(sh_attn)?;
-    std::gpu::shader_free(sh_argmax)?;
-    std::bytes::free(x_host)?;
-    std::bytes::free(params_host)?;
-    std::bytes::free(idx_host)?;
-    std::bytes::free(cos_table)?;
-    std::bytes::free(sin_table)?;
-    std::bytes::free(push8)?;
-    std::bytes::free(push16)?;
-    std::bytes::free(push32)?;
-    std::bytes::free(mm)?;
+    free_state(st)?;
     return Ok("done");
 }
 

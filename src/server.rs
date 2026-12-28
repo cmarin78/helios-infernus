@@ -69,6 +69,8 @@ struct SpecTotals {
     last_gamma: f64,
     last_final_k: usize,
     last_fallback: bool,
+    last_draft_ms: f64,
+    last_verify_ms: f64,
 }
 
 impl SpecTotals {
@@ -80,6 +82,8 @@ impl SpecTotals {
         self.last_gamma = stats.gamma();
         self.last_final_k = stats.final_k;
         self.last_fallback = stats.fallback;
+        self.last_draft_ms = stats.draft_time.as_secs_f64() * 1000.0;
+        self.last_verify_ms = stats.verify_time.as_secs_f64() * 1000.0;
     }
 
     fn gamma(&self) -> f64 {
@@ -858,6 +862,7 @@ fn stats_json(core: &Core) -> Json {
         ("resident_bytes", Json::from(cache.resident_bytes)),
         ("budget_bytes", Json::from(cache.budget_bytes)),
     ]);
+    let draft = core.draft.as_ref();
     let speculative = Json::object(vec![
         ("enabled", Json::from(core.draft.is_some())),
         ("draft_k", Json::from(core.spec_params.draft_k)),
@@ -869,6 +874,23 @@ fn stats_json(core: &Core) -> Json {
         ("last_gamma", Json::from(core.spec_totals.last_gamma)),
         ("last_final_k", Json::from(core.spec_totals.last_final_k)),
         ("fallback", Json::from(core.spec_totals.last_fallback)),
+        ("last_draft_ms", Json::from(core.spec_totals.last_draft_ms)),
+        (
+            "last_verify_ms",
+            Json::from(core.spec_totals.last_verify_ms),
+        ),
+        (
+            "draft_device",
+            optional_string(draft.and_then(|engine| engine.model().gpu_device_name())),
+        ),
+        (
+            "draft_vram_allocated_bytes",
+            optional_u64(draft.and_then(|engine| engine.model().gpu_allocated_bytes())),
+        ),
+        (
+            "draft_vram_budget_bytes",
+            optional_u64(draft.and_then(|engine| engine.model().gpu_budget_bytes())),
+        ),
     ]);
     let memory = Json::object(vec![
         ("kv_quant", Json::from(core.engine.kv_quant().name())),
@@ -1388,7 +1410,14 @@ fn run_generation<F: FnMut(&str)>(
                 engine.generate_speculative(draft, prompt, &params, spec_params, &mut on_text)?
             }
             (PromptInput::Text(prompt), None) => engine.generate(prompt, &params, &mut on_text)?,
-            (PromptInput::TokenIds(ids), _) => {
+            (PromptInput::TokenIds(ids), Some(draft)) => engine.generate_token_ids_speculative(
+                draft,
+                ids,
+                &params,
+                spec_params,
+                &mut on_text,
+            )?,
+            (PromptInput::TokenIds(ids), None) => {
                 engine.generate_token_ids(ids, &params, &mut on_text)?
             }
         }
@@ -1437,7 +1466,20 @@ fn spec_json(stats: &SpecStats) -> Json {
         ("initial_k", Json::from(stats.initial_k)),
         ("final_k", Json::from(stats.final_k)),
         ("bursts", Json::from(stats.bursts)),
+        ("fallback_bursts", Json::from(stats.fallback_bursts)),
         ("fallback", Json::from(stats.fallback)),
+        (
+            "draft_ms",
+            Json::from(stats.draft_time.as_secs_f64() * 1000.0),
+        ),
+        (
+            "verify_ms",
+            Json::from(stats.verify_time.as_secs_f64() * 1000.0),
+        ),
+        (
+            "catchup_ms",
+            Json::from(stats.catchup_time.as_secs_f64() * 1000.0),
+        ),
     ])
 }
 

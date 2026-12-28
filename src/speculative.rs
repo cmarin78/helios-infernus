@@ -212,6 +212,21 @@ fn sample_probabilities(probs: &[f32], rng: &mut SeedRng) -> Result<u32, InferEr
     Ok(last)
 }
 
+fn validate_spec_request(params: &GenerateParams, spec: &SpecParams) -> Result<(), InferError> {
+    if params.max_tokens == 0 {
+        return Err(InferError::InvalidArgument(
+            "max_tokens must be greater than zero".to_string(),
+        ));
+    }
+    if !params.temperature.is_finite() || params.temperature < 0.0 {
+        return Err(InferError::InvalidArgument(format!(
+            "temperature {} must be finite and non-negative",
+            params.temperature
+        )));
+    }
+    spec.validate()
+}
+
 impl Engine {
     /// Generate `params.max_tokens` tokens using `draft` for speculative draft
     /// proposals and `self` as the main target model.
@@ -226,20 +241,9 @@ impl Engine {
         prompt: &str,
         params: &GenerateParams,
         spec: &SpecParams,
-        mut on_text: F,
+        on_text: F,
     ) -> Result<GenerateResult, InferError> {
-        if params.max_tokens == 0 {
-            return Err(InferError::InvalidArgument(
-                "max_tokens must be greater than zero".to_string(),
-            ));
-        }
-        if !params.temperature.is_finite() || params.temperature < 0.0 {
-            return Err(InferError::InvalidArgument(format!(
-                "temperature {} must be finite and non-negative",
-                params.temperature
-            )));
-        }
-        spec.validate()?;
+        validate_spec_request(params, spec)?;
         let prompt_ids = self.tokenizer.encode(prompt)?;
         if prompt_ids.is_empty() {
             return Err(InferError::InvalidArgument(
@@ -252,7 +256,42 @@ impl Engine {
                 "draft and main tokenizers disagree on the prompt".to_string(),
             ));
         }
-        for &token in &prompt_ids {
+        self.generate_speculative_ids(draft, &prompt_ids, params, spec, on_text)
+    }
+
+    /// Run speculative draft/verify decoding from pre-tokenized prompt ids.
+    ///
+    /// Mirrors [`Engine::generate_token_ids`] for prompts that embed
+    /// tokenizer control tokens (such as ChatML `<|im_start|>` /
+    /// `<|im_end|>`) which the byte-level BPE encoder cannot produce from
+    /// plain text. Greedy output is token-exact against
+    /// [`Engine::generate_token_ids`] on `self`.
+    pub fn generate_token_ids_speculative<F: FnMut(&str)>(
+        &self,
+        draft: &Engine,
+        prompt_ids: &[u32],
+        params: &GenerateParams,
+        spec: &SpecParams,
+        on_text: F,
+    ) -> Result<GenerateResult, InferError> {
+        validate_spec_request(params, spec)?;
+        if prompt_ids.is_empty() {
+            return Err(InferError::InvalidArgument(
+                "prompt tokenized to zero tokens".to_string(),
+            ));
+        }
+        self.generate_speculative_ids(draft, prompt_ids, params, spec, on_text)
+    }
+
+    fn generate_speculative_ids<F: FnMut(&str)>(
+        &self,
+        draft: &Engine,
+        prompt_ids: &[u32],
+        params: &GenerateParams,
+        spec: &SpecParams,
+        mut on_text: F,
+    ) -> Result<GenerateResult, InferError> {
+        for &token in prompt_ids {
             if draft.tokenizer().token_text(token) != self.tokenizer.token_text(token) {
                 return Err(InferError::InvalidConfig(
                     "draft and main tokenizers disagree on prompt token text".to_string(),
@@ -298,8 +337,8 @@ impl Engine {
         } = &mut *draft_runtime;
 
         let prefill_start = Instant::now();
-        let reused_main = main_prefix.begin_sequence(&prompt_ids, needed_len)?;
-        let reused_draft = match draft_prefix.begin_sequence(&prompt_ids, needed_len) {
+        let reused_main = main_prefix.begin_sequence(prompt_ids, needed_len)?;
+        let reused_draft = match draft_prefix.begin_sequence(prompt_ids, needed_len) {
             Ok(reused) => reused,
             Err(error) => {
                 main_prefix.release_active();
@@ -313,7 +352,7 @@ impl Engine {
                 main_arena,
                 main_prefix,
                 main_scratch,
-                &prompt_ids,
+                prompt_ids,
                 reused_main,
             )?;
             crate::prefill_sequence(
@@ -322,7 +361,7 @@ impl Engine {
                 draft_arena,
                 draft_prefix,
                 draft_scratch,
-                &prompt_ids,
+                prompt_ids,
                 reused_draft,
             )?;
             Ok(())
@@ -377,10 +416,16 @@ impl Engine {
             final_k: spec.draft_k,
             ..SpecStats::default()
         };
-        let mut all_tokens = prompt_ids.clone();
+        let mut all_tokens: Vec<u32> = Vec::new();
         all_tokens
-            .try_reserve(params.max_tokens.saturating_add(spec.draft_k))
+            .try_reserve(
+                prompt_ids
+                    .len()
+                    .saturating_add(params.max_tokens)
+                    .saturating_add(spec.draft_k),
+            )
             .map_err(|_| InferError::InvalidConfig("cannot allocate token sequence".to_string()))?;
+        all_tokens.extend_from_slice(prompt_ids);
         let mut generated = Vec::new();
         generated.try_reserve(params.max_tokens).map_err(|_| {
             InferError::InvalidConfig("cannot allocate generated tokens".to_string())
@@ -735,12 +780,12 @@ impl Engine {
             draft_prefix.release_active();
             return Err(error);
         }
-        if let Err(error) = main_prefix.cache_prompt(&prompt_ids) {
+        if let Err(error) = main_prefix.cache_prompt(prompt_ids) {
             main_prefix.release_active();
             draft_prefix.release_active();
             return Err(error);
         }
-        if let Err(error) = draft_prefix.cache_prompt(&prompt_ids) {
+        if let Err(error) = draft_prefix.cache_prompt(prompt_ids) {
             main_prefix.release_active();
             draft_prefix.release_active();
             return Err(error);
@@ -830,7 +875,7 @@ mod tests {
             kv_quant: KvQuant::F32,
             ..EngineOptions::default()
         };
-        let main = Engine::open_with_options(REAL_MODEL, options).expect("open main");
+        let main = Engine::open_with_options(REAL_MODEL, options.clone()).expect("open main");
         let draft = Engine::open_with_options(REAL_MODEL, options).expect("open draft");
         Some((main, draft))
     }
@@ -884,7 +929,7 @@ mod tests {
             kv_quant: KvQuant::F32,
             ..EngineOptions::default()
         };
-        let main = Engine::open_with_options(REAL_MODEL, options).expect("open main");
+        let main = Engine::open_with_options(REAL_MODEL, options.clone()).expect("open main");
         let draft = Engine::open_with_options(REAL_MODEL, options).expect("open draft");
         let prefix = "You are a deterministic engineering assistant. Follow these rules.\n";
         main.pin_prefix(prefix).expect("pin main prefix");
@@ -926,7 +971,7 @@ mod tests {
             kv_quant: KvQuant::F32,
             ..EngineOptions::default()
         };
-        let batched = Engine::open_with_options(REAL_MODEL, options).expect("open batched");
+        let batched = Engine::open_with_options(REAL_MODEL, options.clone()).expect("open batched");
         let solo = Engine::open_with_options(REAL_MODEL, options).expect("open solo");
         let prompt = "The capital of France is";
         let prompt_ids = batched.tokenize(prompt).expect("tokenize");

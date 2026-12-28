@@ -1515,6 +1515,7 @@ impl Pipelines {
         layout: &PipelineLayoutGuard,
         batch_layout: &PipelineLayoutGuard,
         fused_layout: &PipelineLayoutGuard,
+        q8_0_split: bool,
     ) -> Result<(ShaderModules, Pipelines), InferError> {
         let q8_0 =
             ShaderModuleGuard::create(device, include_bytes!("../../shaders/q8_0_matvec.spv"))?;
@@ -1570,17 +1571,33 @@ impl Pipelines {
                 &[(0, tok), (2, full)],
             )?);
         }
+        let q8_0_split_spec = u32::from(q8_0_split);
         let pipelines = Pipelines {
-            q8_0: PipelineGuard::create(device, layout.raw, q8_0.raw)?,
+            q8_0: PipelineGuard::create_specialized(
+                device,
+                layout.raw,
+                q8_0.raw,
+                &[(0, q8_0_split_spec)],
+            )?,
             q4_k: PipelineGuard::create(device, layout.raw, q4_k.raw)?,
             q6_k: PipelineGuard::create(device, layout.raw, q6_k.raw)?,
             q8_0_matmul: PipelineGuard::create(device, layout.raw, q8_0_matmul.raw)?,
             q4_k_matmul_tok,
             q6_k_matmul_tok,
             ffn_q4_k: PipelineGuard::create(device, layout.raw, q4_k_ffn_mod.raw)?,
-            ffn_q8_0: PipelineGuard::create(device, layout.raw, q8_0_ffn_mod.raw)?,
+            ffn_q8_0: PipelineGuard::create_specialized(
+                device,
+                layout.raw,
+                q8_0_ffn_mod.raw,
+                &[(0, q8_0_split_spec)],
+            )?,
             qkv_q4_k: PipelineGuard::create(device, fused_layout.raw, q4_k_qkv_mod.raw)?,
-            qkv_q8_0: PipelineGuard::create(device, fused_layout.raw, q8_0_qkv_mod.raw)?,
+            qkv_q8_0: PipelineGuard::create_specialized(
+                device,
+                fused_layout.raw,
+                q8_0_qkv_mod.raw,
+                &[(0, q8_0_split_spec)],
+            )?,
             qkv_q4_k_q6_v: PipelineGuard::create_specialized(
                 device,
                 fused_layout.raw,
@@ -1903,6 +1920,8 @@ pub struct GpuBackend {
     /// Whether the single-token command buffer template is currently recorded
     /// in `ctx.command_buffer` (invalidated by batched forwards).
     prefix_template_valid: bool,
+    /// Whether the device uses the two-warp-per-row Q8_0 kernels (AMD RDNA2).
+    q8_0_split: bool,
 }
 
 fn f32_bytes(values: &[f32]) -> &[u8] {
@@ -2116,13 +2135,22 @@ fn grid_for_rows(rows: usize, local: usize, what: &str) -> Result<(u32, u32, u32
 fn grid_for_matvec(
     kind: MatvecKind,
     rows: usize,
+    split_q8_0: bool,
     what: &str,
 ) -> Result<(u32, u32, u32), InferError> {
-    // Q8_0 matvec computes 8 rows per 256-thread workgroup (one warp per row).
-    // Q4_K and Q6_K split each row's super-block chain across two warps (4
-    // rows per workgroup), doubling the active warp count and cutting SM wave
-    // quantization on the narrow weight matrices.
-    let rows_per_wg = if kind == MatvecKind::Q8_0 { 8 } else { 4 };
+    // Q4_K/Q6_K always split each row across two 32-lane warps (4 rows per
+    // 256-thread workgroup). Q8_0 uses the same split on AMD RDNA2 and keeps
+    // the one-warp-per-row (8 rows per workgroup) mapping on NVIDIA.
+    let rows_per_wg = match kind {
+        MatvecKind::Q8_0 => {
+            if split_q8_0 {
+                4
+            } else {
+                8
+            }
+        }
+        _ => 4,
+    };
     let workgroups = rows.div_ceil(rows_per_wg).max(1);
     let total =
         u64::try_from(workgroups).map_err(|_| InferError::Overflow("Vulkan dispatch rows"))?;
@@ -2337,11 +2365,13 @@ impl GpuBackend {
         let batch_pipeline_layout = PipelineLayoutGuard::create(&ctx.device, batch_set_layout.raw)?;
         let fused_set_layout = DescriptorSetLayoutGuard::create_fused(&ctx.device)?;
         let fused_pipeline_layout = PipelineLayoutGuard::create(&ctx.device, fused_set_layout.raw)?;
+        let split_q8_0 = ctx.info.vendor_id == 0x1002;
         let (modules, pipelines) = Pipelines::create(
             &ctx.device,
             &pipeline_layout,
             &batch_pipeline_layout,
             &fused_pipeline_layout,
+            split_q8_0,
         )?;
 
         // Persistent activation buffers.
@@ -3104,6 +3134,7 @@ impl GpuBackend {
             budget_bytes: device_budget,
             last_barriers: 0,
             prefix_template_valid: false,
+            q8_0_split: split_q8_0,
         })
     }
 
@@ -3270,10 +3301,10 @@ impl GpuBackend {
                 if let Some(kind) = layer.fused_qkv {
                     let pipeline = self.pipelines.qkv(kind);
                     let bias_flags = q_bias | (k_bias << 1) | (v_bias << 2);
-                    // The Q4_K fused shader runs 4 warps per workgroup; the
-                    // Q8_0 fused shader still runs 8 warps (one pair per warp).
+                    // Every fused QKV shader runs 4 warps per workgroup; the
+                    // Q8_0 shader splits each RoPE row pair across two warps.
                     let pairs_per_wg = match kind {
-                        FusedQkvKind::Uniform(MatvecKind::Q8_0) => 8,
+                        FusedQkvKind::Uniform(MatvecKind::Q8_0) if !self.q8_0_split => 8,
                         _ => 4,
                     };
                     record_dispatch(
@@ -3312,7 +3343,7 @@ impl GpuBackend {
                         &self.pipeline_layout,
                         sets.q,
                         &[n_embd, n_embd, q_bias, 0],
-                        grid_for_matvec(layer.attn_q_kind, cfg.n_embd, "attn_q")?,
+                        grid_for_matvec(layer.attn_q_kind, cfg.n_embd, self.q8_0_split, "attn_q")?,
                         false,
                     )?;
                     record_dispatch(
@@ -3321,7 +3352,7 @@ impl GpuBackend {
                         &self.pipeline_layout,
                         sets.k,
                         &[kv_dim, n_embd, k_bias, 0],
-                        grid_for_matvec(layer.attn_k_kind, cfg.kv_dim, "attn_k")?,
+                        grid_for_matvec(layer.attn_k_kind, cfg.kv_dim, self.q8_0_split, "attn_k")?,
                         false,
                     )?;
                     record_dispatch(
@@ -3330,7 +3361,7 @@ impl GpuBackend {
                         &self.pipeline_layout,
                         sets.v,
                         &[kv_dim, n_embd, v_bias, 0],
-                        grid_for_matvec(layer.attn_v_kind, cfg.kv_dim, "attn_v")?,
+                        grid_for_matvec(layer.attn_v_kind, cfg.kv_dim, self.q8_0_split, "attn_v")?,
                         true,
                     )?;
                     // 3. RoPE + KV cache store + staging mirror.
@@ -3372,7 +3403,12 @@ impl GpuBackend {
                     &self.pipeline_layout,
                     sets.o,
                     &[n_embd, n_embd, 2, 0],
-                    grid_for_matvec(layer.attn_o_kind, cfg.n_embd, "attn_output")?,
+                    grid_for_matvec(
+                        layer.attn_o_kind,
+                        cfg.n_embd,
+                        self.q8_0_split,
+                        "attn_output",
+                    )?,
                     true,
                 )?;
                 if let Some(kind) = layer.fused_ffn {
@@ -3380,8 +3416,13 @@ impl GpuBackend {
                         InferError::Vulkan("Vulkan: missing fused FFN pipeline".to_string())
                     })?;
                     // Q4_K computes 4 output rows per 128-thread workgroup;
-                    // Q8_0 still computes 8 rows per 256-thread workgroup.
-                    let rows_per_wg = if kind == MatvecKind::Q8_0 { 8 } else { 4 };
+                    // Q8_0 splits each row pair across two warps (4 rows per
+                    // 256-thread workgroup).
+                    let rows_per_wg = if kind == MatvecKind::Q8_0 && !self.q8_0_split {
+                        8
+                    } else {
+                        4
+                    };
                     record_dispatch(
                         &self.ctx,
                         pipeline,
@@ -3409,7 +3450,12 @@ impl GpuBackend {
                         &self.pipeline_layout,
                         sets.gate,
                         &[n_ff, n_embd, 0, 0],
-                        grid_for_matvec(layer.ffn_gate_kind, cfg.n_ff, "ffn_gate")?,
+                        grid_for_matvec(
+                            layer.ffn_gate_kind,
+                            cfg.n_ff,
+                            self.q8_0_split,
+                            "ffn_gate",
+                        )?,
                         false,
                     )?;
                     record_dispatch(
@@ -3418,7 +3464,7 @@ impl GpuBackend {
                         &self.pipeline_layout,
                         sets.up,
                         &[n_ff, n_embd, 0, 0],
-                        grid_for_matvec(layer.ffn_up_kind, cfg.n_ff, "ffn_up")?,
+                        grid_for_matvec(layer.ffn_up_kind, cfg.n_ff, self.q8_0_split, "ffn_up")?,
                         true,
                     )?;
                     // 8. SwiGLU.
@@ -3439,7 +3485,7 @@ impl GpuBackend {
                     &self.pipeline_layout,
                     sets.down,
                     &[n_embd, n_ff, 2, 0],
-                    grid_for_matvec(layer.ffn_down_kind, cfg.n_embd, "ffn_down")?,
+                    grid_for_matvec(layer.ffn_down_kind, cfg.n_embd, self.q8_0_split, "ffn_down")?,
                     true,
                 )?;
             }
@@ -3462,7 +3508,7 @@ impl GpuBackend {
                     &self.pipeline_layout,
                     output.sets.matvec,
                     &[vocab, n_embd, 0, 0],
-                    grid_for_matvec(output.kind, cfg.vocab_size, "output")?,
+                    grid_for_matvec(output.kind, cfg.vocab_size, self.q8_0_split, "output")?,
                     true,
                 )?;
             }
@@ -4125,7 +4171,7 @@ mod tests {
             &pipeline_layout,
             set,
             &[rows as u32, cols as u32, flags, 0],
-            grid_for_matvec(kind, rows, "test matvec")?,
+            grid_for_matvec(kind, rows, true, "test matvec")?,
             true,
         )?;
         ctx.pipeline_barrier_host()?;

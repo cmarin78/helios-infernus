@@ -1,7 +1,10 @@
 // Fused RMSNorm + Q/K/V projections + NeoX RoPE + KV cache/staging store for
-// one token (Q8_0 q/k/v weights). Same structure and bit-exact arithmetic as
-// `q4_k_qkv.comp`, using the Q8_0 `q8_0_matvec` lane mapping (36-byte blocks:
-// f32 scale + 32 quants, four 32-element blocks per warp iteration).
+// one token (Q8_0 q/k/v weights), using the Q8_0 `q8_0_matvec` lane mapping
+// (36-byte blocks: f32 scale + 32 quants, four 32-element blocks per warp
+// iteration). Each RoPE row pair is split across two warps so one 256-thread
+// workgroup computes 4 row pairs (higher wave occupancy on RDNA2).
+// Specialization constant `SPLIT` (id 0) defaults to 1; NVIDIA specializes it
+// to 0 to keep the original one-pair-per-warp (8 pairs) mapping.
 //
 // Bindings:
 //   0 q weights, 1 k weights, 2 v weights, 3 x, 4 gamma, 5 q_out,
@@ -15,6 +18,7 @@
 #version 450
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPLIT = 1u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
 layout(std430, binding = 1) readonly buffer KWeights { uint words_k[]; };
@@ -44,6 +48,7 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[512];
+shared float combine[16];
 
 vec4 decode_q8(uint qw, float d) {
     return vec4(
@@ -83,7 +88,11 @@ void main() {
     uint page_here = params[0];
     uint total_q = p.n_embd >> 1;
     uint total_kv = p.kv_dim >> 1;
-    uint wpair = gl_WorkGroupID.x * 8u + warp;
+    uint split = SPLIT != 0u ? 1u : 0u;
+    uint warp_part = split != 0u ? (warp & 1u) : 0u;
+    uint wpair = split != 0u
+        ? (gl_WorkGroupID.x * 4u + (warp >> 1u))
+        : (gl_WorkGroupID.x * 8u + warp);
     bool is_q = wpair < total_q;
     bool is_k = !is_q && wpair < total_q + total_kv;
     bool is_active = wpair < total_q + p.kv_dim;
@@ -102,8 +111,10 @@ void main() {
         uint row_stride = blocks * 9u;
         uint rb_a = row_a * row_stride;
         uint rb_b = row_b * row_stride;
+        uint b_start = sub + warp_part * 4u;
+        uint b_step = split != 0u ? 8u : 4u;
         if (is_q) {
-            for (uint b = sub; b < blocks; b += 4u) {
+            for (uint b = b_start; b < blocks; b += b_step) {
                 uint xidx = b * 8u + w;
                 vec4 xraw = x4[xidx];
                 vec4 xnorm = (xraw * inv) * gamma4[xidx];
@@ -113,7 +124,7 @@ void main() {
                 acc_b += dot(decode_q8(words_q[bb + 1u + w], uintBitsToFloat(words_q[bb])), xnorm);
             }
         } else if (is_k) {
-            for (uint b = sub; b < blocks; b += 4u) {
+            for (uint b = b_start; b < blocks; b += b_step) {
                 uint xidx = b * 8u + w;
                 vec4 xraw = x4[xidx];
                 vec4 xnorm = (xraw * inv) * gamma4[xidx];
@@ -123,7 +134,7 @@ void main() {
                 acc_b += dot(decode_q8(words_k[bb + 1u + w], uintBitsToFloat(words_k[bb])), xnorm);
             }
         } else {
-            for (uint b = sub; b < blocks; b += 4u) {
+            for (uint b = b_start; b < blocks; b += b_step) {
                 uint xidx = b * 8u + w;
                 vec4 xraw = x4[xidx];
                 vec4 xnorm = (xraw * inv) * gamma4[xidx];
@@ -144,9 +155,20 @@ void main() {
         }
         barrier();
     }
-    if (is_active && lane == 0u) {
-        float va = partial[lid];
-        float vb = partial[256u + lid];
+    if (split != 0u) {
+        if (lane == 0u) {
+            combine[warp * 2u] = partial[lid];
+            combine[warp * 2u + 1u] = partial[256u + lid];
+        }
+        barrier();
+    }
+    if (is_active && lane == 0u && warp_part == 0u) {
+        float va = split != 0u
+            ? combine[warp * 2u] + combine[(warp + 1u) * 2u]
+            : partial[lid];
+        float vb = split != 0u
+            ? combine[warp * 2u + 1u] + combine[(warp + 1u) * 2u + 1u]
+            : partial[256u + lid];
         if (is_q) {
             if ((p.bias_flags & 1u) != 0u) {
                 va += bias_q[row_a];

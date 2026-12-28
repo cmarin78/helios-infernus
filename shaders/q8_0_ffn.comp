@@ -1,7 +1,10 @@
 // Fused RMSNorm + SwiGLU FFN for one token (Q8_0 gate/up weights).
-// Same structure and bit-exact arithmetic as `q4_k_ffn.comp`: one workgroup of
-// 256 threads computes inv_rms once, then each of the 8 warps computes one
-// gate row and the matching up row using the `q8_0_matvec` lane mapping.
+// One workgroup of 256 threads computes inv_rms once, then each row pair
+// (gate row + matching up row) is split across two warps using the
+// `q8_0_matvec` lane mapping, so one workgroup computes 4 output rows. The
+// two warp partials are combined before the SwiGLU expression. Specialization
+// constant `SPLIT` (id 0) defaults to 1; NVIDIA specializes it to 0 to keep
+// the original 8-row mapping.
 //
 // Bindings:
 //   0 gate weights (36-byte blocks: f32 scale + 32 quants), 1 x, 2 out,
@@ -14,6 +17,7 @@
 #version 450
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPLIT = 1u;
 
 layout(std430, binding = 0) readonly buffer GateWeights { uint words_g[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
@@ -29,6 +33,7 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[512];
+shared float combine[16];
 
 vec4 decode_q8(uint qw, float d) {
     return vec4(
@@ -65,7 +70,11 @@ void main() {
     float inv = 1.0 / sqrt(total / float(p.cols) + p.eps);
     barrier();
 
-    uint row = gl_WorkGroupID.x * 8u + warp;
+    uint split = SPLIT != 0u ? 1u : 0u;
+    uint warp_part = split != 0u ? (warp & 1u) : 0u;
+    uint row = split != 0u
+        ? (gl_WorkGroupID.x * 4u + (warp >> 1u))
+        : (gl_WorkGroupID.x * 8u + warp);
     bool keep = row < p.rows;
     float acc_g = 0.0;
     float acc_u = 0.0;
@@ -74,7 +83,9 @@ void main() {
     uint w = lane & 7u;
     uint row_stride = blocks * 9u;
     uint row_base = row * row_stride;
-    for (uint b = sub; b < blocks; b += 4u) {
+    uint b_start = sub + warp_part * 4u;
+    uint b_step = split != 0u ? 8u : 4u;
+    for (uint b = b_start; b < blocks; b += b_step) {
         uint xidx = b * 8u + w;
         vec4 xraw = x4[xidx];
         vec4 xnorm = (xraw * inv) * gamma4[xidx];
@@ -94,9 +105,20 @@ void main() {
         }
         barrier();
     }
-    if (lane == 0u && keep) {
-        float gv = partial[lid * 2u];
-        float uv = partial[lid * 2u + 1u];
+    if (split != 0u) {
+        if (lane == 0u) {
+            combine[warp * 2u] = partial[lid * 2u];
+            combine[warp * 2u + 1u] = partial[lid * 2u + 1u];
+        }
+        barrier();
+    }
+    if (lane == 0u && warp_part == 0u && keep) {
+        float gv = split != 0u
+            ? combine[warp * 2u] + combine[(warp + 1u) * 2u]
+            : partial[lid * 2u];
+        float uv = split != 0u
+            ? combine[warp * 2u + 1u] + combine[(warp + 1u) * 2u + 1u]
+            : partial[lid * 2u + 1u];
         float silu = gv / (1.0 + exp(-gv));
         outv[row] = silu * uv;
     }

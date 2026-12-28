@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/banner.svg" alt="Helios Infer — 976 KiB Pure-Helios LLM Engine" width="100%" />
+  <img src="assets/banner.svg" alt="Helios Infernus — 976 KiB Pure-Helios LLM Engine" width="100%" />
 
   <p><strong>Part of the <a href="https://github.com/cmarin78/helios-lang">Helios Ecosystem</a> · Pure Helios (<code>.hl</code>) + Vulkan SPIR-V local LLM inference.</strong></p>
 
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infer` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), and on-GPU `argmax` (`4 B` readback) — all compiled to a **single 999,760 B (`976 KiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), and on-GPU `argmax` (`4 B` readback) — all compiled to a **single 999,760 B (`976 KiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, `"The capital 
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` | `14B Q4_K_M` solo | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: |
-| **`helios-infer` (Pure Helios `.hl`)** | **`400.00 tok/s`** | **`59.26 tok/s`** | **`31.37–32.00 tok/s`** | **`999,760 B` (`976 KiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | **`59.26 tok/s`** | **`31.37–32.00 tok/s`** | **`999,760 B` (`976 KiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | `30.03 tok/s` | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | *(rejects bare `.gguf`)* | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `31.43 tok/s` | `1,627,672 B` (`1.55 MiB`) |

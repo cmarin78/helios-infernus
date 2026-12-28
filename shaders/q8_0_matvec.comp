@@ -4,14 +4,19 @@
 //   word 0      : f32 block scale (converted from the GGUF f16 scale on upload)
 //   words 1..8  : 32 signed 8-bit quants, little-endian byte order
 //
-// Thread mapping (tuned for coalesced bandwidth): one 256-invocation workgroup
-// computes 8 rows, one 32-lane warp per row. Within a warp, lanes are split
-// into 4 groups of 8 lanes; lane group `sub` (0..3) loads word `w` (0..7) of
-// blocks `sub, sub+4, ...`, so every block's 32 quants are read exactly once
-// per row as 4 coalesced 32-byte word loads and each lane accumulates one
-// 4-element vector dot with `vec4` activation loads. The 32 lane partials are
-// reduced with a shared-memory tree (no subgroup ops, Vulkan 1.0 compatible).
-// The host launches `ceil(rows / 8)` workgroups.
+// Thread mapping (tuned for coalesced bandwidth and RDNA2 wave occupancy): one
+// 256-invocation workgroup computes 4 rows with two 32-lane warps per row.
+// Within a warp, lanes are split into 4 groups of 8 lanes; lane group `sub`
+// (0..3) loads word `w` (0..7) of blocks `sub + warp_part*4, +8, ...`, so
+// adjacent warps stream consecutive 4-block groups and every block's 32
+// quants are read exactly once per row as coalesced 32-byte word loads. Each
+// lane accumulates one 4-element vector dot with `vec4` activation loads. The
+// 32 lane partials are reduced with a shared-memory tree (no subgroup ops,
+// Vulkan 1.0 compatible) and the two warp partials are combined per row.
+// The host launches `ceil(rows / 4)` workgroups. Specialization constant
+// `SPLIT` (id 0) defaults to 1; NVIDIA pipelines specialize it to 0, keeping
+// the original one-warp-per-row mapping (`ceil(rows / 8)` workgroups) so the
+// split path is used only on AMD RDNA2 without regressing NVIDIA.
 //
 // Bindings:
 //   0 weights  (u32 words)
@@ -28,6 +33,7 @@
 #version 450
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint SPLIT = 1u;
 
 layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
 layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
@@ -43,19 +49,25 @@ layout(push_constant) uniform Params {
 } p;
 
 shared float partial[256];
+shared float combine[8];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u
-        + (lid >> 5u);
     uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint sub = lane >> 3u;
+    uint w = lane & 7u;
+    uint blocks = p.cols >> 5u;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint split = SPLIT != 0u ? 1u : 0u;
+    uint warp_part = split != 0u ? (warp & 1u) : 0u;
+    uint row = split != 0u ? (wg * 4u + (warp >> 1u)) : (wg * 8u + warp);
     float acc = 0.0;
     if (row < p.rows) {
-        uint blocks = p.cols >> 5u;
         uint row_base = row * blocks * 9u;
-        uint sub = lane >> 3u;
-        uint w = lane & 7u;
-        for (uint b = sub; b < blocks; b += 4u) {
+        uint b_start = sub + warp_part * 4u;
+        uint b_step = split != 0u ? 8u : 4u;
+        for (uint b = b_start; b < blocks; b += b_step) {
             uint base = row_base + b * 9u;
             float d = uintBitsToFloat(words[base]);
             uint qw = words[base + 1u + w];
@@ -89,8 +101,16 @@ void main() {
     if (lane < 1u) {
         partial[lid] += partial[lid + 1u];
     }
-    if (lane == 0u && row < p.rows) {
-        float out_acc = partial[lid];
+    if (split != 0u) {
+        if (lane == 0u) {
+            combine[warp] = partial[lid];
+        }
+        barrier();
+    }
+    if (lane == 0u && warp_part == 0u && row < p.rows) {
+        float out_acc = split != 0u
+            ? combine[warp] + combine[warp + 1u]
+            : partial[lid];
         if ((p.flags & 1u) != 0u) {
             out_acc += bias[row];
         }

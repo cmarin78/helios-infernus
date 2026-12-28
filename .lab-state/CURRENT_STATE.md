@@ -21,7 +21,7 @@
 | **Phase 5** — Vulkan Batched + Tuning | `feat/phase5-vulkan-batched-tuning` | `../helios-infer-phase5` | [`specs/PHASE_5_VULKAN_BATCHED_TUNING.md`](../specs/PHASE_5_VULKAN_BATCHED_TUNING.md) | [`prompts/PHASE_5_DEEPSEEK.md`](../prompts/PHASE_5_DEEPSEEK.md) | `DONE` (merged `a4e53dd`) |
 | **Phase 6** — Solo Bandwidth + `1.58-bit` | `feat/phase6-bandwidth-ternary` | `../helios-infer-phase6` | [`specs/PHASE_6_BANDWIDTH_AND_TERNARY.md`](../specs/PHASE_6_BANDWIDTH_AND_TERNARY.md) | [`prompts/PHASE_6_DEEPSEEK.md`](../prompts/PHASE_6_DEEPSEEK.md) | `DONE` (merged `a35ba3c`) |
 | **Phase 7** — Fusion + Barrier Elimination | `feat/phase7-fusion-barriers` | `../helios-infer-phase7` | [`specs/PHASE_7_FUSION_BARRIERS.md`](../specs/PHASE_7_FUSION_BARRIERS.md) | [`prompts/PHASE_7_DEEPSEEK.md`](../prompts/PHASE_7_DEEPSEEK.md) | `DONE` (merged `381336d`) |
-| **Phase 8** — Batch Fusion + Solo `>30` + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `BLOCKED_REGRESSION` (hold merge — revert batch fusion, keep solo wins) |
+| **Phase 8** — Solo `uvec4`/128t/2D + Coherence | `feat/phase8-batch-fusion-coherence` | `../helios-infer-phase8` | [`specs/PHASE_8_BATCH_FUSION_COHERENCE.md`](../specs/PHASE_8_BATCH_FUSION_COHERENCE.md) | [`prompts/PHASE_8_DEEPSEEK.md`](../prompts/PHASE_8_DEEPSEEK.md) | `DONE` (r2 merged `6f4c9c7`) |
 
 ## Verified Phase 0 Baseline (`566ed31`)
 
@@ -133,6 +133,19 @@
   - `7B` spec `k=6` `P2` `109.34 → 98.82` (dropped below `100+`).
   - Binary grew `1.19 → 1.35 MiB` for slower batch code.
 
+## Verified Phase 8 r2 Wins (`6f4c9c7`) — Every Metric New Record, Zero Regressions
+
+- **Stripped binary:** **`1,252,120 B`** (`1.19 MiB`, only `+1,920 B` over Phase 7), `0` Cargo deps, `ldd` only `libc`/`libm`/`libgcc_s`.
+- **Gates:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --release` (`82 passed, 0 failed`), `spirv-val --target-env vulkan1.0` `ALL 15 SPV PASS`.
+- **Kept:** `uvec4` Q4_K meta loads, 128-thread `q4_k_qkv`/`q4_k_ffn`, 2D `matvec` grids, and fixed `8`-warp grid for Q8_0 fused draft path. **Dropped:** regressed `q4_k_ffn_batch`/`q4_k_qkv_batch` shaders.
+- **All-time records (RTX 4060 Ti, `temp=0`, 64 tok, exact SHA-256 greedy parity incl. 128-tok `P3`):**
+  - `14B Q4_K_M` solo: **`29.83 / 29.78 tok/s`** (`mean 29.81` — **`99.3%` of `llama.cpp` CUDA `30.03`!**)
+  - `14B Q4_K_M` prefill: **`43.11 ms` (P1)** / **`76.12 ms` (P2)** (vs CUDA `41.84 / 56.98 ms`)
+  - `14B Q4_K_M` spec `k=4`: **`64.59 tok/s` (P1)** / **`67.14 tok/s` (P2, mean `67.33` — `+123.1%` vs CUDA!)**
+  - `7B Q4_K_M` spec `k=4` P2: **`102.79 tok/s` (mean `103.22`)**
+  - `7B Q4_K_M` spec `k=6` P2: **`110.95 tok/s` (mean `111.16` — all-time record!)**
+- **Draft study:** `qwen2.5-0.5b-instruct-q8_0.gguf` beat `1.5b-coder` (`58.93` vs `37.76 tok/s`, `gamma 0.70` vs `0.57`).
+
 ## Next Single Action
 
-Run **Phase 8 r2** inside `/home/cmarin78/Documents/Projects/pi/helios-infer-phase8`: drop `q4_k_ffn_batch.{comp,spv}`, `q4_k_qkv_batch.{comp,spv}` and their dispatch wiring from `src/vulkan/kernels.rs`; keep only the winning solo `uvec4` meta + 128-thread `q4_k_qkv`/`q4_k_ffn` + 2D `matvec` grid; re-verify zero regression on `14B` prefill/spec and `7B` spec (`109+`), then merge.
+Engine is rock-solid (`1.19 MiB`, `0` C/CUDA deps, `111 tok/s` 7B, `67.3 tok/s` 14B, `29.8 tok/s` solo = `99.3%` CUDA). Ready to wire into **Phase 9: local server mode (`stdio` + OpenAI-compatible HTTP) / `nano-llm` integration for Synap & Helios**.

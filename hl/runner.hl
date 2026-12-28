@@ -6,11 +6,13 @@
 //   2. repack GGUF Q8_0 blocks (f16 scale + 32 int8 = 34 B) into the shader
 //      device layout (f32 scale + 32 int8 = 36 B), de-interleave Q4_K blocks
 //      (144 B) into the two-plane qs + meta layout (144 B/block) and word-align
-//      Q6_K blocks (210 -> 212 B), then upload every weight straight to Vulkan
+//      Q6_K blocks (210 -> 212 B) over disjoint block ranges with
+//      std::parallel::for_range, then upload every weight straight to Vulkan
 //      VRAM with std::gpu::buffer_upload_bytes;
 //   3. load the repository's real SPIR-V shaders with
 //      std::gpu::shader_load_spirv_ext (NVIDIA SPLIT=0 specialization, plus
 //      the Q4_K fused QKV V_Q6 specialization for mixed Q4_K/Q6_K layers);
+//      the fused QKV kernel binds its 18 storage buffers directly;
 //   4. pre-record a single replayable decoder forward command buffer with
 //      cmd_begin/cmd_dispatch/cmd_barrier over one persistent params buffer
 //      and persistent x/cos/sin buffers, refresh those inputs in place with
@@ -44,8 +46,6 @@ struct State {
     token_embd_row_bytes: Integer,
     emb_kind: Integer,
     out_kind: Integer,
-    do_layers: Boolean,
-    do_output: Boolean,
     sh_matvec: Integer,
     sh_qkv: Integer,
     sh_ffn: Integer,
@@ -79,10 +79,9 @@ struct State {
     kv_staging: Integer,
     pages: Integer,
     out_norm: Integer,
-    out_slices: List<Integer>,
-    out_slice_rows: List<Integer>,
-    out_slice_logits: List<Integer>,
-    out_slice_argmax: List<Integer>,
+    out_w: Integer,
+    out_logits: Integer,
+    out_argmax: Integer,
     q_w: List<Integer>,
     k_w: List<Integer>,
     v_w: List<Integer>,
@@ -179,116 +178,89 @@ fn check_f32(gtype: Integer, cols: Integer, rows: Integer, want_elems: Integer, 
     return Ok(true);
 }
 
-fn repack_q8(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
-    // Copy the 32 quant bytes of every 34-byte GGUF block into the 36-byte
-    // device block with one native strided repack; gather the 2-byte f16
-    // scales contiguously with a second native repack so the conversion loop
-    // converts two scales per u32 read. The IEEE-754 binary16 -> binary32
-    // conversion is inlined (bit-exact for every finite value, inf and
-    // canonical quiet NaN, matching read_f16 + write_f32 without per-block
-    // rule calls).
-    std::bytes::repack_strided(dst, 4, src, src_off + 2, blocks, 34, 36, 32)?;
-    let scales = std::bytes::new(blocks * 2 + 2, 0)?;
-    std::bytes::repack_strided(scales, 0, src, src_off, blocks, 34, 2, 2)?;
-    let pairs = blocks / 2;
-    let p = 0;
-    let d = 0;
-    while p < pairs {
-        let w = std::bytes::read_u32_le(scales, p * 4)?;
-
-        let h0 = w & 65535;
-        let sign0 = (h0 & 32768) * 65536;
-        let exp0 = (h0 >> 10) & 31;
-        let mant0 = h0 & 1023;
-        let bits0 = 0;
-        if exp0 == 0 {
-            if mant0 == 0 {
-                bits0 = sign0;
-            } else {
-                let m0 = mant0;
-                let k0 = 0;
-                while (m0 & 1024) == 0 {
-                    m0 = m0 * 2;
-                    k0 = k0 + 1;
-                }
-                bits0 = sign0 + (113 - k0) * 8388608 + (m0 & 1023) * 8192;
-            }
-        } else if exp0 == 31 {
-            if mant0 == 0 {
-                bits0 = sign0 + 2139095040;
-            } else {
-                bits0 = sign0 + 2143289344;
-            }
+// Convert IEEE-754 binary16 bits to binary32 bits (bit-exact for every
+// finite value, inf and canonical quiet NaN).
+fn f16_to_f32_bits(h: Integer) -> Integer {
+    let sign = (h & 32768) * 65536;
+    let exp = (h >> 10) & 31;
+    let mant = h & 1023;
+    let bits = 0;
+    if exp == 0 {
+        if mant == 0 {
+            bits = sign;
         } else {
-            bits0 = sign0 + (exp0 + 112) * 8388608 + mant0 * 8192;
+            let m = mant;
+            let k = 0;
+            while (m & 1024) == 0 {
+                m = m * 2;
+                k = k + 1;
+            }
+            bits = sign + (113 - k) * 8388608 + (m & 1023) * 8192;
         }
-        std::bytes::write_u32_le(dst, d, bits0)?;
-
-        let h1 = (w >> 16) & 65535;
-        let sign1 = (h1 & 32768) * 65536;
-        let exp1 = (h1 >> 10) & 31;
-        let mant1 = h1 & 1023;
-        let bits1 = 0;
-        if exp1 == 0 {
-            if mant1 == 0 {
-                bits1 = sign1;
-            } else {
-                let m1 = mant1;
-                let k1 = 0;
-                while (m1 & 1024) == 0 {
-                    m1 = m1 * 2;
-                    k1 = k1 + 1;
-                }
-                bits1 = sign1 + (113 - k1) * 8388608 + (m1 & 1023) * 8192;
-            }
-        } else if exp1 == 31 {
-            if mant1 == 0 {
-                bits1 = sign1 + 2139095040;
-            } else {
-                bits1 = sign1 + 2143289344;
-            }
+    } else if exp == 31 {
+        if mant == 0 {
+            bits = sign + 2139095040;
         } else {
-            bits1 = sign1 + (exp1 + 112) * 8388608 + mant1 * 8192;
+            bits = sign + 2143289344;
         }
-        std::bytes::write_u32_le(dst, d + 36, bits1)?;
-
-        p = p + 1;
-        d = d + 72;
+    } else {
+        bits = sign + (exp + 112) * 8388608 + mant * 8192;
     }
-    if blocks - pairs * 2 == 1 {
-        let w = std::bytes::read_u32_le(scales, pairs * 4)?;
-        let h = w & 65535;
-        let sign = (h & 32768) * 65536;
-        let exp = (h >> 10) & 31;
-        let mant = h & 1023;
-        let bits = 0;
-        if exp == 0 {
-            if mant == 0 {
-                bits = sign;
-            } else {
-                let m = mant;
-                let k = 0;
-                while (m & 1024) == 0 {
-                    m = m * 2;
-                    k = k + 1;
-                }
-                bits = sign + (113 - k) * 8388608 + (m & 1023) * 8192;
-            }
-        } else if exp == 31 {
-            if mant == 0 {
-                bits = sign + 2139095040;
-            } else {
-                bits = sign + 2143289344;
-            }
-        } else {
-            bits = sign + (exp + 112) * 8388608 + mant * 8192;
+    return bits;
+}
+
+fn repack_answers_ok(answers: List<Real>) -> Boolean {
+    let i = 0;
+    while i < std::list::len(answers) {
+        if answers[i] != 1.0 {
+            return false;
         }
-        std::bytes::write_u32_le(dst, d, bits)?;
+        i = i + 1;
     }
-    std::bytes::free(scales)?;
+    return true;
+}
+
+// Repack a block range of GGUF Q8_0 blocks (f16 scale + 32 int8 = 34 B)
+// into the 36-byte device block (f32 scale + 32 int8). The f16 scale is
+// copied into the block's first 2 bytes, then converted in place so the
+// thread-local buffer cache stays warm on the destination handle.
+fn repack_q8_range(src: Integer, src_off: Integer, dst: Integer, first: Integer, last: Integer) -> Result<Boolean, Text> {
+    let count = last - first;
+    std::bytes::repack_strided(dst, first * 36 + 4, src, src_off + first * 34 + 2, count, 34, 36, 32)?;
+    std::bytes::repack_strided(dst, first * 36, src, src_off + first * 34, count, 34, 36, 2)?;
+    let b = first;
+    while b < last {
+        let w = std::bytes::read_u32_le(dst, b * 36)?;
+        std::bytes::write_u32_le(dst, b * 36, f16_to_f32_bits(w & 65535))?;
+        b = b + 1;
+    }
     return Ok(true);
 }
 
+fn repack_q8(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
+    let chunk = 1024;
+    let chunks = (blocks + chunk - 1) / chunk;
+    if chunks <= 1 {
+        return repack_q8_range(src, src_off, dst, 0, blocks);
+    }
+    let answers = std::parallel::for_range(0, chunks, 1, fn(c: Integer) -> Real {
+        let first = c * chunk;
+        let last = first + chunk;
+        if last > blocks {
+            last = blocks;
+        }
+        let r = repack_q8_range(src, src_off, dst, first, last);
+        let ok = match r {
+            case Ok(_v): { 1.0 }
+            case Error(_e): { 0.0 }
+        };
+        return ok;
+    });
+    if !repack_answers_ok(answers) {
+        return Error("runner: Q8_0 repack chunk failed");
+    }
+    return Ok(true);
+}
 
 fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks_per_row = cols / 32;
@@ -301,20 +273,19 @@ fn upload_q8_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer)
     return Ok(handle);
 }
 
-// De-interleave GGUF Q4_K super-blocks (144 B: f16 d, f16 dmin, 12 packed
-// scale bytes, 128 qs bytes) into the shader's two-plane device layout:
-// `blocks * 128` qs bytes followed by `blocks * 16` meta bytes
-// (`[d/dmin 4][four 24-bit groups]`). The scale groups are transformed in
-// place after two native strided repacks so the whole matrix costs two
-// repack_strided passes plus 3 u32 reads/writes per block.
-fn repack_q4_k(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
-    std::bytes::repack_strided(dst, 0, src, src_off + 16, blocks, 144, 128, 128)?;
-    let meta_base = blocks * 128;
-    std::bytes::repack_strided(dst, meta_base, src, src_off, blocks, 144, 16, 4)?;
-    std::bytes::repack_strided(dst, meta_base + 4, src, src_off + 4, blocks, 144, 16, 12)?;
-    let i = 0;
-    let off = meta_base + 4;
-    while i < blocks {
+// De-interleave a block range of GGUF Q4_K super-blocks (144 B: f16 d,
+// f16 dmin, 12 packed scale bytes, 128 qs bytes) into the shader's
+// two-plane device layout: `blocks * 128` qs bytes followed by
+// `blocks * 16` meta bytes (`[d/dmin 4][four 24-bit groups]`).
+fn repack_q4_k_range(src: Integer, src_off: Integer, dst: Integer, meta_base: Integer, first: Integer, last: Integer) -> Result<Boolean, Text> {
+    let count = last - first;
+    let meta_off = meta_base + first * 16;
+    std::bytes::repack_strided(dst, first * 128, src, src_off + first * 144 + 16, count, 144, 128, 128)?;
+    std::bytes::repack_strided(dst, meta_off, src, src_off + first * 144, count, 144, 16, 4)?;
+    std::bytes::repack_strided(dst, meta_off + 4, src, src_off + first * 144 + 4, count, 144, 16, 12)?;
+    let i = first;
+    let off = meta_off + 4;
+    while i < last {
         let w0 = std::bytes::read_u32_le(dst, off)?;
         let w1 = std::bytes::read_u32_le(dst, off + 4)?;
         let w2 = std::bytes::read_u32_le(dst, off + 8)?;
@@ -370,6 +341,32 @@ fn repack_q4_k(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) ->
     return Ok(true);
 }
 
+fn repack_q4_k(src: Integer, src_off: Integer, dst: Integer, blocks: Integer) -> Result<Boolean, Text> {
+    let meta_base = blocks * 128;
+    let chunk = 1024;
+    let chunks = (blocks + chunk - 1) / chunk;
+    if chunks <= 1 {
+        return repack_q4_k_range(src, src_off, dst, meta_base, 0, blocks);
+    }
+    let answers = std::parallel::for_range(0, chunks, 1, fn(c: Integer) -> Real {
+        let first = c * chunk;
+        let last = first + chunk;
+        if last > blocks {
+            last = blocks;
+        }
+        let r = repack_q4_k_range(src, src_off, dst, meta_base, first, last);
+        let ok = match r {
+            case Ok(_v): { 1.0 }
+            case Error(_e): { 0.0 }
+        };
+        return ok;
+    });
+    if !repack_answers_ok(answers) {
+        return Error("runner: Q4_K repack chunk failed");
+    }
+    return Ok(true);
+}
+
 fn upload_q4_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks = (cols / 256) * rows;
     let dev_bytes = blocks * 144;
@@ -381,12 +378,39 @@ fn upload_q4_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Intege
 }
 
 // Word-align GGUF Q6_K super-blocks (210 B -> 212 B, two zero pad bytes)
-// with one native strided repack.
+// with native strided repacks over disjoint block ranges.
+fn repack_q6_k_range(src: Integer, src_off: Integer, dst: Integer, first: Integer, last: Integer) -> Result<Boolean, Text> {
+    std::bytes::repack_strided(dst, first * 212, src, src_off + first * 210, last - first, 210, 212, 210)?;
+    return Ok(true);
+}
+
 fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer) -> Result<Integer, Text> with sys, fs {
     let blocks = (cols / 256) * rows;
     let dev_bytes = blocks * 212;
     let tmp = std::bytes::new(dev_bytes, 0)?;
-    std::bytes::repack_strided(tmp, 0, mm, abs_off, blocks, 210, 212, 210)?;
+    let chunk = 1024;
+    let chunks = (blocks + chunk - 1) / chunk;
+    if chunks <= 1 {
+        repack_q6_k_range(mm, abs_off, tmp, 0, blocks)?;
+    } else {
+        let answers = std::parallel::for_range(0, chunks, 1, fn(c: Integer) -> Real {
+            let first = c * chunk;
+            let last = first + chunk;
+            if last > blocks {
+                last = blocks;
+            }
+            let r = repack_q6_k_range(mm, abs_off, tmp, first, last);
+            let ok = match r {
+                case Ok(_v): { 1.0 }
+                case Error(_e): { 0.0 }
+            };
+            return ok;
+        });
+        if !repack_answers_ok(answers) {
+            std::bytes::free(tmp)?;
+            return Error("runner: Q6_K repack chunk failed");
+        }
+    }
     let handle = std::gpu::buffer_upload_bytes(tmp, 0, dev_bytes, 0)?;
     std::bytes::free(tmp)?;
     return Ok(handle);
@@ -408,169 +432,9 @@ fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integ
     return Error(std::text::concat("unsupported matrix tensor type for: ", name));
 }
 
-// Large matrices (output.weight: 451 MiB at 7B, 615 MiB at 14B) cannot be
-// repacked through one std::bytes buffer: std::bytes::new caps a single
-// allocation at 268,435,456 bytes. Split such a matrix by rows into device
-// buffers below that cap; the output worker runs one matvec + GPU argmax per
-// slice and combines the winners on the host.
-fn upload_quant_matrix_sliced(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text) -> Result<OutputSlices, Text> with sys, fs {
-    let blocks_per_row = 0;
-    let src_block = 0;
-    let dev_block = 0;
-    if gtype == 8 {
-        blocks_per_row = cols / 32;
-        src_block = 34;
-        dev_block = 36;
-    } else if gtype == 12 {
-        blocks_per_row = cols / 256;
-        src_block = 144;
-        dev_block = 144;
-    } else if gtype == 14 {
-        blocks_per_row = cols / 256;
-        src_block = 210;
-        dev_block = 212;
-    } else {
-        return Error(std::text::concat("unsupported sliced matrix type for: ", name));
-    }
-    let src_row = blocks_per_row * src_block;
-    let dev_row = blocks_per_row * dev_block;
-    let slice_limit = 240000000;
-    let mut_rows = slice_limit / dev_row;
-    if mut_rows < 1 {
-        return Error(std::text::concat("matrix row exceeds the repack slice limit: ", name));
-    }
-    if mut_rows > rows {
-        mut_rows = rows;
-    }
-    let weights: List<Integer> = [];
-    let starts: List<Integer> = [];
-    let counts: List<Integer> = [];
-    let row = 0;
-    while row < rows {
-        let count = mut_rows;
-        if row + count > rows {
-            count = rows - row;
-        }
-        let src_off = abs_off + row * src_row;
-        let h = upload_quant_matrix(mm, src_off, cols, count, gtype, name)?;
-        std::list::push(weights, h);
-        std::list::push(starts, row);
-        std::list::push(counts, count);
-        row = row + count;
-    }
-    return Ok(record OutputSlices { weights: weights, row_starts: starts, row_counts: counts });
-}
-
 fn upload_f32_raw(mm: Integer, abs_off: Integer, size: Integer) -> Result<Integer, Text> with sys, fs {
     let handle = std::gpu::buffer_upload_bytes(mm, abs_off, size, 0)?;
     return Ok(handle);
-}
-
-fn tensor_dev_bytes(g: gguf::GgufInfo, idx: Integer) -> Integer {
-    let t = g.types[idx];
-    if t == 0 {
-        return g.byte_sizes[idx];
-    }
-    if t == 8 {
-        return (g.cols[idx] / 32) * g.rows[idx] * 36;
-    }
-    if t == 12 {
-        return (g.cols[idx] / 256) * g.rows[idx] * 144;
-    }
-    if t == 14 {
-        return (g.cols[idx] / 256) * g.rows[idx] * 212;
-    }
-    return 0;
-}
-
-fn named_dev_bytes(g: gguf::GgufInfo, name: Text) -> Result<Integer, Text> {
-    let idx = gguf::find_tensor(g.names, name);
-    if idx < 0 {
-        return Error(std::text::concat("missing tensor: ", name));
-    }
-    return Ok(tensor_dev_bytes(g, idx));
-}
-
-fn layer_dev_bytes(g: gguf::GgufInfo, layer: Integer) -> Result<Integer, Text> {
-    let prefix = std::text::concat("blk.", std::text::from_int(layer));
-    let total = 0;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_q.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_k.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_v.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_output.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_gate.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_up.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_down.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_norm.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".ffn_norm.weight"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_q.bias"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_k.bias"))?;
-    total = total + named_dev_bytes(g, std::text::concat(prefix, ".attn_v.bias"))?;
-    return Ok(total);
-}
-
-fn estimate_single_bytes(g: gguf::GgufInfo, capacity: Integer) -> Result<Integer, Text> {
-    let total = 0;
-    let layer = 0;
-    while layer < g.n_layer {
-        total = total + layer_dev_bytes(g, layer)?;
-        layer = layer + 1;
-    }
-    total = total + named_dev_bytes(g, "output.weight")?;
-    total = total + named_dev_bytes(g, "output_norm.weight")?;
-    total = total + g.n_embd * 16;
-    total = total + g.n_ff * 4;
-    total = total + g.vocab * 4;
-    total = total + g.n_head * capacity * 4;
-    total = total + g.n_layer * capacity * g.kv_dim * 4 * 2;
-    total = total + g.n_layer * 2 * g.kv_dim * 4;
-    total = total + capacity * 4;
-    total = total + (g.head_dim / 2) * 8;
-    total = total + 24;
-    return Ok(total);
-}
-
-fn shard_bounds(g: gguf::GgufInfo) -> Result<List<Integer>, Text> {
-    // Each worker holds its shard's persistent buffers under the runtime's
-    // 1 GiB cap; 1.05 GB leaves room for the activation and KV buffers.
-    let limit = 1050000000;
-    let out_bytes = named_dev_bytes(g, "output.weight")?;
-    let last_start = g.n_layer;
-    let acc_last = out_bytes;
-    while last_start > 0 {
-        let prev = last_start - 1;
-        let bytes = layer_dev_bytes(g, prev)?;
-        if acc_last + bytes > limit {
-            break;
-        }
-        acc_last = acc_last + bytes;
-        last_start = prev;
-    }
-    if last_start == g.n_layer {
-        return Error("runner: output.weight does not fit with any layer in a shard");
-    }
-    let bounds: List<Integer> = [];
-    let layer = 0;
-    let chunk_start = 0;
-    let acc = 0;
-    while layer < last_start {
-        let bytes = layer_dev_bytes(g, layer)?;
-        if bytes >= limit {
-            return Error("runner: one layer exceeds the shard buffer limit");
-        }
-        if layer > chunk_start && acc + bytes > limit {
-            std::list::push(bounds, layer);
-            chunk_start = layer;
-            acc = 0;
-        }
-        acc = acc + bytes;
-        layer = layer + 1;
-    }
-    if last_start > 0 {
-        std::list::push(bounds, last_start);
-    }
-    std::list::push(bounds, g.n_layer);
-    return Ok(bounds);
 }
 
 fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: Integer) -> Result<LayerData, Text> with sys, fs {
@@ -808,64 +672,6 @@ fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>) 
     return Ok(shader);
 }
 
-// Load q4_k_qkv.spv with its three uvec4 meta bindings (15/16/17) aliased
-// onto the q/k/v weight descriptors (0/1/2). The Rust backend binds the same
-// weight buffer twice (weights + meta), but the Helios runtime caps a
-// dispatch at 16 storage buffers while this shader declares 18 bindings.
-// Patching the three OpDecorate Binding literals in memory is semantically
-// identical descriptor aliasing and keeps the fused QKV kernel replayable.
-fn load_q4_qkv_shader(spv_dir: Text, spec: List<Integer>) -> Result<Integer, Text> with sys, fs {
-    let path = std::text::concat(spv_dir, "q4_k_qkv.spv");
-    let spv = std::bytes::from_mmap(path)?;
-    let n = std::bytes::len(spv)?;
-    let tmp = std::bytes::new(n, 0)?;
-    std::bytes::copy_range(tmp, 0, spv, 0, n)?;
-    let words = n / 4;
-    if words < 6 {
-        std::bytes::free(tmp)?;
-        std::bytes::free(spv)?;
-        return Error("runner: q4_k_qkv.spv is truncated");
-    }
-    let w = 5;
-    let remapped = 0;
-    while w < words {
-        let inst = std::bytes::read_u32_le(tmp, w * 4)?;
-        let op = inst & 65535;
-        let wc = inst >> 16;
-        if wc == 0 {
-            std::bytes::free(tmp)?;
-            std::bytes::free(spv)?;
-            return Error("runner: malformed q4_k_qkv.spv instruction stream");
-        }
-        if op == 71 && wc >= 4 {
-            let dec = std::bytes::read_u32_le(tmp, (w + 2) * 4)?;
-            if dec == 33 {
-                let b = std::bytes::read_u32_le(tmp, (w + 3) * 4)?;
-                if b == 15 {
-                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 0)?;
-                    remapped = remapped + 1;
-                } else if b == 16 {
-                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 1)?;
-                    remapped = remapped + 1;
-                } else if b == 17 {
-                    std::bytes::write_u32_le(tmp, (w + 3) * 4, 2)?;
-                    remapped = remapped + 1;
-                }
-            }
-        }
-        w = w + wc;
-    }
-    if remapped != 3 {
-        std::bytes::free(tmp)?;
-        std::bytes::free(spv)?;
-        return Error("runner: q4_k_qkv.spv binding layout changed (expected 3 meta bindings)");
-    }
-    let shader = std::gpu::shader_load_spirv_ext(tmp, 0, 32, spec)?;
-    std::bytes::free(tmp)?;
-    std::bytes::free(spv)?;
-    return Ok(shader);
-}
-
 fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean) -> Result<ShaderSet, Text> with sys, fs {
     let spec_nv: List<Integer> = [0];
     let spec_vq6: List<Integer> = [1];
@@ -892,8 +698,8 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
     if need_q4 {
         sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none)?;
         sh_q4_ffn = load_shader(spv_dir, "q4_k_ffn.spv", 16, spec_none)?;
-        sh_q4_qkv0 = load_q4_qkv_shader(spv_dir, spec_none)?;
-        sh_q4_qkv1 = load_q4_qkv_shader(spv_dir, spec_vq6)?;
+        sh_q4_qkv0 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_none)?;
+        sh_q4_qkv1 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_vq6)?;
         shader_count = shader_count + 4;
     }
     if need_q6 {
@@ -1103,7 +909,7 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
     let ffn_grid_q4 = (st.n_ff + 3) / 4;
 
     let layer = 0;
-    while st.do_layers && layer < st.n_layer {
+    while layer < st.n_layer {
         push::u32_le(st.push32, 0, st.n_embd)?;
         push::u32_le(st.push32, 4, st.kv_dim)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
@@ -1148,7 +954,10 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                 st.q_b[layer],
                 st.k_b[layer],
                 st.v_b[layer],
-                st.params_buf
+                st.params_buf,
+                st.q_w[layer],
+                st.k_w[layer],
+                st.v_w[layer]
             ], [qkv_grid_q4, 1, 1], st.push32)?;
         } else if qkv_mode == 2 {
             std::gpu::cmd_dispatch(cmd, st.sh_q4_qkv1, [
@@ -1166,7 +975,10 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                 st.q_b[layer],
                 st.k_b[layer],
                 st.v_b[layer],
-                st.params_buf
+                st.params_buf,
+                st.q_w[layer],
+                st.k_w[layer],
+                st.v_w[layer]
             ], [qkv_grid_q4, 1, 1], st.push32)?;
         } else {
             return Error("runner: unsupported qkv layer mode");
@@ -1230,30 +1042,25 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
         layer = layer + 1;
     }
 
-    if st.do_output {
-        push::u32_le(st.push8, 0, st.n_embd)?;
-        push::f32_le(st.push8, 4, eps)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
-            st.x_buf,
-            st.out_norm,
-            st.norm_buf
-        ], [1, 1, 1], st.push8)?;
-        std::gpu::cmd_barrier(cmd)?;
+    push::u32_le(st.push8, 0, st.n_embd)?;
+    push::f32_le(st.push8, 4, eps)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
+        st.x_buf,
+        st.out_norm,
+        st.norm_buf
+    ], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
 
-        let si = 0;
-        while si < std::list::len(st.out_slices) {
-            dispatch_matvec(st, cmd, st.out_kind, st.out_slices[si], st.norm_buf, st.out_slice_logits[si], st.out_slice_rows[si], st.n_embd, 0)?;
-            std::gpu::cmd_barrier(cmd)?;
-            push::u32_le(st.push8, 0, st.out_slice_rows[si])?;
-            push::u32_le(st.push8, 4, 0)?;
-            std::gpu::cmd_dispatch(cmd, st.sh_argmax, [
-                st.out_slice_logits[si],
-                st.out_slice_argmax[si]
-            ], [1, 1, 1], st.push8)?;
-            std::gpu::cmd_barrier(cmd)?;
-            si = si + 1;
-        }
-    }
+    dispatch_matvec(st, cmd, st.out_kind, st.out_w, st.norm_buf, st.out_logits, st.vocab, st.n_embd, 0)?;
+    std::gpu::cmd_barrier(cmd)?;
+
+    push::u32_le(st.push8, 0, st.vocab)?;
+    push::u32_le(st.push8, 4, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_argmax, [
+        st.out_logits,
+        st.out_argmax
+    ], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
     return Ok(cmd);
 }
 
@@ -1282,7 +1089,7 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
     }
     let idx = -1;
     if want_index {
-        std::gpu::buffer_download_bytes_into(st.out_slice_argmax[0], 0, st.idx_host, 0, 4)?;
+        std::gpu::buffer_download_bytes_into(st.out_argmax, 0, st.idx_host, 0, 4)?;
         idx = std::bytes::read_u32_le(st.idx_host, 0)?;
     }
     return Ok(idx);
@@ -1326,38 +1133,12 @@ struct Bufs {
     pages: Integer
 }
 
-struct OutputSlices {
-    weights: List<Integer>,
-    row_starts: List<Integer>,
-    row_counts: List<Integer>
-}
-
-struct WorkerLoad {
-    st: State,
-    fwd_cmd: Integer,
-    slice_starts: List<Integer>
-}
-
 fn spv_dir_path() -> Text {
-    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-q4q6/shaders/";
+    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-singleproc/shaders/";
 }
 
 fn argmax_spv_path() -> Text {
-    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-q4q6/hl/argmax.spv";
-}
-
-fn ready_path(dir: Text, stage: Integer) -> Text {
-    return std::text::concat(dir, std::text::concat("/ready_", std::text::from_int(stage)));
-}
-
-fn to_fifo_path(dir: Text, stage: Integer) -> Text {
-    return std::text::concat(dir, std::text::concat("/to_", std::text::from_int(stage)));
-}
-
-fn x_file_path(dir: Text, stage: Integer, pos: Integer) -> Text {
-    let a = std::text::concat("/x_", std::text::from_int(stage));
-    let b = std::text::concat(a, std::text::concat("_", std::text::from_int(pos)));
-    return std::text::concat(dir, std::text::concat(b, ".bin"));
+    return "/home/cmarin78/Documents/Projects/pi/helios-infer-hl-singleproc/hl/argmax.spv";
 }
 
 fn validate_model(g: gguf::GgufInfo) -> Result<ModelMeta, Text> {
@@ -1471,48 +1252,7 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     });
 }
 
-fn empty_layer_data() -> LayerData {
-    let q_w: List<Integer> = [];
-    let k_w: List<Integer> = [];
-    let v_w: List<Integer> = [];
-    let o_w: List<Integer> = [];
-    let gate_w: List<Integer> = [];
-    let up_w: List<Integer> = [];
-    let down_w: List<Integer> = [];
-    let attn_norm: List<Integer> = [];
-    let ffn_norm: List<Integer> = [];
-    let q_b: List<Integer> = [];
-    let k_b: List<Integer> = [];
-    let v_b: List<Integer> = [];
-    let qkv_mode: List<Integer> = [];
-    let o_kind: List<Integer> = [];
-    let ff_mode: List<Integer> = [];
-    let down_kind: List<Integer> = [];
-    return record LayerData {
-        q_w: q_w,
-        k_w: k_w,
-        v_w: v_w,
-        o_w: o_w,
-        gate_w: gate_w,
-        up_w: up_w,
-        down_w: down_w,
-        attn_norm: attn_norm,
-        ffn_norm: ffn_norm,
-        q_b: q_b,
-        k_b: k_b,
-        v_b: v_b,
-        qkv_mode: qkv_mode,
-        o_kind: o_kind,
-        ff_mode: ff_mode,
-        down_kind: down_kind,
-        q8_count: 0,
-        q4_count: 0,
-        q6_count: 0,
-        f32_count: 0
-    };
-}
-
-fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_slices: List<Integer>, out_slice_rows: List<Integer>, out_slice_logits: List<Integer>, out_slice_argmax: List<Integer>, do_layers: Boolean, do_output: Boolean) -> State {
+fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer) -> State {
     return record State {
         n_layer: std::list::len(ld.q_w),
         n_embd: g.n_embd,
@@ -1530,8 +1270,6 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         token_embd_row_bytes: meta.token_embd_row_bytes,
         emb_kind: meta.emb_kind,
         out_kind: meta.out_kind,
-        do_layers: do_layers,
-        do_output: do_output,
         sh_matvec: sh.sh_matvec,
         sh_qkv: sh.sh_qkv,
         sh_ffn: sh.sh_ffn,
@@ -1565,10 +1303,9 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         kv_staging: bf.kv_staging,
         pages: bf.pages,
         out_norm: out_norm,
-        out_slices: out_slices,
-        out_slice_rows: out_slice_rows,
-        out_slice_logits: out_slice_logits,
-        out_slice_argmax: out_slice_argmax,
+        out_w: out_w,
+        out_logits: out_logits,
+        out_argmax: out_argmax,
         q_w: ld.q_w,
         k_w: ld.k_w,
         v_w: ld.v_w,
@@ -1601,12 +1338,10 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     free_gpu_list(st.q_b)?;
     free_gpu_list(st.k_b)?;
     free_gpu_list(st.v_b)?;
-    free_gpu_list(st.out_slices)?;
-    free_gpu_list(st.out_slice_logits)?;
-    free_gpu_list(st.out_slice_argmax)?;
-    if st.out_norm != 0 {
-        std::gpu::buffer_free(st.out_norm)?;
-    }
+    std::gpu::buffer_free(st.out_w)?;
+    std::gpu::buffer_free(st.out_logits)?;
+    std::gpu::buffer_free(st.out_argmax)?;
+    std::gpu::buffer_free(st.out_norm)?;
     std::gpu::buffer_free(st.act_q)?;
     std::gpu::buffer_free(st.norm_buf)?;
     std::gpu::buffer_free(st.x_buf)?;
@@ -1659,337 +1394,10 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn worker_load(model_path: Text, wrole: Text, start: Integer, finish: Integer, total_positions: Integer, capacity: Integer) -> Result<WorkerLoad, Text> with sys, fs {
-    let mm = std::bytes::from_mmap(model_path)?;
-    let g = gguf::parse(mm)?;
-    let meta = validate_model(g)?;
-    let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir_path(), argmax_spv_path(), need.q8, need.q4, need.q6)?;
-    let kv_layers = 1;
-    if wrole == "layers" || wrole == "layers_output" {
-        kv_layers = finish - start;
-    }
-    let bf = alloc_bufs(g, kv_layers, capacity, total_positions)?;
-    let ld = empty_layer_data();
-    let out_norm = 0;
-    let out_slices: List<Integer> = [];
-    let out_slice_rows: List<Integer> = [];
-    let out_slice_logits: List<Integer> = [];
-    let out_slice_argmax: List<Integer> = [];
-    let slice_starts: List<Integer> = [];
-    let do_layers = false;
-    let do_output = false;
-    if wrole == "layers" || wrole == "layers_output" {
-        ld = upload_layer_range(mm, g, start, finish)?;
-        do_layers = true;
-        if wrole == "layers_output" {
-            let i_out = require_tensor(g.names, "output.weight")?;
-            let slices = upload_quant_matrix_sliced(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], meta.out_kind, "output.weight")?;
-            out_slices = slices.weights;
-            out_slice_rows = slices.row_counts;
-            slice_starts = slices.row_starts;
-            let si = 0;
-            while si < std::list::len(out_slices) {
-                std::list::push(out_slice_logits, alloc_gpu_zero(out_slice_rows[si] * 4)?);
-                std::list::push(out_slice_argmax, alloc_gpu_zero(4)?);
-                si = si + 1;
-            }
-            let i_onorm = require_tensor(g.names, "output_norm.weight")?;
-            out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm])?;
-            do_output = true;
-        }
-    } else {
-        return Error("worker: unknown wrole");
-    }
-    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_slices, out_slice_rows, out_slice_logits, out_slice_argmax, do_layers, do_output);
-    let fwd_cmd = record_forward(st)?;
-    std::gpu::cmd_submit_wait(fwd_cmd)?;
-    std::gpu::cmd_submit_wait(fwd_cmd)?;
-    return Ok(record WorkerLoad { st: st, fwd_cmd: fwd_cmd, slice_starts: slice_starts });
-}
-
-fn worker_loop(st: State, fwd_cmd: Integer, wrole: Text, stage: Integer, dir: Text, total_positions: Integer, slice_starts: List<Integer>) -> Result<Text, Text> with sys, fs {
-    let n_embd = st.n_embd;
-    let half_dim = st.head_dim / 2;
-    let rope_len = half_dim * 4;
-    let result_fifo = std::text::concat(dir, "/result");
-    let in_fifo = to_fifo_path(dir, stage);
-    let out_fifo = to_fifo_path(dir, stage + 1);
-    let pos = 0;
-    while pos < total_positions {
-        if stage == 0 {
-            let msg = std::filesystem::read_text(in_fifo)?;
-            let tok = std::text::parse_int(msg)?;
-            dequant_embedding(st, tok)?;
-            std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, n_embd * 4)?;
-        } else {
-            let msg = std::filesystem::read_text(in_fifo)?;
-            if msg != "1" {
-                return Error(std::text::concat("shard worker: upstream error: ", msg));
-            }
-            let src = std::bytes::from_mmap(x_file_path(dir, stage - 1, pos))?;
-            std::gpu::buffer_write_bytes(st.x_buf, 0, src, 0, n_embd * 4)?;
-            std::bytes::free(src)?;
-        }
-        push::u32_le(st.params_host, 0, pos)?;
-        push::u32_le(st.params_host, 4, pos)?;
-        std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 8)?;
-        let rope_off = pos * rope_len;
-        std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
-        std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
-        std::gpu::cmd_submit_wait(fwd_cmd)?;
-        if wrole == "layers_output" {
-            let best_idx = -1;
-            let best_val = 0.0;
-            let have = false;
-            let si = 0;
-            while si < std::list::len(st.out_slices) {
-                std::gpu::buffer_download_bytes_into(st.out_slice_argmax[si], 0, st.idx_host, 0, 4)?;
-                let local = std::bytes::read_u32_le(st.idx_host, 0)?;
-                std::gpu::buffer_download_bytes_into(st.out_slice_logits[si], local * 4, st.x_host, 0, 4)?;
-                let val = std::bytes::read_f32(st.x_host, 0)?;
-                let gidx = slice_starts[si] + local;
-                let better = false;
-                if !have {
-                    better = true;
-                } else if val > best_val {
-                    better = true;
-                } else if val == best_val && gidx < best_idx {
-                    better = true;
-                }
-                if better {
-                    have = true;
-                    best_idx = gidx;
-                    best_val = val;
-                }
-                si = si + 1;
-            }
-            std::filesystem::write_text(result_fifo, std::text::from_int(best_idx))?;
-        } else {
-            std::gpu::buffer_download_bytes_into(st.x_buf, 0, st.x_host, 0, n_embd * 4)?;
-            let list: List<Integer> = [];
-            let wi = 0;
-            while wi < n_embd {
-                let w = std::bytes::read_u32_le(st.x_host, wi * 4)?;
-                std::list::push(list, w & 255);
-                std::list::push(list, (w >> 8) & 255);
-                std::list::push(list, (w >> 16) & 255);
-                std::list::push(list, (w >> 24) & 255);
-                wi = wi + 1;
-            }
-            std::filesystem::write_bytes(x_file_path(dir, stage, pos), list)?;
-            std::filesystem::write_text(out_fifo, "1")?;
-        }
-        pos = pos + 1;
-    }
-    return Ok("done");
-}
-
-fn worker_entry(argv: List<Text>) -> Result<Text, Text> with sys, fs {
-    if std::list::len(argv) < 8 {
-        return Error("worker: insufficient arguments");
-    }
-    let model_path = argv[1];
-    let wrole = argv[2];
-    let start = std::text::parse_int(argv[3])?;
-    let finish = std::text::parse_int(argv[4])?;
-    let stage = std::text::parse_int(argv[5])?;
-    let dir = argv[6];
-    let total_positions = std::text::parse_int(argv[7])?;
-    let capacity = 64;
-    let ready = ready_path(dir, stage);
-    let loaded = worker_load(model_path, wrole, start, finish, total_positions, capacity);
-    let wl = match loaded {
-        case Ok(value): { value }
-        case Error(reason): {
-            let message = std::text::concat("ERR:", reason);
-            match std::filesystem::write_text(ready, message) {
-                case Ok(_n): { }
-                case Error(_e): { }
-            }
-            return Error(reason);
-        }
-    };
-    std::filesystem::write_text(ready, "1")?;
-    let done = worker_loop(wl.st, wl.fwd_cmd, wrole, stage, dir, total_positions, wl.slice_starts)?;
-    std::gpu::cmd_free(wl.fwd_cmd)?;
-    free_state(wl.st)?;
-    return Ok(done);
-}
-
-fn spawn_worker(model_path: Text, wrole: Text, start: Integer, finish: Integer, stage: Integer, dir: Text, total_positions: Integer) -> Result<Integer, Text> with sys {
-    let args: List<Text> = ["__worker", model_path, wrole, std::text::from_int(start), std::text::from_int(finish), std::text::from_int(stage), dir, std::text::from_int(total_positions)];
-    let out_path = std::text::concat(dir, std::text::concat("/log_", std::text::concat(std::text::from_int(stage), ".out")));
-    let err_path = std::text::concat(dir, std::text::concat("/log_", std::text::concat(std::text::from_int(stage), ".err")));
-    let pid = std::process::spawn_daemon("/proc/self/exe", args, out_path, err_path)?;
-    return Ok(pid);
-}
-
-fn run_sharded(mm: Integer, g: gguf::GgufInfo, model_path: Text, capacity: Integer, max_tokens: Integer, t_start: Real<second>) -> Result<Text, Text> with sys, fs {
-    let num_positions = 5 + max_tokens - 1;
-    let bounds = shard_bounds(g)?;
-    let k_chunks = std::list::len(bounds);
-    let dir = std::text::concat("/tmp/hl-runner-", std::text::from_int(std::process::current_pid()));
-    if std::filesystem::exists(dir) {
-        std::filesystem::remove_dir_all(dir)?;
-    }
-    std::filesystem::mkdir_all(dir)?;
-    let s = 0;
-    while s < k_chunks {
-        std::process::run(std::text::concat("mkfifo ", ready_path(dir, s)))?;
-        std::process::run(std::text::concat("mkfifo ", to_fifo_path(dir, s)))?;
-        s = s + 1;
-    }
-    std::process::run(std::text::concat("mkfifo ", std::text::concat(dir, "/result")))?;
-
-    let pids: List<Integer> = [];
-    let stage = 0;
-    while stage < k_chunks {
-        let start = 0;
-        if stage > 0 {
-            start = bounds[stage - 1];
-        }
-        let finish = bounds[stage];
-        let wrole = "layers";
-        if stage == k_chunks - 1 {
-            wrole = "layers_output";
-        }
-        let pid = spawn_worker(model_path, wrole, start, finish, stage, dir, num_positions)?;
-        std::list::push(pids, pid);
-        stage = stage + 1;
-    }
-
-    let load_ok = true;
-    let load_msg = "";
-    let ri = 0;
-    while ri < k_chunks && load_ok {
-        let msg = std::filesystem::read_text(ready_path(dir, ri))?;
-        if msg != "1" {
-            load_ok = false;
-            load_msg = msg;
-        }
-        ri = ri + 1;
-    }
-    if !load_ok {
-        let pi = 0;
-        while pi < std::list::len(pids) {
-            match std::process::kill_process(pids[pi]) {
-                case Ok(_v): { }
-                case Error(_e): { }
-            }
-            pi = pi + 1;
-        }
-        match std::filesystem::remove_dir_all(dir) {
-            case Ok(_v): { }
-            case Error(_e): { }
-        }
-        return Error(std::text::concat("shard worker failed: ", load_msg));
-    }
-
-    print(std::text::concat("sharded_workers: ", std::text::from_int(k_chunks)));
-    print(std::text::concat("sharded_layer_chunks: ", std::text::from_int(k_chunks)));
-    print("replayable_forward_cmds_per_shard: 1");
-    let t_load_end = std::sysmon::uptime();
-
-    let prompt: List<Integer> = [785, 6722, 315, 9625, 374];
-    let prompt_text = "";
-    let pi = 0;
-    while pi < std::list::len(prompt) {
-        let piece = gguf::token_text_decoded(mm, g.token_offsets, prompt[pi])?;
-        prompt_text = std::text::concat(prompt_text, piece);
-        pi = pi + 1;
-    }
-    print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
-    print("prompt_text:");
-    print(prompt_text);
-
-    let to0 = to_fifo_path(dir, 0);
-    let result_fifo = std::text::concat(dir, "/result");
-    let t_prefill_start = std::sysmon::uptime();
-    let first_index = -1;
-    let ppos = 0;
-    while ppos < std::list::len(prompt) {
-        std::filesystem::write_text(to0, std::text::from_int(prompt[ppos]))?;
-        let rt = std::filesystem::read_text(result_fifo)?;
-        let idx = std::text::parse_int(rt)?;
-        if ppos == std::list::len(prompt) - 1 {
-            first_index = idx;
-        }
-        ppos = ppos + 1;
-    }
-    print("cmd_replay_ok: true");
-    let t_prefill_end = std::sysmon::uptime();
-
-    let generated: List<Integer> = [];
-    let gen_text = "";
-    let pos = std::list::len(prompt);
-    let step = 0;
-    let running = true;
-    let current_index = first_index;
-    while step < max_tokens && running {
-        let tok = current_index;
-        if tok == 151645 {
-            running = false;
-        } else {
-            std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(mm, g.token_offsets, tok)?;
-            gen_text = std::text::concat(gen_text, piece);
-            step = step + 1;
-            if step < max_tokens {
-                std::filesystem::write_text(to0, std::text::from_int(tok))?;
-                let rt = std::filesystem::read_text(result_fifo)?;
-                let next_index = std::text::parse_int(rt)?;
-                current_index = next_index;
-                pos = pos + 1;
-            }
-        }
-    }
-    let t_decode_end = std::sysmon::uptime();
-
-    let load_s = (t_load_end - t_start) / 1.0second;
-    let prefill_s = (t_prefill_end - t_prefill_start) / 1.0second;
-    let decode_s = (t_decode_end - t_prefill_end) / 1.0second;
-    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
-    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
-    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
-    let gen_count = std::list::len(generated);
-    let tok_per_s = 0.0;
-    if decode_s > 0.0 {
-        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
-    }
-
-    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
-    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
-    print("generated_text:");
-    print(gen_text);
-    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
-    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
-    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
-    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
-
-    let pi = 0;
-    while pi < std::list::len(pids) {
-        match std::process::kill_process(pids[pi]) {
-            case Ok(_v): { }
-            case Error(_e): { }
-        }
-        pi = pi + 1;
-    }
-    match std::filesystem::remove_dir_all(dir) {
-        case Ok(_v): { }
-        case Error(_e): { }
-    }
-    std::bytes::free(mm)?;
-    return Ok("done");
-}
 fn run() -> Result<Text, Text> with sys, fs {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let argv = std::env::args();
     if std::list::len(argv) > 0 {
-        if argv[0] == "__worker" {
-            let done = worker_entry(argv)?;
-            return Ok(done);
-        }
         model_path = argv[0];
     }
     let spv_dir = spv_dir_path();
@@ -2027,34 +1435,10 @@ fn run() -> Result<Text, Text> with sys, fs {
     }
 
     // Validate the tensors this runner uses.
-    let i_tok = require_tensor(g.names, "token_embd.weight")?;
-    let emb_kind = g.types[i_tok];
-    check_quant(emb_kind, g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
+    let meta = validate_model(g)?;
+    let out_kind = meta.out_kind;
     let i_out = require_tensor(g.names, "output.weight")?;
-    let out_kind = g.types[i_out];
-    check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
     let i_onorm = require_tensor(g.names, "output_norm.weight")?;
-    check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
-
-    let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
-    let token_embd_row_bytes = 0;
-    if emb_kind == 8 {
-        token_embd_row_bytes = (g.n_embd / 32) * 34;
-    } else if emb_kind == 12 {
-        token_embd_row_bytes = (g.n_embd / 256) * 144;
-    } else if emb_kind == 14 {
-        token_embd_row_bytes = (g.n_embd / 256) * 210;
-    } else {
-        return Error("gguf: unsupported token_embd tensor type");
-    }
-    if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
-        return Error("gguf: token_embd byte size does not match row layout");
-    }
-
-    let est = estimate_single_bytes(g, capacity)?;
-    if est > 1000000000 {
-        return run_sharded(mm, g, model_path, capacity, max_tokens, t_start);
-    }
 
     let need = scan_needs(g);
     let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6)?;
@@ -2081,21 +1465,14 @@ fn run() -> Result<Text, Text> with sys, fs {
     print(std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count)));
     let logits_buf = alloc_gpu_zero(g.vocab * 4)?;
     let argmax_out = alloc_gpu_zero(4)?;
-    let out_slices: List<Integer> = [out_w];
-    let out_slice_rows: List<Integer> = [g.vocab];
-    let out_slice_logits: List<Integer> = [logits_buf];
-    let out_slice_argmax: List<Integer> = [argmax_out];
-    let meta = record ModelMeta {
-        emb_kind: emb_kind,
-        out_kind: out_kind,
-        token_embd_abs: token_embd_abs,
-        token_embd_row_bytes: token_embd_row_bytes
-    };
-    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_slices, out_slice_rows, out_slice_logits, out_slice_argmax, true, true);
+    let st = make_state(g, meta, mm, capacity, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out);
 
     // Record the single replayable decoder forward command; token position
     // and RoPE cos/sin live in persistent buffers refreshed in place.
     let fwd_cmd = record_forward(st)?;
+    // Warm the recorded forward once so pipeline creation happens during
+    // load, matching the Rust backend's init-time pipeline compilation.
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
     print("replayable_forward_cmds: 1");
 
     let t_load_end = std::sysmon::uptime();

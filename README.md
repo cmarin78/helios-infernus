@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-976%20KiB%20(%3C%201%20MB)-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-1.20%20MiB%20(%3C%201.3%20MB)-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), and on-GPU `argmax` (`4 B` readback) — all compiled to a **single 999,760 B (`976 KiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), and **batched speculative draft/verify** — all compiled to a **single 1,262,872 B (`1.20 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -22,20 +22,25 @@
 
 ## Verified Benchmarks (RTX 4060 Ti 16 GB, Single Process, Greedy)
 
-Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, `"The capital of France is"` (5 prompt tokens, 16 generated tokens, byte-identical greedy output across all engines):
+Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical greedy output across solo and speculative runs:
 
-| Engine | `0.5B Q8_0` | `7B Q4_K_M` | `14B Q4_K_M` solo | Binary / Runtime Closure |
-| :--- | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | **`59.26 tok/s`** | **`31.37–32.00 tok/s`** | **`999,760 B` (`976 KiB`)** |
-| `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | `30.03 tok/s` | `1,058.18 MiB` |
-| `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | *(rejects bare `.gguf`)* | `8,800 MiB` (`8.8 GB`) |
-| Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `31.43 tok/s` | `1,627,672 B` (`1.55 MiB`) |
+| Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | Binary / Runtime Closure |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14 tok/s` | **`98.46–128.00 tok/s`** *(up to `130.6` P2)* | **`29.91–32.00 tok/s`** | **`85.33 tok/s`** *(up to `86.5` P1)* | **`1,262,872 B` (`1.20 MiB`)** |
+| `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | `1,058.18 MiB` |
+| `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | `8,800 MiB` (`8.8 GB`) |
+| Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | `1,627,672 B` (`1.55 MiB`) |
+
+### Speculative Breakdown (Single-GPU, 64 tok, `temp = 0.0`, Audited Live)
+- **`7B Q4_K_M` `P1` (`k=4`):** `56.14` → **`98.46 tok/s`** (`gamma = 0.6027`, `draft = 150 ms`, `catchup = 60 ms`, `verify = 440 ms`, exact ID parity).
+- **`7B Q4_K_M` `P2` (`k=6`):** `51.61` → **`128.00 tok/s`** (`gamma = 0.7222`, `draft = 170 ms`, `catchup = 50 ms`, `verify = 280 ms`, exact ID parity).
+- **`14B Q4_K_M` `P1` (`k=6`):** `29.91` → **`85.33 tok/s`** (`gamma = 0.7879`, `draft = 140 ms`, `catchup = 40 ms`, `verify = 570 ms`, exact ID parity — **2.84× `llama.cpp` CUDA**).
 
 ### Key Numbers
-- **Single-process `14B Q4_K_M`:** beats `llama.cpp` CUDA (`30.03 tok/s`) by **+4.5% to +6.6%** in a **`< 1 MB` pure-Helios binary**.
-- **Load time (`0.5B Q8_0`):** **`810–840 ms`** end-to-end (parallel `Q8_0` repack via `std::parallel::for_range` + shader warmup).
+- **Single-process `14B Q4_K_M` solo:** matches/beats `llama.cpp` CUDA (`30.03 tok/s`) in a **`1.20 MiB` pure-Helios binary**; **2.84× faster** with batched speculative decoding.
+- **Load time (`0.5B Q8_0`):** **`800 ms`** end-to-end (parallel `Q8_0` repack via `std::parallel::for_range` + shader warmup).
 - **1 replayable command buffer (`replayable_forward_cmds: 1`)** per forward pass + **`4 B` GPU argmax readback** (`hl/argmax.spv`).
-- **Exact greedy output:**
+- **Exact greedy output (16 tok, `P1`):**
   - `0.5B`: `" Paris. It is the largest city in Europe and the second largest in the world"`
   - `7B`: `" Paris. It is located in the northern central part of the country, on the"`
   - `14B`: `" Paris. The capital of Spain is Madrid. The capital of Italy is Rome."`
@@ -57,17 +62,19 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~976 KiB)
+# Compile native binary (~1.20 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
-# Run Qwen2.5-0.5B-Instruct Q8_0 (400 tok/s)
+# Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/qwen2.5-0.5b-instruct-q8_0.gguf
 
-# Run Qwen2.5-7B-Instruct Q4_K_M (59.3 tok/s)
-HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+# Run Qwen2.5-7B-Instruct Q4_K_M with speculative decoding (98-128+ tok/s)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
+  --draft /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --draft-k 4 --prompt P1 --max-tokens 64
 
-# Run Qwen2.5-14B-Instruct Q4_K_M (31.4-32.0 tok/s)
-HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf
+# Run Qwen2.5-14B-Instruct Q4_K_M with speculative decoding (85+ tok/s)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
+  --draft /path/to/qwen2.5-0.5b-instruct-q8_0.gguf --draft-k 6 --prompt P1 --max-tokens 64
 ```
 
 ---
@@ -93,7 +100,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `51 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `72 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

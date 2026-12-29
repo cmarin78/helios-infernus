@@ -1,3 +1,159 @@
+# Pure Helios (`.hl`) Phase 12 — `dev1` (RX 6700 XT) MoE Bottleneck Diagnosis
+
+Phase 12 isolates the `dev1` (RX 6700 XT) decode cost on
+`Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf` (`17.28 GiB`), adds exact
+head-vs-layers decode telemetry (`--profile-head`) and a VRAM-aware auto
+`split_layer` guard, and records the honest ceiling: the RX 6700 XT
+`power_dpm_force_performance_level=auto` sclk governor oscillates between
+`500 MHz` and `2625 MHz` while idle between its own token bursts and the RTX
+4060 Ti prefix burst. No shader specialization improved throughput, so the
+RDNA2 experiment was reverted and all shader SPIR-V stays unchanged.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Adds `--profile-head`: records the output norm + vocab matvec + argmax as a separate command so decode telemetry reports `moe_head_ms_per_tok` and `moe_dev1_layers_ms_per_tok` without changing the default single-command forward. Adds `split_stats()` + `device_free_vram()` (best-effort sysfs `mem_info_vram_total/used`, 1 GiB reserve) so automatic `split_layer` keeps the measured `5/8` (`30`) balance when it fits and moves layers only when VRAM does not fit. Prints `split_auto_vram_guard: 1`. |
+
+Measured RDNA2 shader experiment (reverted, not in final tree): adding an
+`ONE_WARP` specialization constant to `q4_k_matvec.spv`/`q6_k_matvec.spv`
+(one warp per row, 8 rows/workgroup on vendors `0x1002`) left `q6_k_matvec`
+head at `1.54 -> 1.58 ms/tok` in the 256-token `--profile-head` A/B and total
+decode inside DPM noise; both shaders were restored to HEAD so NVIDIA and
+AMD execute the exact Phase 11 SPIR-V.
+
+## `dev1` breakdown (RX 6700 XT, `split_layer=30`, 18 layers + head)
+
+Kernel microbench isolated, warmed on each device (`ms/op`; fixed-route
+weights fit cache, so these measure per-kernel throughput, not the sparse
+expert VRAM miss stream):
+
+| Kernel | RTX 4060 Ti (`dev0`) | RX 6700 XT (`dev1`) |
+|---|---:|---:|
+| `moe_ffn_q4k` up (`6144` rows) | `0.034` | `0.037` |
+| `moe_ffn_q4k` down | `0.024` | `0.023` |
+| `moe_ffn_q6k` down | `0.034` | `0.034` |
+| `moe_router` (1 WG) | `0.026` | `0.090` |
+| `softmax_attn_static` | `0.008` | `0.012` |
+| `q4_k_matvec` q / o | `0.006 / 0.014` | `0.004 / 0.017` |
+| `q6_k_matvec` `output.weight` | `0.953` | `0.721` |
+| `argmax` | `0.035` | `0.183` |
+
+- `output.weight` (`q6_k_matvec`, `258 MB` read per token) is already
+  bandwidth-bound on both cards (`0.72 ms` RX vs `0.95 ms` RTX) and is the
+  single largest fixed op on `dev1`; `argmax` adds `0.18 ms` on RX vs
+  `0.035 ms` on RTX.
+- In real decode with `--profile-head`, `P1` 64 tok measured
+  `moe_dev0_ms_per_tok: 6.549`, `moe_dev1_ms_per_tok: 10.759`,
+  `moe_head_ms_per_tok: 1.575`, `moe_dev1_layers_ms_per_tok: 9.183`,
+  `moe_xfer_ms_per_tok: 0.189`, `decode_ms: 1214.048`, `tok_per_s: 52.72`
+  (`--profile-head` adds one extra `cmd_submit_wait` at the layer/head split,
+  so the head number includes head sync overhead; isolated head kernel +
+  argmax is `~0.90 ms`). Head is ~15% of `dev1`, MoE layers ~85%.
+- Higher `--split-layer` (fewer RX layers) made `dev1` slower, not faster:
+  `L=40` measured `dev1 10.58 ms/tok` (`tok/s 52.94`), `L=42`
+  `dev1 9.01 ms/tok` (`tok/s 56.07`), while `L=31/32` measured
+  `11.00/12.19 ms/tok`; lowering `L=28` put RX weights at `7.33 GiB` and
+  `dev1` rose to `12.45-13.01 ms/tok`; `L<=26` spilled to host memory
+  (`~8 tok/s`). The measured optimum remains the auto `5/8 = 30`.
+- Device-order swap `--device 1 --split-device 0` (auto VRAM guard chose
+  `split_layer=19`: RX prefix 19 layers, RTX tail 29 + head) measured
+  `dev1 7.115 ms/tok`, `dev0 11.77 ms/tok`, `xfer 0.646 ms/tok`,
+  `tok/s 51.52`; earlier manual swaps `--split-layer 14/16/18` measured
+  `59.63 / 58.38 / 61.46 tok/s`. Keeping RTX as primary (`0→1`) is the
+  better default (`52-69 tok/s` range depending on DPM dwell; best observed
+  `68.95 tok/s` with `dev1 8.128 ms/tok`).
+- **RX idle-gap measurement:** replaying the RX full forward command back to
+  back takes `6.06 ms` (`submit 0.011 ms + exec 6.02 ms`); inserting a `6 ms`
+  idle gap before each submit raises it to `9.14-11.23 ms`, and alternating
+  one RTX forward then one RX forward raises RX to `9.38-11.04 ms` while the
+  RTX forward stays `5.9-6.0 ms`. The ~3-5 ms/token penalty is the RX DPM
+  power/clock ramp after its token burst goes idle during the RTX phase, not
+  a kernel arithmetic bottleneck.
+
+### Live `sysfs` DPM state on RX 6700 XT (`card1`, `vendor=0x1002`)
+
+- `power_dpm_force_performance_level = auto`
+- `pp_dpm_sclk`: `0: 500Mhz *` / `1: 2725Mhz`; `pp_dpm_mclk`:
+  `0: 96Mhz *`, `1: 456Mhz`, `2: 675Mhz`, `3: 1000Mhz`.
+- Sampled every `10 ms` during the final `P1` 64-token decode (`95` samples
+  in the `1204 ms` decode window): `mclk` at `1000 MHz` in `94/95` samples;
+  `sclk` at `500 MHz` in `21/95`, only `3/95` at `2625 MHz`, and the rest
+  spread across intermediate clocks (`535-2580 MHz`). During a 1024-token
+  decode `dev1` was `8.587 ms/tok`; shorter/unlucky runs measured
+  `10.4-12.5 ms/tok`. The auto governor never holds the `2725 MHz` state
+  across the split-device idle gap, which is the remaining ceiling.
+- Manual test command (requires root; not run here because this worktree
+  forbids `sudo` and only sampled sysfs read-only):
+
+```sh
+echo high | sudo tee /sys/class/drm/card1/device/power_dpm_force_performance_level
+# restore after measuring:
+echo auto | sudo tee /sys/class/drm/card1/device/power_dpm_force_performance_level
+```
+
+## Verification evidence (Phase 12)
+
+- `spirv-val --target-env vulkan1.0`: PASS on the allowlisted unmodified
+  `shaders/moe_ffn_q4k.spv`, `moe_ffn_q6k.spv`, `q4_k_matvec.spv`,
+  `q6_k_matvec.spv` (no `.spv` changed in the final tree).
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (91 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1575784 B` (`1.50 MiB`, +24,376 B over
+  Phase 11's `1,551,408 B` for `--profile-head` + VRAM guard).
+- Auto split telemetry on this machine: `split_layer: 30`,
+  `split_auto_vram_guard: 1` (card1 free VRAM `12,868,124,672 -
+  4,341,432,320 = 8,526,692,352 B`, 1 GiB reserve minus `258 MB` head gives
+  18 RX layers -> `48 - 18 = 30`).
+
+### `qwen2` regression parity (final binary, greedy)
+
+| Model / Prompt | Mode | `tok/s` | IDs |
+|---|---|---:|---|
+| `0.5B Q8_0` P1 | default 16 tok | `399.15` | exact 16 IDs: `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879` |
+| `7B Q4_K_M` P2 | dual `k=6`, 64 tok | `157.00` | byte-identical 64 IDs (`gamma 0.7222`, starts `442, 308, 86117, 131620, ...`) |
+| `14B Q4_K_M` P1 | dual `k=6`, 64 tok | `85.39` | byte-identical 64 IDs (`gamma 0.7879`, starts `12095, 13, 576, 6722, 315, ...`) |
+
+All three match the Phase 11 published IDs byte-for-byte; the NVIDIA path
+executes the unchanged shaders and default specialization.
+
+### `Qwen3-30B-A3B` Antes vs Después (`P1`/`P2` 64 tok, `NEEDLE 3072 f16`)
+
+`Antes` = same-machine `HEAD` runner rebuilt; `Phase 11 published` is the
+earlier reported run (different DPM dwell, shown for reference). All decode
+timings are dominated by the RX `auto` DPM oscillation above; P1/P2
+`generated_ids` are byte-identical between Antes and Después.
+
+| Run | `prefill_ms` / tok/s | `decode_ms` | `tok/s` | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` |
+|---|---:|---:|---:|---:|---:|---:|
+| Phase 11 published P1 | — | `1414.145` | `45.26` | `6.281` | `15.813` | `0.172` |
+| Same-machine Antes P1 | `472.5` / `10.58` | `1079.8` | `59.27` | `6.290` | `10.451` | `0.192` |
+| Después P1 | `338.8` / `14.76` | `1222.4` | `52.35` | `6.610` | `12.411` | `0.190` |
+| Phase 11 published P2 | — | `1357.806` | `47.13` | `6.312` | `14.884` | `0.176` |
+| Same-machine Antes P2 | `467.1` / `27.83` | `1143.7` | `55.96` | `6.605` | `11.156` | `0.199` |
+| Después P2 | `569.4` / `22.83` | `1099.8` | `58.19` | `6.420` | `10.655` | `0.185` |
+| Phase 11 published NEEDLE | `18731.0` / `164.59` | `816.0` | `39.22` | — | — | — |
+| Same-machine Antes NEEDLE | `19242.6` / `160.22` | `662.0` | `48.34` | `7.366` | `13.599` | `0.184` |
+| Después NEEDLE | `19707.4` / `156.44` | `693.0` | `46.18` | `7.394` | `14.579` | `0.153` |
+
+`NEEDLE 3072 f16` (`ctx_capacity: 3136`, `kv_bytes_alloc: 308,281,344`,
+`cmd_replay_ok: true`) verbatim recall confirmed in both runs; literal
+Después `generated_text` (start `generated_ids: 71326, 93767, 13, 576, 6234,
+75493, 374, ...` = ` velvet glacier. The secret passphrase is ...`):
+
+```
+ velvet glacier. The secret passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet
+```
+
+Same-machine Antes vs Después differences (`P1 -11.7%`, `P2 +4.0%`,
+`NEEDLE -4.5%` tok/s) are within the measured RX DPM run-to-run spread
+(`dev1 8.1-12.5 ms/tok`); the auto split and forward math are unchanged on
+this machine. The measurable deliverables are the honest breakdown, the
+VRAM guard, and the confirmed DPM ceiling above.
+
+---
+
 # Pure Helios (`.hl`) Phase 11 — Batched MoE Prefill & Decode Tuning (`Qwen3-30B-A3B`)
 
 Phase 11 adds **chunked batched MoE prefill** (`batch <= 16`) across the

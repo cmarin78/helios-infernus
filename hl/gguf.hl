@@ -841,15 +841,48 @@ fn token_text(mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, 
     return Ok(text);
 }
 
-// Decode the GPT-2 byte-level vocabulary escapes that matter for ASCII
-// English output. The vocabulary stores space/newline/tab/CR as U+0120,
-// U+010A, U+0109 and U+010D.
+// Decode the GPT-2 byte-level vocabulary escapes back to UTF-8 text.
+// Covers whitespace escapes (Ġ/Ċ/ĉ/č/▁) plus common Latin-1 mojibake
+// sequences emitted for Spanish, Portuguese, French, German and punctuation.
 fn decode_token(text: Text) -> Text {
     let s = std::text::replace(text, "Ġ", " ");
     s = std::text::replace(s, "Ċ", "\n");
     s = std::text::replace(s, "ĉ", "\t");
     s = std::text::replace(s, "č", "\r");
     s = std::text::replace(s, "▁", " ");
+    s = std::text::replace(s, "Ã¡", "á");
+    s = std::text::replace(s, "Ã©", "é");
+    s = std::text::replace(s, "Ã­", "í");
+    s = std::text::replace(s, "Ã³", "ó");
+    s = std::text::replace(s, "Ãº", "ú");
+    s = std::text::replace(s, "Ã±", "ñ");
+    s = std::text::replace(s, "Ã¼", "ü");
+    s = std::text::replace(s, "Ã§", "ç");
+    s = std::text::replace(s, "Ã ", "à");
+    s = std::text::replace(s, "Ã¨", "è");
+    s = std::text::replace(s, "Ã²", "ò");
+    s = std::text::replace(s, "Ã¹", "ù");
+    s = std::text::replace(s, "Ã£", "ã");
+    s = std::text::replace(s, "Ãµ", "õ");
+    s = std::text::replace(s, "Ãª", "ê");
+    s = std::text::replace(s, "Ã¢", "â");
+    s = std::text::replace(s, "Ã´", "ô");
+    s = std::text::replace(s, "Ã®", "î");
+    s = std::text::replace(s, "Ã»", "û");
+    s = std::text::replace(s, "Ã‰", "É");
+    s = std::text::replace(s, "Ã“", "Ó");
+    s = std::text::replace(s, "Ãš", "Ú");
+    s = std::text::replace(s, "Ã‘", "Ñ");
+    s = std::text::replace(s, "Ãœ", "Ü");
+    s = std::text::replace(s, "Â¿", "¿");
+    s = std::text::replace(s, "Â¡", "¡");
+    s = std::text::replace(s, "Â°", "°");
+    s = std::text::replace(s, "â€”", "—");
+    s = std::text::replace(s, "â€“", "–");
+    s = std::text::replace(s, "â€™", "'");
+    s = std::text::replace(s, "â€˜", "'");
+    s = std::text::replace(s, "â€œ", "\"");
+    s = std::text::replace(s, "â€¦", "…");
     return s;
 }
 

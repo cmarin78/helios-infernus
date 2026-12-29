@@ -1,3 +1,137 @@
+# Pure Helios (`.hl`) Phase 8 — GQA-Grouped Attention (`[n_head_kv, 1, 1]`)
+
+Pure Helios Qwen2.5 inference runner with **GQA-grouped online-softmax
+attention** (one workgroup per KV head, Split-K for SM occupancy) and
+**GQA-grouped batched prefill/verify attention** on Helios `v4.15.0`
+(RTX 4060 Ti + RX 6700 XT).
+
+## Outcome
+
+- **Decode attention (`shaders/softmax_attn_static.{comp,spv}`):**
+  Each `K[t]` and `V[t]` row is read once per KV head and reused across all
+  `group = n_head / n_head_kv` query heads (`7` on `0.5B`/`7B`, `5` on
+  `14B`). Bindings `0..6` and the `32`-byte push-constant layout are
+  unchanged; offset `24` (formerly the unused `pos` push slot) carries the
+  packed dispatch descriptor `mode | (n_splits << 16)`.
+  - `q` is staged transposed in shared memory as two `vec4`s per head-dim
+    element; Phase A computes all group scores from a single K row load.
+  - Phase W uses `16` lanes per head for tile max and running online-softmax
+    `(m, l)` with shared-memory tree reductions; Phase V uses `vec4`
+    accumulators (`1` lane/d and `8` heads for `head_dim=128`, `2` lanes/d
+    and `4` heads each for `head_dim=64`) loading each V row element once.
+  - **Split-K over `t`** keeps SM occupancy high when `n_head_kv` is small:
+    target `~64` workgroups (`2` KV heads -> up to `32` splits, `4` -> `16`,
+    `8` -> `8`, capped by `capacity / 64` and `32`). Pass 1 writes partial
+    `(m, l, acc[d])` into the existing `scores` buffer (resized to
+    `n_head * 32 * (head_dim + 2)` floats); pass 2 merges splits in
+    deterministic split order. Small capacities use the direct one-pass
+    grid `[n_head_kv, 1, 1]` with no reduction dispatch.
+- **Batched attention (`embedded_attn_b64` in `hl/runner.hl`):**
+  Dispatch grid is now `[n_head_kv, batch, 1]`; each workgroup applies the
+  same grouped online-softmax tile algorithm for one query token and KV
+  head, reading K/V once per group instead of once per query head. Shared
+  `vec4` accumulators avoid local-memory spills; binding `4` (`scores_batch`)
+  is touched only to keep the pipeline layout alive.
+- **Parity:** short-context regression rows are byte-identical to Phase 7
+  (`0.5B` default `16` IDs, `7B P2` dual `k=6` `64` IDs, `14B P1` dual
+  `k=6` `64` IDs). Long-context IDs also match the Phase 7 binary on every
+  sampled row (`0.5B` `512/2048/4096/8192`, `7B` `512/2048`, `14B` `512`).
+- **Throughput:** `14B @ 8192` decode improves `9.85 -> 20.25 tok/s`
+  (`2.06x`) and prefill `153670 -> 74870 ms` (`2.05x`); `0.5B @ 8192`
+  decode improves `50.79 -> 256.00 tok/s` (`5.04x`) and prefill
+  `14550 -> 9520 ms` (`1.53x`).
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv
+spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+stat -c %s target/hl-runner
+
+# Short-context parity (0.5B default)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <0.5B-Q8_0.gguf> \
+  --prompt P1 --max-tokens 16
+
+# Dual-GPU speculative (7B P2 / 14B P1 k=6)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt P2 --max-tokens 64 --no-print-prompt \
+  --device 0 --draft-device 1 \
+  --draft <0.5B-Q8_0.gguf> --draft-k 6
+
+# Long-context sweep row
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt P1 --prompt-len 8192 --max-tokens 64 --no-print-prompt
+```
+
+## Long-context sweep: Antes (Phase 7) vs Después (Phase 8)
+
+`--prompt P1 --max-tokens 64 --no-print-prompt`; all rows `rc=0`, no OOM.
+Antes timings are the verified Phase 7 baselines (`prefill_ms` from the Phase
+6/7 runs, `decode_ms`/`decode_tok_s` from Phase 7). `ctx_capacity` and `f32`
+KV allocations are unchanged (`592/2128/4176/8272`, `kv_mib` main:
+`13.88/49.88/97.88/193.88` for `0.5B`, `64.75/232.75/456.75/904.75` for
+`7B`, `222.00/798.00/1566.00/3102.00` for `14B`).
+
+| Model | `prompt_len` | Antes `prefill_ms` (`prefill_tok_s`) | Después `prefill_ms` (`prefill_tok_s`) | Antes `decode_ms` (`decode_tok_s`) | Después `decode_ms` (`decode_tok_s`) | Decode delta |
+|---|---:|---:|---:|---:|---:|---:|
+| `0.5B Q8_0` | 512 | 250 (2048.00) | 230 (2226.09) | 240 (266.67) | 180 (355.56) | +33.3% |
+| `0.5B Q8_0` | 2048 | 1500 (1365.33) | 1180 (1735.59) | 440 (145.45) | 190 (336.84) | +131.6% |
+| `0.5B Q8_0` | 4096 | 4400 (930.91) | 3160 (1296.20) | 720 (88.89) | 210 (304.76) | +242.9% |
+| `0.5B Q8_0` | 8192 | 14550 (563.02) | 9520 (860.50) | 1260 (50.79) | 250 (256.00) | +404.0% |
+| `7B Q4_K_M` | 512 | 1520 (336.84) | 1380 (371.01) | 1240 (51.61) | 1140 (56.14) | +8.8% |
+| `7B Q4_K_M` | 2048 | 8520 (240.38) | 5960 (343.62) | 1630 (39.26) | 1200 (53.33) | +35.8% |
+| `7B Q4_K_M` | 4096 | 24330 (168.35) | 13480 (303.86) | 2160 (29.63) | 1280 (50.00) | +68.8% |
+| `7B Q4_K_M` | 8192 | 77380 (105.87) | 32100 (255.20) | 3200 (20.00) | 1430 (44.76) | +123.8% |
+| `14B Q4_K_M` | 512 | 3050 (167.87) | 2790 (183.51) | 2420 (26.45) | 2210 (28.96) | +9.5% |
+| `14B Q4_K_M` | 2048 | 17280 (118.52) | 12480 (164.10) | 3230 (19.81) | 2410 (26.56) | +34.1% |
+| `14B Q4_K_M` | 4096 | 49130 (83.37) | 29120 (140.66) | 4330 (14.78) | 2660 (24.06) | +62.8% |
+| `14B Q4_K_M` | 8192 | 153670 (53.31) | 74870 (109.42) | 6500 (9.85) | 3160 (20.25) | +105.6% |
+
+Short-context regression parity (byte-identical `generated_ids`):
+`0.5B` default `400 tok/s` (`12095, 13, 1084, ...`); `7B P2` dual `k=6`
+`160.00 tok/s` (`gamma=0.7222`); `14B P1` dual `k=6` `87.67 tok/s`
+(`gamma=0.7879`). The new `scores` scratch allocation is tiny
+(`n_head * 32 * (head_dim + 2) * 4 B`: `118272 B` for `0.5B`, `465920 B`
+for `7B`, `665600 B` for `14B`).
+
+## Remaining bottleneck (honest trade-off)
+
+- **`f32` KV VRAM ceiling is next.** At `8192` tokens `14B` already needs
+  `3102 MiB` of `f32` KV plus `~8.4 GiB` of weights; `16k` would need
+  `~6.2 GiB` KV (`~14.6 GiB` total, near the `16 GiB` RTX 4060 Ti limit) and
+  `32k` is impossible without `f16`/quantized KV (which touches all writers:
+  `q4_k_qkv`, `q8_0_qkv`, `rope`) or CPU swap.
+- **Decode is now close to the reduced-traffic roof on `14B @ 8192`:**
+  grouped KV traffic is `~3.1 GiB/token` (down from `~15.5 GiB/token`) plus
+  `~8.4 GiB/token` of weights = `~11.5 GiB/token`; `20.25 tok/s` is
+  `~57 ms/token` at `~200 GB/s` effective. Further decode gains need KV
+  quantization or weight throughput work, not more attention grouping.
+- **Prefill (`14B @ 8192` `74.87 s`) is now dominated by the batched
+  matmuls and the quadratic attention scan; the batched attention kernel
+  gained `~2x` from GQA grouping, and further prefill gains need batched
+  matmul tuning or query-token tiling across heads.**
+
+## Verification evidence (Phase 8)
+
+- `glslangValidator -V --target-env vulkan1.0 shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv`: PASS.
+- `spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv`: PASS.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (78 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1361224 B` (`1.30 MiB`).
+- Parity: `0.5B` default `16` IDs exact; `7B P2` dual `k=6` and
+  `14B P1` dual `k=6` `64` IDs byte-identical to the Phase 7 binary;
+  sampled long-context rows byte-identical too; long-context sweep
+  `512/2048/4096/8192` completed `rc=0` for `0.5B`, `7B`, and `14B`;
+  `hl/.helios` removed before final `git status`.
+- Only allowlisted files changed: `hl/runner.hl`, `hl/README.md`,
+  `shaders/softmax_attn_static.comp`, `shaders/softmax_attn_static.spv`.
+
+---
+
 # Pure Helios (`.hl`) Phase 7 — Async Multi-GPU Overlap & Online-Softmax Attention
 
 Pure Helios Qwen2.5 inference runner with **single-pass online-softmax

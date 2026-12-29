@@ -182,6 +182,7 @@ struct Batch {
     bparams_host: Integer,
     push4: Integer,
     cmds: List<Integer>,
+    prefill_cmds: List<Integer>,
     bmax: Integer
 }
 
@@ -198,7 +199,10 @@ struct ModelArgs {
     max_tokens: Integer,
     prompt_name: Text,
     device: Integer,
-    draft_device: Integer
+    draft_device: Integer,
+    prompt_len: Integer,
+    ctx: Integer,
+    no_print_prompt: Boolean
 }
 
 fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
@@ -1506,6 +1510,9 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let prompt_name = "P1";
     let device = 0;
     let draft_device = -1;
+    let prompt_len = 0;
+    let ctx = 0;
+    let no_print_prompt = false;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -1541,6 +1548,26 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
                 return Error("missing value for --prompt");
             }
             prompt_name = argv[i];
+        } else if a == "--prompt-len" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --prompt-len");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { prompt_len = v; }
+                case Error(e): { return Error(std::text::concat("bad --prompt-len: ", e)); }
+            }
+        } else if a == "--ctx" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --ctx");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { ctx = v; }
+                case Error(e): { return Error(std::text::concat("bad --ctx: ", e)); }
+            }
+        } else if a == "--no-print-prompt" {
+            no_print_prompt = true;
         } else if a == "--device" {
             i = i + 1;
             if i >= n {
@@ -1572,6 +1599,12 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     if draft_k < 1 || draft_k > 12 {
         return Error("--draft-k must be in 1..=12");
     }
+    if prompt_len < 0 {
+        return Error("--prompt-len must be >= 0");
+    }
+    if ctx < 0 {
+        return Error("--ctx must be >= 0");
+    }
     if device < 0 {
         return Error("--device must be >= 0");
     }
@@ -1585,7 +1618,10 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         max_tokens: max_tokens,
         prompt_name: prompt_name,
         device: device,
-        draft_device: draft_device
+        draft_device: draft_device,
+        prompt_len: prompt_len,
+        ctx: ctx,
+        no_print_prompt: no_print_prompt
     });
 }
 
@@ -1803,6 +1839,7 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     let idx_host = std::bytes::new(bmax * 4, 0)?;
     let x_host = std::bytes::new(bmax * st.n_embd * 4, 0)?;
     let cmds: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let prefill_cmds: List<Integer> = std::list::repeat(bmax + 1, 0);
     return Ok(record Batch {
         sh_q4_mm: sh_q4_mm,
         sh_q6_mm: sh_q6_mm,
@@ -1838,11 +1875,12 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
         bparams_host: bparams_host,
         push4: push4,
         cmds: cmds,
+        prefill_cmds: prefill_cmds,
         bmax: bmax
     });
 }
 
-fn record_batch_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, Text> with sys, fs {
+fn record_batch_cmd(st: State, b: Batch, batch: Integer, with_head: Boolean) -> Result<Integer, Text> with sys, fs {
     let cmd = std::gpu::cmd_begin(st.device)?;
     if b.sh_embed != 0 {
         let blocks_row = st.n_embd / 256;
@@ -1951,6 +1989,9 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, Text
         std::gpu::cmd_barrier(cmd)?;
         layer = layer + 1;
     }
+    if !with_head {
+        return Ok(cmd);
+    }
 
     // Output RMSNorm, batched output projection, batched greedy argmax.
     push::u32_le(st.push16, 0, st.n_embd)?;
@@ -1973,10 +2014,19 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, Text
 fn prewarm_batch(st: State, b: Batch, bmax_used: Integer) -> Result<Boolean, Text> with sys, fs {
     let i = 1;
     while i <= bmax_used {
-        let cmd = record_batch_cmd(st, b, i)?;
+        let cmd = record_batch_cmd(st, b, i, true)?;
         std::list::set(b.cmds, i, cmd);
         i = i + 1;
     }
+    return Ok(true);
+}
+
+fn prewarm_prefill(st: State, b: Batch, batch_size: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch_size < 1 || batch_size > b.bmax {
+        return Error("prefill: chunk size outside prepared range");
+    }
+    let cmd = record_batch_cmd(st, b, batch_size, false)?;
+    std::list::set(b.prefill_cmds, batch_size, cmd);
     return Ok(true);
 }
 
@@ -2018,6 +2068,55 @@ fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integ
     return Ok(out);
 }
 
+fn run_batch_prefill(st: State, b: Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch < 1 || batch > b.bmax {
+        return Error("prefill: chunk size outside prepared range");
+    }
+    let cmd = b.prefill_cmds[batch];
+    if cmd == 0 {
+        return Error("prefill: chunk command not recorded");
+    }
+    if b.sh_embed != 0 {
+        let t = 0;
+        while t < batch {
+            push::u32_le(b.tok_host, t * 4, tokens[token_start + t])?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b.tok_buf, 0, b.tok_host, 0, batch * 4)?;
+    } else {
+        let t = 0;
+        while t < batch {
+            dequant_embedding_at(st, tokens[token_start + t], b.x_host, t * st.n_embd * 4)?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b.x_batch, 0, b.x_host, 0, batch * st.n_embd * 4)?;
+    }
+    push::u32_le(b.bparams_host, 0, start_pos)?;
+    push::u32_le(b.bparams_host, 4, start_pos)?;
+    std::gpu::buffer_write_bytes(b.bparams_buf, 0, b.bparams_host, 0, 8)?;
+    std::gpu::cmd_submit_wait(cmd)?;
+    return Ok(true);
+}
+
+// Chunked prefill over tokens [0, prompt_len-2], then the final token on the
+// single-token path so output.weight/argmax is computed only for it.
+fn prefill_tokens_batched(st: State, b: Batch, fwd_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+    let total = prompt_len - 1;
+    let off = 0;
+    while off + chunk <= total {
+        run_batch_prefill(st, b, prompt, off, chunk, off)?;
+        off = off + chunk;
+    }
+    let rem = total - off;
+    if rem > 0 {
+        run_batch_prefill(st, b, prompt, off, rem, off)?;
+        off = off + rem;
+    }
+    let last_pos = prompt_len - 1;
+    let produced = run_token(st, fwd_cmd, prompt[last_pos], last_pos, true, replay_check)?;
+    return Ok(produced);
+}
+
 fn free_batch_shader_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
     let i = 0;
     while i < std::list::len(handles) {
@@ -2036,6 +2135,13 @@ fn free_batch(b: Batch) -> Result<Boolean, Text> with sys, fs {
             std::gpu::cmd_free(b.cmds[i])?;
         }
         i = i + 1;
+    }
+    let pi = 0;
+    while pi < std::list::len(b.prefill_cmds) {
+        if b.prefill_cmds[pi] != 0 {
+            std::gpu::cmd_free(b.prefill_cmds[pi])?;
+        }
+        pi = pi + 1;
     }
     std::gpu::shader_free(b.sh_rmsnorm)?;
     std::gpu::shader_free(b.sh_rope)?;
@@ -2169,12 +2275,34 @@ fn run() -> Result<Text, Text> with sys, fs {
     let device = args.device;
     let draft_device = args.draft_device;
     let prompt = prompt_ids_for(args.prompt_name)?;
+    let base_prompt = prompt;
+    let base_len = std::list::len(base_prompt);
+    if args.prompt_len > 0 {
+        let expanded: List<Integer> = [];
+        let pi0 = 0;
+        while pi0 < args.prompt_len {
+            std::list::push(expanded, base_prompt[pi0 % base_len]);
+            pi0 = pi0 + 1;
+        }
+        prompt = expanded;
+    }
     let prompt_len = std::list::len(prompt);
     let need_positions = prompt_len + max_tokens + 8;
-    let capacity = 32;
-    while capacity < need_positions {
-        capacity = capacity + 16;
+    if args.ctx > 0 && args.ctx < need_positions {
+        return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
     }
+    let capacity = 32;
+    if args.ctx > 0 {
+        capacity = args.ctx;
+    } else {
+        while capacity < need_positions {
+            capacity = capacity + 16;
+        }
+    }
+    let batched_prefill = prompt_len > 16;
+    let prefill_chunk = 16;
+    let prefill_total = prompt_len - 1;
+    let prefill_rem = prefill_total % prefill_chunk;
     let spv_dir = spv_dir_path();
 
     print(std::text::concat("main_device: ", std::text::from_int(device)));
@@ -2228,54 +2356,96 @@ fn run() -> Result<Text, Text> with sys, fs {
         bparams_host: 0,
         push4: 0,
         cmds: std::list::repeat(0, 0),
+        prefill_cmds: std::list::repeat(0, 0),
         bmax: 0
     };
     let has_draft = draft_path != "";
     let draft_state = st;
     let draft_cmd = fwd_cmd;
+    let draft_batch = batch;
     if has_draft {
         let draft_loaded = load_model(draft_path, "draft_", draft_device, capacity, true)?;
-        let need = scan_needs(g);
-        batch = create_batch(st, spv_dir, draft_k + 1, capacity, need.q8, need.q4, need.q6)?;
-        prewarm_batch(st, batch, draft_k + 1)?;
-        print(std::text::concat("batch_verify_cmds: ", std::text::from_int(draft_k + 1)));
         draft_state = draft_loaded.st;
         draft_cmd = draft_loaded.fwd_cmd;
+        let draft_g = draft_loaded.g;
+        if batched_prefill {
+            let dneed = scan_needs(draft_g);
+            draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, dneed.q8, dneed.q4, dneed.q6)?;
+            prewarm_prefill(draft_state, draft_batch, prefill_chunk)?;
+            if prefill_rem > 0 {
+                prewarm_prefill(draft_state, draft_batch, prefill_rem)?;
+            }
+        }
+    }
+    let main_bmax = 0;
+    if has_draft {
+        main_bmax = draft_k + 1;
+    }
+    if batched_prefill && main_bmax < prefill_chunk {
+        main_bmax = prefill_chunk;
+    }
+    if main_bmax > 0 {
+        let need = scan_needs(g);
+        batch = create_batch(st, spv_dir, main_bmax, capacity, need.q8, need.q4, need.q6)?;
+        if has_draft {
+            prewarm_batch(st, batch, draft_k + 1)?;
+            print(std::text::concat("batch_verify_cmds: ", std::text::from_int(draft_k + 1)));
+        }
+        if batched_prefill {
+            prewarm_prefill(st, batch, prefill_chunk)?;
+            if prefill_rem > 0 {
+                prewarm_prefill(st, batch, prefill_rem)?;
+            }
+        }
     }
     let t_load_end = std::sysmon::uptime();
 
-    let prompt_text = "";
-    let pi = 0;
-    while pi < prompt_len {
-        let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
-        prompt_text = std::text::concat(prompt_text, piece);
-        pi = pi + 1;
+    print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
+    print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+    let kv_bytes_alloc = 2 * st.n_layer * st.kv_dim * capacity * 4;
+    print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
+    let print_prompt = !args.no_print_prompt && prompt_len <= 64;
+    if print_prompt {
+        let prompt_text = "";
+        let pi = 0;
+        while pi < prompt_len {
+            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
+            prompt_text = std::text::concat(prompt_text, piece);
+            pi = pi + 1;
+        }
+        print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+        print("prompt_text:");
+        print(prompt_text);
     }
-    print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
-    print("prompt_text:");
-    print(prompt_text);
 
     let t_prefill_start = std::sysmon::uptime();
     let first_index = -1;
-    let ppos = 0;
-    while ppos < prompt_len {
-        let want = ppos == prompt_len - 1;
-        let produced = run_token(st, fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
-        if want {
-            first_index = produced;
-        }
-        ppos = ppos + 1;
-    }
     let draft_first = -1;
-    if has_draft {
-        let dp = 0;
-        while dp < prompt_len {
-            let want = dp == prompt_len - 1;
-            let produced = run_token(draft_state, draft_cmd, prompt[dp], dp, want, dp == 0)?;
+    if batched_prefill {
+        first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_chunk, true)?;
+        if has_draft {
+            draft_first = prefill_tokens_batched(draft_state, draft_batch, draft_cmd, prompt, prompt_len, prefill_chunk, true)?;
+        }
+    } else {
+        let ppos = 0;
+        while ppos < prompt_len {
+            let want = ppos == prompt_len - 1;
+            let produced = run_token(st, fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
             if want {
-                draft_first = produced;
+                first_index = produced;
             }
-            dp = dp + 1;
+            ppos = ppos + 1;
+        }
+        if has_draft {
+            let dp = 0;
+            while dp < prompt_len {
+                let want = dp == prompt_len - 1;
+                let produced = run_token(draft_state, draft_cmd, prompt[dp], dp, want, dp == 0)?;
+                if want {
+                    draft_first = produced;
+                }
+                dp = dp + 1;
+            }
         }
     }
     print("cmd_replay_ok: true");
@@ -2479,6 +2649,10 @@ fn run() -> Result<Text, Text> with sys, fs {
     let decode_s = (t_decode_end - t_prefill_end) / 1.0second;
     let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
     let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+    let prefill_tok_s = 0.0;
+    if prefill_s > 0.0 {
+        prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
+    }
     let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
     let gen_count = std::list::len(generated);
     let tok_per_s = 0.0;
@@ -2492,6 +2666,7 @@ fn run() -> Result<Text, Text> with sys, fs {
     print(gen_text);
     print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
     print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+    print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
     if has_draft {
@@ -2514,8 +2689,11 @@ fn run() -> Result<Text, Text> with sys, fs {
         print(std::text::concat("spec_verify_ms: ", std::text::from_real(verify_ms)));
     }
 
-    if has_draft {
+    if main_bmax > 0 {
         free_batch(batch)?;
+    }
+    if has_draft && batched_prefill {
+        free_batch(draft_batch)?;
     }
     std::gpu::cmd_free(fwd_cmd)?;
     free_state(st)?;

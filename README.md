@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-1.23%20MiB%20(%3C%201.35%20MB)-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-1.25%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), and **batched speculative draft/verify** — all compiled to a **single 1,285,920 B (`1.23 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, and **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)** — all compiled to a **single 1,308,160 B (`1.25 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,15 +26,16 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14 tok/s` | **`98.46–128.00 tok/s`** *(up to `130.6` P2)* | **`29.91–32.00 tok/s`** | **`85.33 tok/s`** *(up to `86.5` P1)* | **`1,285,920 B` (`1.23 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`86.49–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`1,308,160 B` (`1.25 MiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | `1,627,672 B` (`1.55 MiB`) |
 
-### Speculative Breakdown (Single-GPU, 64 tok, `temp = 0.0`, Audited Live)
-- **`7B Q4_K_M` `P1` (`k=4`):** `56.14` → **`98.46 tok/s`** (`gamma = 0.6027`, `draft = 150 ms`, `catchup = 60 ms`, `verify = 440 ms`, exact ID parity).
-- **`7B Q4_K_M` `P2` (`k=6`):** `51.61` → **`128.00 tok/s`** (`gamma = 0.7222`, `draft = 170 ms`, `catchup = 50 ms`, `verify = 280 ms`, exact ID parity).
-- **`14B Q4_K_M` `P1` (`k=6`):** `29.91` → **`85.33 tok/s`** (`gamma = 0.7879`, `draft = 140 ms`, `catchup = 40 ms`, `verify = 570 ms`, exact ID parity — **2.84× `llama.cpp` CUDA**).
+### Speculative Breakdown (64 tok, `temp = 0.0`, RTX 4060 Ti + RX 6700 XT, Audited Live)
+- **`7B Q4_K_M` `P2` (`k=6`, dual-GPU):** `130.61` single → **`160.00 tok/s`** dual (**`+22.5%`**, `gamma = 0.7222`, `catchup = 0 ms`, `overlap = 240–280 ms`, exact ID parity).
+- **`7B Q4_K_M` `P2` (`k=4`, dual-GPU):** `114.29` single → **`142.22 tok/s`** dual (**`+24.4%`**, exact ID parity).
+- **`14B Q4_K_M` `P1` (`k=6`, dual-GPU):** `85.33` single → **`86.49–87.67 tok/s`** dual (`gamma = 0.7879`, `overlap = 440–460 ms`, exact ID parity — **`2.88–2.92×` `llama.cpp` CUDA**).
+- **`14B Q4_K_M` `P2` (`k=6`, dual-GPU):** `72.73` single → **`78.05 tok/s`** dual (**`+7.3%`**, exact ID parity).
 
 ### Key Numbers
 - **Single-process `14B Q4_K_M` solo:** matches/beats `llama.cpp` CUDA (`30.03 tok/s`) in a **`1.20 MiB` pure-Helios binary**; **2.84× faster** with batched speculative decoding.
@@ -56,7 +57,7 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt` using chunked bat
 | `14B Q4_K_M` | `167.9 / 26.5 tok/s` | `118.5 / 19.8 tok/s` | `83.4 / 14.7 tok/s` | `53.3 / 9.7 tok/s` | `3,102.0 MiB` |
 | `14B Q4_K_M` + spec `k=6` | — | — | `76.4 / 28.4 tok/s` *(cyclic P1)* | — | `1,566.0 MiB` (`4k`) |
 
-> **Current long-context bottleneck:** The `10×` decode drop on `0.5B` (`400 → 40.8 tok/s` at `8k` despite only `193.9 MiB` of KV) shows the **attention kernel** (not weight bandwidth) dominates long context today. Next target: FlashAttention / online-softmax tiled attention + `f16`/`Q8_0` KV cache.
+> **Long-context gains & next lever:** Online-softmax `softmax_attn_static` (Phase 7) lifted `0.5B` by **`+8.3%` (`512`) → `+24.6%` (`8192`: `40.8 → 50.8 tok/s`)** and `7B` by `+0.8%..+2.2%`. Remaining bottleneck: **GQA KV amplification** — dispatching `[n_head, 1, 1]` makes `7×` (`0.5B`/`7B`) or `5×` (`14B`) query heads re-read identical K/V rows (`~16 GiB/tok` redundant reads on `14B @ 8k`). Next target: GQA-grouped attention (`[n_head_kv, 1, 1]`) + `f16`/`Q8_0` KV cache.
 
 ---
 
@@ -75,7 +76,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~1.23 MiB)
+# Compile native binary (~1.25 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -113,7 +114,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `75 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `77 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

@@ -1,12 +1,13 @@
 // hl/server.hl — Pure Helios OpenAI-compatible HTTP/1.1 server.
 //
 // Standalone server built on std::http (serve_init / serve_step /
-// respond_async / serve_close) and std::json. It shells out to the
-// compiled target/hl-runner for inference, so it stays pure Helios with
-// zero C, Python, Node or Rust glue.
+// respond_async / serve_close) and std::json. It starts one resident
+// target/hl-runner daemon over a Unix socket (model loaded once) and
+// forwards prompts per request, so it stays pure Helios with zero C,
+// Python, Node or Rust glue.
 //
-// Effects: net (listener), sys (runner process, signals), fs (startup
-// validation of model and runner paths), time (response timestamps).
+// Effects: net (listener + runner socket), sys (runner process, signals),
+// fs (startup validation and runner socket cleanup), time (timestamps).
 
 struct ServerConfig {
     host: Text,
@@ -14,7 +15,8 @@ struct ServerConfig {
     model_path: Text,
     runner_path: Text,
     kv_dtype: Text,
-    max_tokens_cap: Integer
+    max_tokens_cap: Integer,
+    ctx: Integer
 }
 
 struct GenOptions {
@@ -26,23 +28,43 @@ struct GenOptions {
 struct GenRequest {
     prompt: Text,
     max_tokens: Integer,
-    temperature: Real
+    temperature: Real,
+    stream: Boolean,
+    tools_present: Boolean,
+    tools_json: Text
 }
 
 struct EngineResult {
     text: Text,
+    pieces: List<Text>,
     prompt_tokens: Integer,
     completion_tokens: Integer,
     load_ms: Real,
     prefill_ms: Real,
     prefill_tok_per_s: Real,
     decode_ms: Real,
-    tok_per_s: Real
+    tok_per_s: Real,
+    finish: Text
 }
 
 struct HttpResponse {
     status: Integer,
+    content_type: Text,
     body: Text
+}
+
+struct ToolCall {
+    found: Boolean,
+    id: Text,
+    name: Text,
+    arguments: Text
+}
+
+struct RunnerSession {
+    sock_path: Text,
+    pid: Integer,
+    log_path: Text,
+    err_path: Text
 }
 
 // JSON string escaping: stringify_map does the escaping of the runtime,
@@ -55,12 +77,6 @@ fn json_escape(s: Text) -> Text {
         return "";
     }
     return std::text::slice(quoted, 6, n - 2);
-}
-
-// POSIX shell single-quote: every argument reaches the runner as one
-// literal word, never as shell syntax.
-fn shell_quote(s: Text) -> Text {
-    return "'" + std::text::replace(s, "'", "'\\''") + "'";
 }
 
 fn basename(path: Text) -> Text {
@@ -120,7 +136,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let runner_path = "target/hl-runner";
     let kv_dtype = "f32";
-    let max_tokens_cap = 256;
+    let max_tokens_cap = 1024;
+    let ctx = 8192;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -161,6 +178,13 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { max_tokens_cap = v; }
                 case Error(e): { return Error("bad --max-tokens: " + e); }
             }
+        } else if a == "--ctx" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --ctx"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { ctx = v; }
+                case Error(e): { return Error("bad --ctx: " + e); }
+            }
         } else {
             return Error("unknown argument: " + a);
         }
@@ -174,6 +198,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     }
     if max_tokens_cap < 1 || max_tokens_cap > 4096 {
         return Error("--max-tokens cap must be in 1..=4096");
+    }
+    if ctx < 16 || ctx > 65536 {
+        return Error("--ctx must be in 16..=65536");
     }
     if model_path == "" {
         return Error("--model must not be empty");
@@ -193,7 +220,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         model_path: model_path,
         runner_path: runner_path,
         kv_dtype: kv_dtype,
-        max_tokens_cap: max_tokens_cap
+        max_tokens_cap: max_tokens_cap,
+        ctx: ctx
     });
 }
 
@@ -240,9 +268,6 @@ fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
             }
         }
         case Error(_): { }
-    }
-    if stream {
-        return Error("stream=true is not supported (non-streaming only)");
     }
     return Ok(record GenOptions {
         max_tokens: max_tokens,
@@ -334,9 +359,8 @@ fn extract_chat_prompt(body: Text) -> Result<Text, Text> {
     if !std::text::starts_with(std::text::trim(messages_raw), "[") {
         return Error("messages must be an array");
     }
+    let prompt = "";
     let count = 0;
-    let last_content = "";
-    let last_user = "";
     let i = 0;
     let more = true;
     while i < 256 && more {
@@ -367,10 +391,7 @@ fn extract_chat_prompt(body: Text) -> Result<Text, Text> {
             if content == "" {
                 return Error("message content must not be empty");
             }
-            if msg_role == "user" {
-                last_user = content;
-            }
-            last_content = content;
+            prompt = prompt + "<|im_start|>" + msg_role + "\n" + content + "<|im_end|>\n";
             count = count + 1;
         } else {
             more = false;
@@ -390,10 +411,8 @@ fn extract_chat_prompt(body: Text) -> Result<Text, Text> {
     if count == 0 {
         return Error("messages must be a non-empty array");
     }
-    if last_user != "" {
-        return Ok(last_user);
-    }
-    return Ok(last_content);
+    prompt = prompt + "<|im_start|>assistant\n";
+    return Ok(prompt);
 }
 
 fn extract_completion_prompt(body: Text) -> Result<Text, Text> {
@@ -455,10 +474,26 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
         case Ok(o): { opts = o; }
         case Error(e): { return Error(e); }
     }
+    let tools_present = false;
+    let tools_json = "";
+    match std::json::get(body, "tools") {
+        case Ok(v): {
+            if !std::text::starts_with(std::text::trim(v), "[") {
+                return Error("tools must be an array");
+            }
+            tools_json = v;
+            tools_present = true;
+        }
+        case Error(_): { }
+    }
     let prompt = "";
     match extract_chat_prompt(body) {
         case Ok(p): { prompt = p; }
         case Error(e): { return Error(e); }
+    }
+    if tools_present {
+        let tool_system = "<|im_start|>system\nYou are a helpful assistant. You have access to the following tools. When you need to call a tool, respond ONLY with a single <tool_call>{\"name\":\"<tool name>\",\"arguments\":{...}}</tool_call> block using the exact argument names and types of the schema. Do not write any other text.\nAvailable tools (JSON schemas):\n" + tools_json + "<|im_end|>\n";
+        prompt = tool_system + prompt;
     }
     if std::text::length(prompt) > 65536 {
         return Error("prompt too large (max 65536 bytes)");
@@ -466,7 +501,10 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
     return Ok(record GenRequest {
         prompt: prompt,
         max_tokens: opts.max_tokens,
-        temperature: opts.temperature
+        temperature: opts.temperature,
+        stream: opts.stream,
+        tools_present: tools_present,
+        tools_json: tools_json
     });
 }
 
@@ -493,155 +531,227 @@ fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text
     return Ok(record GenRequest {
         prompt: prompt,
         max_tokens: opts.max_tokens,
-        temperature: opts.temperature
+        temperature: opts.temperature,
+        stream: opts.stream,
+        tools_present: false,
+        tools_json: ""
     });
 }
 
-fn find_line_value(lines: List<Text>, prefix: Text) -> Result<Text, Text> {
-    let i = 0;
-    let n = std::list::len(lines);
-    while i < n {
-        let line = std::list::get(lines, i);
-        if std::text::starts_with(line, prefix) {
-            return Ok(std::text::trim(std::text::slice(line, std::text::length(prefix), std::text::length(line))));
-        }
-        i = i + 1;
+fn json_num(text: Text, path: Text, fallback: Real) -> Real {
+    let out = fallback;
+    match std::json::get_number(text, path) {
+        case Ok(v): { out = v; }
+        case Error(_): { }
     }
-    return Error("missing line: " + prefix);
+    return out;
 }
 
-fn field_int(lines: List<Text>, prefix: Text) -> Integer {
-    match find_line_value(lines, prefix) {
-        case Ok(v): {
-            match std::text::parse_int(v) {
-                case Ok(x): { return x; }
-                case Error(_): { return 0; }
-            }
-        }
-        case Error(_): { return 0; }
+fn json_str(text: Text, path: Text, fallback: Text) -> Text {
+    let out = fallback;
+    match std::json::get(text, path) {
+        case Ok(v): { out = v; }
+        case Error(_): { }
     }
-    return 0;
+    return out;
 }
 
-fn field_real(lines: List<Text>, prefix: Text) -> Real {
-    match find_line_value(lines, prefix) {
-        case Ok(v): {
-            match std::text::parse_real(v) {
-                case Ok(x): { return x; }
-                case Error(_): { return 0.0; }
-            }
-        }
-        case Error(_): { return 0.0; }
+fn runner_start(cfg: ServerConfig) -> Result<RunnerSession, Text> with sys, fs, net, time {
+    let pid_self = std::process::current_pid();
+    let sock = "/tmp/hl-runner-" + std::text::from_int(pid_self) + ".sock";
+    let log_path = "/tmp/hl-runner-" + std::text::from_int(pid_self) + ".log";
+    let err_path = "/tmp/hl-runner-" + std::text::from_int(pid_self) + ".err";
+    match std::filesystem::remove_file(sock) {
+        case Ok(_): { }
+        case Error(_): { }
     }
-    return 0.0;
-}
-
-fn run_engine(cfg: ServerConfig, prompt: Text, max_tokens: Integer) -> Result<EngineResult, Text> with sys {
     let backend = std::env::get_or("HELIOS_GPU_BACKEND", "vulkan");
     if backend == "" {
         backend = "vulkan";
     }
-    let cmd = "HELIOS_GPU_BACKEND=" + shell_quote(backend) + " "
-        + shell_quote(cfg.runner_path) + " "
-        + shell_quote(cfg.model_path)
-        + " --prompt " + shell_quote(prompt)
-        + " --max-tokens " + std::text::from_int(max_tokens)
-        + " --kv-dtype " + shell_quote(cfg.kv_dtype)
-        + " 2>&1; echo \"__HL_RC__$?\"";
-    match std::process::run(cmd) {
-        case Error(reason): { return Error("engine invocation failed: " + reason); }
-        case Ok(output): {
-            let lines = std::text::split(output, "\n");
-            let rc = -1;
-            let i = 0;
-            while i < std::list::len(lines) {
-                let line = std::list::get(lines, i);
-                if std::text::starts_with(line, "__HL_RC__") {
-                    let digits = std::text::slice(line, 9, std::text::length(line));
-                    match std::text::parse_int(std::text::trim(digits)) {
-                        case Ok(v): { rc = v; }
-                        case Error(_): { }
-                    }
-                }
-                i = i + 1;
+    let args: List<Text> = [
+        "HELIOS_GPU_BACKEND=" + backend,
+        cfg.runner_path,
+        cfg.model_path,
+        "--serve-unix",
+        sock,
+        "--ctx",
+        std::text::from_int(cfg.ctx),
+        "--kv-dtype",
+        cfg.kv_dtype,
+        "--max-tokens",
+        std::text::from_int(cfg.max_tokens_cap)
+    ];
+    let pid = 0;
+    match std::process::spawn_daemon("env", args, log_path, err_path) {
+        case Ok(p): { pid = p; }
+        case Error(e): { return Error("cannot start resident runner: " + e); }
+    }
+    let sleeper = std::eventloop::create()?;
+    let ready = false;
+    let deadline = std::datetime::monotonic_ns() + 180000000000;
+    while !ready && std::datetime::monotonic_ns() < deadline {
+        if std::filesystem::exists(sock) {
+            ready = true;
+        } else {
+            let alive = false;
+            match std::process::is_alive(pid) {
+                case Ok(v): { alive = v; }
+                case Error(_): { alive = false; }
             }
-            if rc < 0 {
-                return Error("engine output missing exit status");
-            }
-            if rc != 0 {
+            if !alive {
+                let _closed = std::eventloop::close(sleeper)?;
                 let detail = "";
-                let di = 0;
-                while di < std::list::len(lines) {
-                    let line = std::list::get(lines, di);
-                    if !std::text::starts_with(line, "__HL_RC__") {
-                        if detail == "" {
-                            detail = line;
-                        } else {
-                            detail = detail + "\n" + line;
-                        }
-                    }
-                    di = di + 1;
+                match std::filesystem::read_text(err_path) {
+                    case Ok(v): { detail = v; }
+                    case Error(_): { }
                 }
-                detail = std::text::trim(detail);
+                match std::filesystem::read_text(log_path) {
+                    case Ok(v): { detail = detail + "\n" + v; }
+                    case Error(_): { }
+                }
                 let n = std::text::length(detail);
-                if n > 800 {
-                    detail = std::text::slice(detail, n - 800, n);
+                if n > 600 {
+                    detail = std::text::slice(detail, n - 600, n);
                 }
-                return Error("engine failed (exit " + std::text::from_int(rc) + "): " + detail);
+                return Error("resident runner exited before serving: " + detail);
             }
-            let text = "";
-            let start = -1;
-            let gi = 0;
-            let searching = true;
-            while gi < std::list::len(lines) && searching {
-                if std::list::get(lines, gi) == "generated_text:" {
-                    start = gi;
-                    searching = false;
-                } else {
-                    gi = gi + 1;
-                }
-            }
-            if start < 0 {
-                return Error("engine output missing generated_text");
-            }
-            let k = start + 1;
-            let first = true;
-            let done = false;
-            while k < std::list::len(lines) && !done {
-                let line = std::list::get(lines, k);
-                if std::text::starts_with(line, "load_ms:") {
-                    done = true;
-                } else {
-                    if first {
-                        text = line;
-                        first = false;
-                    } else {
-                        text = text + "\n" + line;
-                    }
-                }
-                k = k + 1;
-            }
-            let has_generated_tokens = false;
-            match find_line_value(lines, "generated_tokens: ") {
-                case Ok(_): { has_generated_tokens = true; }
+            match std::eventloop::poll(sleeper, 50) {
+                case Ok(_): { }
                 case Error(_): { }
             }
-            if !has_generated_tokens {
-                return Error("engine output missing generated_tokens");
-            }
-            return Ok(record EngineResult {
-                text: text,
-                prompt_tokens: field_int(lines, "prompt_tokens: "),
-                completion_tokens: field_int(lines, "generated_tokens: "),
-                load_ms: field_real(lines, "load_ms: "),
-                prefill_ms: field_real(lines, "prefill_ms: "),
-                prefill_tok_per_s: field_real(lines, "prefill_tok_per_s: "),
-                decode_ms: field_real(lines, "decode_ms: "),
-                tok_per_s: field_real(lines, "tok_per_s: ")
-            });
         }
     }
-    return Error("engine invocation failed");
+    let _closed = std::eventloop::close(sleeper)?;
+    if !ready {
+        match std::process::terminate(pid) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+        return Error("resident runner did not become ready in time");
+    }
+    return Ok(record RunnerSession {
+        sock_path: sock,
+        pid: pid,
+        log_path: log_path,
+        err_path: err_path
+    });
+}
+
+fn runner_stop(sess: RunnerSession) -> Result<Boolean, Text> with sys, fs {
+    match std::process::terminate(sess.pid) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::filesystem::remove_file(sess.sock_path) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::filesystem::remove_file(sess.log_path) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::filesystem::remove_file(sess.err_path) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    return Ok(true);
+}
+
+fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<EngineResult, Text> with net, time {
+    let stream = std::socket::unix_connect(sess.sock_path)?;
+    let req_line = "{\"prompt\":\"" + json_escape(prompt)
+        + "\",\"max_tokens\":" + std::text::from_int(max_tokens) + "}\n";
+    match std::socket::unix_write(stream, req_line) {
+        case Ok(_): { }
+        case Error(e): {
+            match std::socket::unix_close(stream) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+            return Error("runner write failed: " + e);
+        }
+    }
+    let sleeper = std::eventloop::create()?;
+    let buf = "";
+    let pieces: List<Text> = [];
+    let got_done = false;
+    let done_line = "";
+    let err = "";
+    let deadline = std::datetime::monotonic_ns() + 600000000000;
+    while !got_done && err == "" && std::datetime::monotonic_ns() < deadline {
+        match std::socket::unix_read(stream, 65536) {
+            case Ok(chunk): {
+                buf = buf + chunk;
+                let scanning = true;
+                while scanning {
+                    match std::text::index_of(buf, "\n") {
+                        case Ok(idx): {
+                            let line = std::text::slice(buf, 0, idx);
+                            buf = std::text::slice(buf, idx + 1, std::text::length(buf));
+                            if std::json::is_valid(line) {
+                                let ev = "";
+                                match std::json::get(line, "event") {
+                                    case Ok(v): { ev = v; }
+                                    case Error(_): { }
+                                }
+                                if ev == "token" {
+                                    let piece = json_str(line, "text", "");
+                                    std::list::push(pieces, piece);
+                                } else if ev == "done" {
+                                    got_done = true;
+                                    done_line = line;
+                                    scanning = false;
+                                } else if ev == "error" {
+                                    err = json_str(line, "error", "runner error");
+                                    scanning = false;
+                                }
+                            }
+                        }
+                        case Error(_): { scanning = false; }
+                    }
+                }
+            }
+            case Error(e): {
+                if e == "the stream carries no byte" {
+                    match std::eventloop::poll(sleeper, 2) {
+                        case Ok(_): { }
+                        case Error(_): { }
+                    }
+                } else {
+                    err = "runner read failed: " + e;
+                }
+            }
+        }
+    }
+    match std::eventloop::close(sleeper) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::socket::unix_close(stream) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    if err != "" {
+        return Error(err);
+    }
+    if !got_done {
+        return Error("runner request timed out");
+    }
+    let text = json_str(done_line, "text", "");
+    let finish = json_str(done_line, "finish", "stop");
+    return Ok(record EngineResult {
+        text: text,
+        pieces: pieces,
+        prompt_tokens: std::math::to_int(json_num(done_line, "prompt_tokens", 0.0)),
+        completion_tokens: std::math::to_int(json_num(done_line, "completion_tokens", 0.0)),
+        load_ms: json_num(done_line, "load_ms", 0.0),
+        prefill_ms: json_num(done_line, "prefill_ms", 0.0),
+        prefill_tok_per_s: json_num(done_line, "prefill_tok_per_s", 0.0),
+        decode_ms: json_num(done_line, "decode_ms", 0.0),
+        tok_per_s: json_num(done_line, "tok_per_s", 0.0),
+        finish: finish
+    });
 }
 
 fn error_response(status: Integer, message: Text, code: Text) -> HttpResponse {
@@ -652,7 +762,30 @@ fn error_response(status: Integer, message: Text, code: Text) -> HttpResponse {
     let body = "{\"error\":{\"message\":\"" + json_escape(message)
         + "\",\"type\":\"" + kind
         + "\",\"code\":\"" + json_escape(code) + "\"}}";
-    return record HttpResponse { status: status, body: body };
+    return record HttpResponse { status: status, content_type: "application/json", body: body };
+}
+
+fn engine_error_response(e: Text) -> HttpResponse {
+    if std::text::contains(e, "resident context") {
+        return error_response(400, e, "context_exceeded");
+    }
+    return error_response(500, e, "engine_error");
+}
+
+fn empty_engine_result() -> EngineResult {
+    let empty_pieces: List<Text> = [];
+    return record EngineResult {
+        text: "",
+        pieces: empty_pieces,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        load_ms: 0.0,
+        prefill_ms: 0.0,
+        prefill_tok_per_s: 0.0,
+        decode_ms: 0.0,
+        tok_per_s: 0.0,
+        finish: "stop"
+    };
 }
 
 fn models_body(model_id: Text, created: Integer) -> Text {
@@ -661,126 +794,301 @@ fn models_body(model_id: Text, created: Integer) -> Text {
         + ",\"owned_by\":\"helios-infernus\"}]}";
 }
 
-fn chat_response(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text) -> Text {
-    let usage = "{\"prompt_tokens\":" + std::text::from_int(res.prompt_tokens)
+fn usage_json(res: EngineResult) -> Text {
+    return "{\"prompt_tokens\":" + std::text::from_int(res.prompt_tokens)
         + ",\"completion_tokens\":" + std::text::from_int(res.completion_tokens)
         + ",\"total_tokens\":" + std::text::from_int(res.prompt_tokens + res.completion_tokens)
         + "}";
-    let timings = "{\"load_ms\":" + std::text::from_real(res.load_ms)
+}
+
+fn timings_json(res: EngineResult) -> Text {
+    return "{\"load_ms\":" + std::text::from_real(res.load_ms)
         + ",\"prefill_ms\":" + std::text::from_real(res.prefill_ms)
         + ",\"prefill_tok_per_s\":" + std::text::from_real(res.prefill_tok_per_s)
         + ",\"decode_ms\":" + std::text::from_real(res.decode_ms)
         + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s)
         + "}";
+}
+
+fn extract_tool_call(text: Text, now_ms: Integer, req_id: Text) -> Result<ToolCall, Text> {
+    let none = record ToolCall { found: false, id: "", name: "", arguments: "" };
+    match std::text::index_of(text, "<tool_call>") {
+        case Error(_): { return Ok(none); }
+        case Ok(start): {
+            let after = start + 11;
+            let rest = std::text::slice(text, after, std::text::length(text));
+            let json_part = std::text::trim(rest);
+            match std::text::index_of(rest, "</tool_call>") {
+                case Ok(p): { json_part = std::text::trim(std::text::slice(rest, 0, p)); }
+                case Error(_): { }
+            }
+            if !std::json::is_valid(json_part) {
+                return Error("malformed tool_call: body is not valid JSON");
+            }
+            let name = "";
+            match std::json::get(json_part, "name") {
+                case Ok(v): { name = v; }
+                case Error(_): { return Error("malformed tool_call: missing name"); }
+            }
+            if std::text::trim(name) == "" {
+                return Error("malformed tool_call: empty name");
+            }
+            let args = "";
+            match std::json::get(json_part, "arguments") {
+                case Ok(v): { args = v; }
+                case Error(_): { return Error("malformed tool_call: missing arguments"); }
+            }
+            args = std::text::trim(args);
+            if !std::text::starts_with(args, "{") || !std::json::is_valid(args) {
+                return Error("malformed tool_call: arguments must be a JSON object");
+            }
+            return Ok(record ToolCall {
+                found: true,
+                id: "call_" + std::text::from_int(now_ms) + "_" + req_id,
+                name: name,
+                arguments: args
+            });
+        }
+    }
+    return Ok(none);
+}
+
+fn tool_calls_json(tc: ToolCall) -> Text {
+    return "[{\"id\":\"" + json_escape(tc.id)
+        + "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name)
+        + "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}]";
+}
+
+fn chat_response(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text, tc: ToolCall) -> Text {
+    let message = "{\"role\":\"assistant\",\"content\":\"" + json_escape(res.text) + "\"}";
+    if tc.found {
+        message = "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":" + tool_calls_json(tc) + "}";
+    }
     return "{\"id\":\"" + json_escape(resp_id)
         + "\",\"object\":\"chat.completion\",\"created\":" + std::text::from_int(created)
         + ",\"model\":\"" + json_escape(model_id)
-        + "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" + json_escape(res.text)
-        + "\"},\"finish_reason\":\"" + finish
-        + "\"}],\"usage\":" + usage
-        + ",\"timings\":" + timings + "}";
+        + "\",\"choices\":[{\"index\":0,\"message\":" + message
+        + ",\"finish_reason\":\"" + finish
+        + "\"}],\"usage\":" + usage_json(res)
+        + ",\"timings\":" + timings_json(res) + "}";
+}
+
+fn sse_chunk_line(resp_id: Text, created: Integer, model_id: Text, delta_json: Text, finish_json: Text, extra_json: Text) -> Text {
+    return "data: {\"id\":\"" + json_escape(resp_id)
+        + "\",\"object\":\"chat.completion.chunk\",\"created\":" + std::text::from_int(created)
+        + ",\"model\":\"" + json_escape(model_id)
+        + "\",\"choices\":[{\"index\":0,\"delta\":" + delta_json
+        + ",\"finish_reason\":" + finish_json
+        + "}]" + extra_json + "}\n\n";
+}
+
+fn build_chat_sse(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text, tc: ToolCall) -> Text {
+    let out = "";
+    out = out + sse_chunk_line(resp_id, created, model_id, "{\"role\":\"assistant\",\"content\":\"\"}", "null", "");
+    let extra = ",\"usage\":" + usage_json(res) + ",\"timings\":" + timings_json(res);
+    if tc.found {
+        let delta = "{\"tool_calls\":[{\"index\":0,\"id\":\"" + json_escape(tc.id)
+            + "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name)
+            + "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}]}";
+        out = out + sse_chunk_line(resp_id, created, model_id, delta, "\"tool_calls\"", extra);
+    } else {
+        if std::list::len(res.pieces) == 0 {
+            out = out + sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(res.text) + "\"}", "null", "");
+        } else {
+            let pi = 0;
+            while pi < std::list::len(res.pieces) {
+                let piece = res.pieces[pi];
+                let delta = "{\"content\":\"" + json_escape(piece) + "\"}";
+                out = out + sse_chunk_line(resp_id, created, model_id, delta, "null", "");
+                pi = pi + 1;
+            }
+        }
+        out = out + sse_chunk_line(resp_id, created, model_id, "{}", "\"" + finish + "\"", extra);
+    }
+    out = out + "data: [DONE]\n\n";
+    return out;
 }
 
 fn completion_response(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text) -> Text {
-    let usage = "{\"prompt_tokens\":" + std::text::from_int(res.prompt_tokens)
-        + ",\"completion_tokens\":" + std::text::from_int(res.completion_tokens)
-        + ",\"total_tokens\":" + std::text::from_int(res.prompt_tokens + res.completion_tokens)
-        + "}";
-    let timings = "{\"load_ms\":" + std::text::from_real(res.load_ms)
-        + ",\"prefill_ms\":" + std::text::from_real(res.prefill_ms)
-        + ",\"prefill_tok_per_s\":" + std::text::from_real(res.prefill_tok_per_s)
-        + ",\"decode_ms\":" + std::text::from_real(res.decode_ms)
-        + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s)
-        + "}";
     return "{\"id\":\"" + json_escape(resp_id)
         + "\",\"object\":\"text_completion\",\"created\":" + std::text::from_int(created)
         + ",\"model\":\"" + json_escape(model_id)
         + "\",\"choices\":[{\"text\":\"" + json_escape(res.text)
         + "\",\"index\":0,\"logprobs\":null,\"finish_reason\":\"" + finish
-        + "\"}],\"usage\":" + usage
-        + ",\"timings\":" + timings + "}";
+        + "\"}],\"usage\":" + usage_json(res)
+        + ",\"timings\":" + timings_json(res) + "}";
 }
 
-fn handle_chat(cfg: ServerConfig, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with sys {
-    let req = record GenRequest { prompt: "", max_tokens: 1, temperature: 0.0 };
+fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with net, time {
+    let req = record GenRequest {
+        prompt: "",
+        max_tokens: 1,
+        temperature: 0.0,
+        stream: false,
+        tools_present: false,
+        tools_json: ""
+    };
     match build_chat_request(body, cfg.max_tokens_cap) {
         case Ok(r): { req = r; }
         case Error(e): { return error_response(400, e, "invalid_request"); }
     }
-    let result = record EngineResult {
-        text: "",
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        load_ms: 0.0,
-        prefill_ms: 0.0,
-        prefill_tok_per_s: 0.0,
-        decode_ms: 0.0,
-        tok_per_s: 0.0
-    };
-    match run_engine(cfg, req.prompt, req.max_tokens) {
+    let result = empty_engine_result();
+    match runner_request(runner, req.prompt, req.max_tokens) {
         case Ok(r): { result = r; }
-        case Error(e): { return error_response(500, e, "engine_error"); }
+        case Error(e): { return engine_error_response(e); }
     }
-    let finish = "stop";
+    let tc = record ToolCall { found: false, id: "", name: "", arguments: "" };
+    if req.tools_present {
+        match extract_tool_call(result.text, now_ms, req_id) {
+            case Ok(t): { tc = t; }
+            case Error(e): { return error_response(502, e, "tool_call_error"); }
+        }
+    }
+    let finish = result.finish;
+    if finish == "" {
+        finish = "stop";
+    }
     if result.completion_tokens >= req.max_tokens {
         finish = "length";
     }
+    if tc.found {
+        finish = "tool_calls";
+    }
     let resp_id = "chatcmpl-" + std::text::from_int(now_ms) + "-" + req_id;
-    let payload = chat_response(model_id, created, resp_id, result, finish);
-    return record HttpResponse { status: 200, body: payload };
+    if req.stream {
+        let payload = build_chat_sse(model_id, created, resp_id, result, finish, tc);
+        return record HttpResponse {
+            status: 200,
+            content_type: "text/event-stream; charset=utf-8",
+            body: payload
+        };
+    }
+    let payload = chat_response(model_id, created, resp_id, result, finish, tc);
+    return record HttpResponse { status: 200, content_type: "application/json", body: payload };
 }
 
-fn handle_completions(cfg: ServerConfig, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with sys {
-    let req = record GenRequest { prompt: "", max_tokens: 1, temperature: 0.0 };
+fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with net, time {
+    let req = record GenRequest {
+        prompt: "",
+        max_tokens: 1,
+        temperature: 0.0,
+        stream: false,
+        tools_present: false,
+        tools_json: ""
+    };
     match build_completion_request(body, cfg.max_tokens_cap) {
         case Ok(r): { req = r; }
         case Error(e): { return error_response(400, e, "invalid_request"); }
     }
-    let result = record EngineResult {
-        text: "",
-        prompt_tokens: 0,
-        completion_tokens: 0,
-        load_ms: 0.0,
-        prefill_ms: 0.0,
-        prefill_tok_per_s: 0.0,
-        decode_ms: 0.0,
-        tok_per_s: 0.0
-    };
-    match run_engine(cfg, req.prompt, req.max_tokens) {
-        case Ok(r): { result = r; }
-        case Error(e): { return error_response(500, e, "engine_error"); }
+    if req.stream {
+        return error_response(400, "stream=true is only supported on /v1/chat/completions", "invalid_request");
     }
-    let finish = "stop";
+    let result = empty_engine_result();
+    match runner_request(runner, req.prompt, req.max_tokens) {
+        case Ok(r): { result = r; }
+        case Error(e): { return engine_error_response(e); }
+    }
+    let finish = result.finish;
+    if finish == "" {
+        finish = "stop";
+    }
     if result.completion_tokens >= req.max_tokens {
         finish = "length";
     }
     let resp_id = "cmpl-" + std::text::from_int(now_ms) + "-" + req_id;
     let payload = completion_response(model_id, created, resp_id, result, finish);
-    return record HttpResponse { status: 200, body: payload };
+    return record HttpResponse { status: 200, content_type: "application/json", body: payload };
 }
 
-fn route(cfg: ServerConfig, method: Text, path: Text, body: Text, req_id: Text) -> HttpResponse with sys, time {
+fn chat_ui_html() -> Text {
+    return "<!DOCTYPE html>\n"
+        + "<html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>\n"
+        + "<title>helios-infer chat</title>\n"
+        + "<style>\n"
+        + "*{box-sizing:border-box}body{margin:0;background:#0b0d12;color:#e6e9ef;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column;height:100vh}\n"
+        + "header{padding:12px 18px;border-bottom:1px solid #1e2430;display:flex;gap:12px;align-items:center;flex-wrap:wrap}\n"
+        + "header h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.02em}header .pill{background:#151a24;border:1px solid #232b3a;color:#9aa7bd;border-radius:999px;padding:3px 10px;font-size:12px}\n"
+        + "#badges{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}\n"
+        + "#badges span{background:#121827;border:1px solid #243049;color:#7cc4ff;border-radius:999px;padding:3px 10px;font-size:12px;font-variant-numeric:tabular-nums}\n"
+        + "main{flex:1;overflow:auto;padding:18px;max-width:960px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:12px}\n"
+        + ".msg{white-space:pre-wrap;word-wrap:break-word;border-radius:12px;padding:10px 14px;border:1px solid #1e2430;background:#10141c}\n"
+        + ".msg.user{background:#12233a;border-color:#1f3b5e;align-self:flex-end;max-width:85%}\n"
+        + ".msg.assistant{background:#11161f;border-color:#222c3d}\n"
+        + ".msg .label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:#7f8ca3;margin-bottom:4px}\n"
+        + "footer{padding:12px 18px;border-top:1px solid #1e2430;background:#0b0d12}\n"
+        + ".composer{max-width:960px;margin:0 auto;display:flex;gap:10px;align-items:flex-end}\n"
+        + "textarea{flex:1;min-height:64px;max-height:220px;resize:vertical;background:#11161f;color:#e6e9ef;border:1px solid #263044;border-radius:10px;padding:10px 12px;font:inherit}\n"
+        + "button{background:#2b6fff;color:#fff;border:0;border-radius:10px;padding:10px 16px;font:inherit;cursor:pointer}button:disabled{opacity:.55;cursor:default}\n"
+        + "input#maxtok{width:76px;background:#11161f;color:#e6e9ef;border:1px solid #263044;border-radius:8px;padding:8px}\n"
+        + ".actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}\n"
+        + ".actions button{background:#1b2333;color:#cbd5e1;border:1px solid #2b3850;padding:6px 10px;font-size:12px}\n"
+        + "iframe#preview{width:100%;height:420px;border:1px solid #263044;border-radius:10px;background:#fff;margin-top:10px}\n"
+        + "</style></head><body>\n"
+        + "<header><h1>helios-infer</h1><span class='pill'>pure Helios · resident engine · SSE</span><div id='badges'><span id='badge-ttft'>TTFT —</span><span id='badge-tps'>tok/s —</span><span id='badge-tok'>tokens —</span></div></header>\n"
+        + "<main id='chat'></main>\n"
+        + "<footer><div class='composer'><textarea id='prompt' placeholder='Ask something… (Ctrl+Enter to send)'></textarea>"
+        + "<input id='maxtok' type='number' min='1' max='4096' value='256' title='max_tokens'><button id='send'>Send</button></div></footer>\n"
+        + "<script>\n"
+        + "const chat=document.getElementById('chat');\n"
+        + "const promptEl=document.getElementById('prompt');\n"
+        + "const sendBtn=document.getElementById('send');\n"
+        + "const maxtok=document.getElementById('maxtok');\n"
+        + "const bTtft=document.getElementById('badge-ttft');\n"
+        + "const bTps=document.getElementById('badge-tps');\n"
+        + "const bTok=document.getElementById('badge-tok');\n"
+        + "function addMsg(role,text){const d=document.createElement('div');d.className='msg '+role;const l=document.createElement('div');l.className='label';l.textContent=role;const b=document.createElement('div');b.textContent=text;d.appendChild(l);d.appendChild(b);chat.appendChild(d);chat.scrollTop=chat.scrollHeight;return b;}\n"
+        + "function extractHtml(s){const i=s.indexOf('```html');if(i>=0){const j=s.indexOf('```',i+7);if(j>i)return s.slice(i+7,j).trim();}const k=s.search(/<!doctype html|<html/i);if(k>=0)return s.slice(k);return '';}\n"
+        + "async function send(){const txt=promptEl.value.trim();if(!txt)return;promptEl.value='';sendBtn.disabled=true;addMsg('user',txt);const out=addMsg('assistant','');const t0=performance.now();let first=0;let full='';let tps='—';let tk='—';let ttft='—';const previewWrap=document.createElement('div');const actions=document.createElement('div');actions.className='actions';const copyB=document.createElement('button');copyB.textContent='Copy';const prevB=document.createElement('button');prevB.textContent='Preview HTML';prevB.style.display='none';actions.appendChild(copyB);actions.appendChild(prevB);out.parentElement.appendChild(actions);previewWrap.appendChild(actions);const iframe=document.createElement('iframe');iframe.id='preview';iframe.style.display='none';iframe.setAttribute('sandbox','allow-scripts');previewWrap.appendChild(iframe);out.parentElement.appendChild(previewWrap);\n"
+        + "copyB.onclick=()=>{navigator.clipboard.writeText(full).catch(()=>{});};let prevHtml='';\n"
+        + "prevB.onclick=()=>{if(iframe.style.display==='none'){iframe.style.display='block';if(!prevHtml)prevHtml=extractHtml(full);iframe.srcdoc=prevHtml;}else{iframe.style.display='none';}};\n"
+        + "try{const body=JSON.stringify({messages:[{role:'user',content:txt}],max_tokens:parseInt(maxtok.value,10)||256,stream:true});const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
+        + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch&&ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;ttft=first.toFixed(0)+' ms';bTtft.textContent='TTFT '+ttft;}full+=ch.delta.content;out.textContent=full;chat.scrollTop=chat.scrollHeight;}if(ch.delta.tool_calls){full+=JSON.stringify(ch.delta.tool_calls);out.textContent=full;}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number'){bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';}if(typeof obj.timings.tok_per_s==='number'){tps=obj.timings.tok_per_s.toFixed(1)+' tok/s';bTps.textContent=tps;}}if(obj.usage){tk=String(obj.usage.completion_tokens)+' tokens';bTok.textContent=tk;}}}\n"
+        + "if(extractHtml(full))prevB.style.display='inline-block';}catch(err){out.textContent=(out.textContent?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{sendBtn.disabled=false;promptEl.focus();}}\n"
+        + "sendBtn.onclick=send;promptEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)){e.preventDefault();send();}});\n"
+        + "</script></body></html>";
+}
+
+fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, body: Text, req_id: Text) -> HttpResponse with time, net {
     let now_ms = std::datetime::now();
     let created = now_ms / 1000;
     let model_id = basename(cfg.model_path);
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        return record HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: chat_ui_html()
+        };
+    }
     if method == "GET" && path == "/health" {
-        return record HttpResponse { status: 200, body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\"}" };
+        return record HttpResponse {
+            status: 200,
+            content_type: "application/json",
+            body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true,\"model\":\"" + json_escape(model_id) + "\"}"
+        };
     }
     if method == "GET" && path == "/v1/models" {
-        return record HttpResponse { status: 200, body: models_body(model_id, created) };
+        return record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created) };
     }
     if method == "POST" && path == "/v1/chat/completions" {
-        return handle_chat(cfg, body, model_id, created, now_ms, req_id);
+        return handle_chat(cfg, runner, body, model_id, created, now_ms, req_id);
     }
     if method == "POST" && (path == "/v1/completions" || path == "/completion") {
-        return handle_completions(cfg, body, model_id, created, now_ms, req_id);
+        return handle_completions(cfg, runner, body, model_id, created, now_ms, req_id);
     }
     return error_response(404, "not found: " + method + " " + path, "not_found");
 }
 
 fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     let cfg = parse_args()?;
-    let server = std::http::serve_init(cfg.host, cfg.port)?;
+    let runner = runner_start(cfg)?;
+    let server = "";
+    match std::http::serve_init(cfg.host, cfg.port) {
+        case Ok(s): { server = s; }
+        case Error(e): {
+            let _stopped = runner_stop(runner)?;
+            return Error(e);
+        }
+    }
     match std::process::trap_signal(2) {
         case Ok(_): { }
         case Error(_): { }
@@ -790,9 +1098,11 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
         case Error(_): { }
     }
     print("hl-server listening on http://" + cfg.host + ":" + std::text::from_int(cfg.port));
+    print("hl-server UI: http://" + cfg.host + ":" + std::text::from_int(cfg.port) + "/");
     print("hl-server model: " + cfg.model_path);
     print("hl-server runner: " + cfg.runner_path);
     print("hl-server kv-dtype: " + cfg.kv_dtype);
+    print("hl-server ctx: " + std::text::from_int(cfg.ctx));
     print("hl-server max-tokens cap: " + std::text::from_int(cfg.max_tokens_cap));
     let running = true;
     let step_error = "";
@@ -819,8 +1129,13 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
                             let method = map_text(request, "method");
                             let path = map_text(request, "path");
                             let body = map_text(request, "body");
-                            let resp = route(cfg, method, path, body, id);
-                            match std::http::respond_async(server, id, resp.status, ["Content-Type: application/json"], resp.body) {
+                            let resp = route(cfg, runner, method, path, body, id);
+                            let headers: List<Text> = ["Content-Type: " + resp.content_type];
+                            if std::text::starts_with(resp.content_type, "text/event-stream") {
+                                std::list::push(headers, "Cache-Control: no-cache");
+                                std::list::push(headers, "X-Accel-Buffering: no");
+                            }
+                            match std::http::respond_async(server, id, resp.status, headers, resp.body) {
                                 case Ok(_): { }
                                 case Error(e): { print("hl-server respond error: " + e); }
                             }
@@ -844,6 +1159,7 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
             }
         }
     }
+    let _stopped = runner_stop(runner)?;
     if step_error != "" {
         return Error(step_error);
     }

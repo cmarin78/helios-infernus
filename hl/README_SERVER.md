@@ -22,7 +22,7 @@ Measured sizes on this tree:
 
 ```text
 target/hl-runner 2786016 B (~2.66 MiB)
-target/hl-server 919024 B (~0.88 MiB)
+target/hl-server 950448 B (~0.91 MiB)
 ```
 
 The network gate for `std::http` and `std::socket` is opened either at run
@@ -51,15 +51,21 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--max-tokens` | `1024` | Fail-closed cap on request `max_tokens` (`1..=4096`). Requests above the cap are rejected with `400`. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
+| `--split-device` | `-1` *(off)* | Second Vulkan device id for `qwen3moe` layer split (`>= 0`, must differ from `--device`). Forwarded as `--split-device` to the resident runner. Rejected when combined with `--draft`. |
+| `--split-layer` | `-1` *(runner auto)* | Number of model layers placed on `--device` (`>= 1` when provided; requires `--split-device`). Forwarded as `--split-layer` only when `>= 1`; when omitted the runner auto-balances from free VRAM. |
 | `--draft` | *(off)* | Draft GGUF path for speculative decoding. When omitted, serving is non-speculative and responses are byte-identical to before. The file must exist at startup. |
 | `--draft-k` | `4` | Speculative draft horizon (`1..=12`). Passed as `--draft-k` to the runner; the existing batched verify loop runs `k + 1` tokens per pass. |
 | `--draft-device` | same as `--device` | Vulkan device id for the draft model (`>= 0`). A different id from `--device` enables the async dual-GPU overlap path; the same id runs single-GPU speculation. |
 
 Unknown flags, missing values, a missing model/runner/draft file, an
 invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`
-or `--draft-device` exit non-zero before the listener opens. If the
-resident runner cannot load the model, the server exits before listening
-and prints the runner error tail.
+or `--draft-device` exit non-zero before the listener opens. Split flags
+fail closed before listening: `--split-device` must be `>= 0` and differ
+from `--device`; `--split-layer` must be `>= 1` and requires
+`--split-device`; `--split-device` combined with `--draft` is rejected
+because the current runner does not support `qwen3moe` split with a draft
+model. If the resident runner cannot load the model, the server exits
+before listening and prints the runner error tail.
 
 ## Run
 
@@ -103,6 +109,30 @@ Single-GPU speculation uses `--draft-device 0` (same as `--device`).
 When `--draft` is omitted, speculative flags are ignored and the response
 shape/timings are unchanged.
 
+Dual-GPU layer split for `qwen3moe` models (`Qwen3-30B-A3B`, `--device 0`
++ `--split-device 1`, `kv-dtype f16`, `ctx 8192`):
+
+```bash
+Q30=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$Q30" \
+  --runner target/hl-runner \
+  --device 0 \
+  --split-device 1 \
+  --kv-dtype f16 \
+  --ctx 8192
+```
+
+`--split-layer` is optional here: without it the runner auto-balances the
+layer split from free VRAM (62.5% of layers on `--device`, rest plus the
+output head on `--split-device`). Pass an explicit `--split-layer 30` (or
+any value in `1..n_layer-1`) when tuning the split by hand. The server
+prints both `split-device` and `split-layer` at startup and exposes them
+in `GET /stats`.
+
 Open the built-in chat UI at **<http://127.0.0.1:18090/>**.
 
 At startup the server spawns one resident runner on
@@ -117,6 +147,7 @@ and remove the socket/log files.
 |---|---|---|
 | `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
 | `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
+| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device` |
 | `GET` | `/v1/models` | `200` OpenAI `list` envelope with one model (GGUF basename) |
 | `POST` | `/v1/chat/completions` | `200` OpenAI `chat.completion` (or `text/event-stream` when `stream:true`), `choices[].message.content` or `tool_calls`, `usage`, `timings` |
 | `POST` | `/v1/completions` | `200` OpenAI `text_completion` envelope (`choices[].text`, `usage`, `timings`) |
@@ -201,6 +232,26 @@ acceptance, draft catch-up, and async dual-GPU overlap when
 - Non-speculative responses (without `--draft`) have no `spec_gamma`
   key and are byte-identical to the previous server.
 
+### Dual-GPU MoE split (`--split-device`)
+
+For `qwen3moe` models the server forwards `--split-device` (and an
+explicit `--split-layer` when `>= 1`) to the resident
+`hl-runner --serve-unix` child. The runner loads the layer prefix on
+`--device` and the tail layers plus output head on `--split-device`,
+keeping each shard resident across requests (`load_ms: 0` on the 2nd and
+later requests):
+
+| Mode | Request | `tok/s` | `load_ms` | Output |
+|---|---|---:|---:|---|
+| `Qwen3-30B-A3B` split (`--device 0 --split-device 1`, `kv f16`, `ctx 8192`) | Req 1 Spanish chat (`58` tok) | `56.13` | `28.7` (first) | coherent Spanish answer |
+| `Qwen3-30B-A3B` split (same resident runner) | Req 2 (`7` tok) | `54.91` | `0` | `The capital of France is Paris.` |
+
+The runner rejects split flags for non-`qwen3moe` models and rejects
+`--draft` with split; the server mirrors the incompatible-flag checks
+before opening the listener. `GET /stats` reports `split_device` and
+`split_layer` (both `-1` when unused) alongside the existing health
+fields, without changing `/health`.
+
 Measured on this host (`Qwen2.5-7B-Instruct-Q4_K_M` + `0.5B` draft,
 `kv-dtype f16`, `ctx 8192`, greedy):
 
@@ -224,6 +275,33 @@ Measured on this host (`Qwen2.5-7B-Instruct-Q4_K_M` + `0.5B` draft,
 > True incremental SSE needs a Helios `std::http` streaming response rule
 > (`respond_stream` / `respond_async_chunk`) added to the standard
 > library.
+
+### Speed analysis: RTX 4060 Ti memory bandwidth
+
+The RTX 4060 Ti has `288 GB/s` theoretical memory bandwidth. Solo greedy
+decode on Q4_K_M weights is already close to its memory-bandwidth roof:
+
+| Model (`Q4_K_M`) | Weights | Measured solo | Bandwidth roof | % of roof |
+|---|---:|---:|---:|---:|
+| `Qwen2.5-7B-Instruct` | `4.4 GB` | `57 tok/s` | `65.5 tok/s` | `87%` |
+| `Qwen3.5-9B` | `5.3 GB` | `42.6–45.1 tok/s` | `54.3 tok/s` | `78–83%` |
+
+Dual-GPU speculative decoding (`--device 0 --draft-device 1 --draft-k 6`,
+`Qwen2.5-7B` + `0.5B` draft) reaches **`154.5 tok/s`** on the same prompt
+(`TTFT 628 ms`, `γ 0.734`, `668 tok`), above the single-card roof because
+the draft model runs on the second GPU while the target verifies a
+`k + 1` batch.
+
+Two main remaining speed levers:
+
+1. **Skip `<think>` (`Fast` toggle).** Reasoning models such as
+   `Qwen3`/`Qwen3.5` can spend roughly `1.5–2×` of total generated tokens
+   inside `<think>...</think>`; appending `/no_think` (via the `Fast` toggle)
+   removes that overhead when rapid answers are enough.
+2. **True incremental SSE flush.** `std::http::respond_stream` in the
+   Helios standard library will let the server flush tokens as the runner
+   emits them, dropping perceived TTFT on long responses from
+   full-generation wait to `< 1 s`.
 
 ### OpenAI `tool_calls`
 
@@ -286,14 +364,34 @@ with zero external CDN, zero modules and zero npm:
   legacy Latin-1 mojibake, and the runner now emits proper UTF-8 for
   Qwen byte-level BPE (`í`, `ñ`, `¡`, `¿`, emoji) so Spanish output is
   clean end-to-end;
-- streams the SSE response token-by-token into the transcript;
+- streams the SSE response token-by-token into the transcript, with a
+  throttled rich renderer so long answers stay responsive;
+- **collapsible `<think>…</think>` accordion**: reasoning blocks render as
+  a compact collapsed `<details>` (`Thought · N words`), expand/collapse on
+  click, and an unclosed/truncated reasoner block is shown expanded and
+  labeled `Thinking (incomplete — increase max tokens)`;
+- **safe Markdown rendering**: HTML is escaped before inline formatting,
+  then headings (`#`/`##`/`###`), bold (`**...**`), italic (`*...*`),
+  inline code, unordered/ordered lists, blockquotes and paragraphs are
+  rendered — `<script>` or raw HTML in prose never executes;
+- **offline pure-JS syntax highlighting** (zero external CDN) for fenced
+  ````` ```lang ````` blocks and raw `<!DOCTYPE html>…</html>` /
+  `<html>…</html>` documents emitted without fences. Supported languages:
+  `html`/`xml`, `css`, `js`/`ts`, `python`, `rust`, `json`, `bash`/`sh`;
+  the Helios palette uses obsidian `#0b0e14`, amber keywords `#FFB703`,
+  cyan tags/functions `#00F5D4`, green strings `#7ee787` and slate
+  comments `#6e7b8f`. Every code block has a language header with `Copy`;
+  HTML blocks also keep `Preview HTML` (sandboxed `<iframe srcdoc>`) and
+  `Open tab` (blob document);
+- **`Fast (no think)`** compact composer toggle (off by default): when
+  enabled, `/no_think` is appended to the last outbound API user message
+  only, leaving the displayed and `localStorage`-saved thread text
+  unchanged;
 - live `TTFT`, `tok/s` and `tokens` badges from the final chunk's
   `timings`/`usage`, plus a `γ <val>` badge whenever `timings.spec_gamma`
   is present;
-- `Copy` button, an `HTML Preview` button that renders a generated
-  ```` ```html ```` block (or a raw `<!DOCTYPE html>` / `<html>` page) in
-  a sandboxed `<iframe srcdoc>`, an `Open tab` button, and a `Truncated`
-  badge when `finish_reason` is `length`;
+- message-level `Copy` and `HTML Preview`, an `Open tab` button, and a
+  `Truncated` badge when `finish_reason` is `length`;
 - zero external CDN, zero modules, zero npm (only the SVG XML namespace
   URL appears in the markup).
 
@@ -426,3 +524,6 @@ Notes:
 - `std::http` buffers the complete SSE body before flushing (see the
   limitation above); `wire_ttft_s` in the eval report therefore equals
   wall time, while engine TTFT is `timings.prefill_ms`.
+- The built-in UI renders `<think>` blocks collapsed, Markdown prose and
+  highlighted fenced/raw HTML code blocks offline; `GET /stats` exposes
+  the active split configuration for dual-GPU runs.

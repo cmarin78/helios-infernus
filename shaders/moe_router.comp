@@ -1,0 +1,88 @@
+// MoE router: router logits dot + softmax + top-k + renorm.
+//
+// Bindings:
+//   0 x        (f32[n_embd] viewed as vec4, already ffn_norm-ed)
+//   1 router   (f32[n_experts * n_embd] viewed as vec4, row-major per expert)
+//   2 out_idx  (u32[top_k], selected expert ids, descending probability)
+//   3 out_w    (f32[top_k], renormalized routing weights)
+//
+// Push constants: n_embd, n_experts, top_k, pad.
+//
+// One workgroup of 256 threads computes one logit per thread (n_experts <= 256),
+// softmaxes in f32, then selects the `top_k` largest probabilities and
+// renormalizes them to sum to 1.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Router { vec4 w4[]; };
+layout(std430, binding = 2) writeonly buffer OutIdx { uint idx[]; };
+layout(std430, binding = 3) writeonly buffer OutW { float wts[]; };
+
+layout(push_constant) uniform Params {
+    uint n_embd;
+    uint n_experts;
+    uint top_k;
+    uint pad;
+} p;
+
+shared float logits[256];
+shared float probs[256];
+shared uint taken[256];
+shared float sel_value[16];
+shared uint sel_idx[16];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n4 = p.n_embd >> 2u;
+    if (lid < p.n_experts) {
+        uint row = lid * n4;
+        float acc = 0.0;
+        for (uint i = 0u; i < n4; ++i) {
+            acc += dot(w4[row + i], x4[i]);
+        }
+        logits[lid] = acc;
+    }
+    taken[lid] = 0u;
+    barrier();
+    if (lid == 0u) {
+        float maxv = logits[0];
+        for (uint e = 1u; e < p.n_experts; ++e) {
+            float v = logits[e];
+            if (v > maxv) {
+                maxv = v;
+            }
+        }
+        float sum_all = 0.0;
+        for (uint e = 0u; e < p.n_experts; ++e) {
+            float ex = exp(logits[e] - maxv);
+            probs[e] = ex;
+            sum_all += ex;
+        }
+        float sum_sel = 0.0;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint best = 0u;
+            float bestv = -1.0;
+            bool have = false;
+            for (uint e = 0u; e < p.n_experts; ++e) {
+                if (taken[e] == 0u) {
+                    float v = probs[e];
+                    if (!have || v > bestv) {
+                        have = true;
+                        bestv = v;
+                        best = e;
+                    }
+                }
+            }
+            taken[best] = 1u;
+            sel_idx[k] = best;
+            sel_value[k] = bestv;
+            sum_sel += bestv;
+        }
+        for (uint k = 0u; k < p.top_k; ++k) {
+            idx[k] = sel_idx[k];
+            wts[k] = sel_value[k] / sum_sel;
+        }
+    }
+}

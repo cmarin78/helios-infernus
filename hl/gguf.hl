@@ -21,6 +21,12 @@ struct GgufInfo {
     n_head_kv: Integer,
     head_dim: Integer,
     kv_dim: Integer,
+    q_dim: Integer,
+    arch_moe: Integer,
+    n_experts: Integer,
+    top_k: Integer,
+    expert_ff: Integer,
+    has_qk_norm: Integer,
     eps_bits: Integer,
     rope_theta_bits: Integer,
     vocab: Integer,
@@ -168,6 +174,11 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
     let n_ff = -1;
     let n_head = -1;
     let n_head_kv = -1;
+    let n_experts = -1;
+    let top_k = -1;
+    let expert_ff = -1;
+    let key_length = -1;
+    let value_length = -1;
     let eps_bits = -1;
     let rope_theta_bits = -1;
     let tokens_data_off = -1;
@@ -205,28 +216,43 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
             }
             alignment = value;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.block_count" {
+        } else if key == "qwen2.block_count" || key == "qwen3moe.block_count" {
             n_layer = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.embedding_length" {
+        } else if key == "qwen2.embedding_length" || key == "qwen3moe.embedding_length" {
             n_embd = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.feed_forward_length" {
+        } else if key == "qwen2.feed_forward_length" || key == "qwen3moe.feed_forward_length" {
             n_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count" {
+        } else if key == "qwen2.attention.head_count" || key == "qwen3moe.attention.head_count" {
             n_head = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count_kv" {
+        } else if key == "qwen2.attention.head_count_kv" || key == "qwen3moe.attention.head_count_kv" {
             n_head_kv = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.layer_norm_rms_epsilon" {
+        } else if key == "qwen3moe.attention.key_length" {
+            key_length = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen3moe.attention.value_length" {
+            value_length = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen3moe.expert_count" {
+            n_experts = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen3moe.expert_used_count" {
+            top_k = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen3moe.expert_feed_forward_length" {
+            expert_ff = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "qwen2.attention.layer_norm_rms_epsilon" || key == "qwen3moe.attention.layer_norm_rms_epsilon" {
             if vtype != 6 {
                 return Error("gguf: rms epsilon is not f32");
             }
             eps_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
-        } else if key == "qwen2.rope.freq_base" {
+        } else if key == "qwen2.rope.freq_base" || key == "qwen3moe.rope.freq_base" {
             if vtype != 6 {
                 return Error("gguf: rope.freq_base is not f32");
             }
@@ -264,24 +290,54 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         k = k + 1;
     }
 
-    if arch != "qwen2" {
-        return Error("gguf: unsupported architecture (expected qwen2)");
+    let arch_moe = 0;
+    if arch == "qwen2" {
+        arch_moe = 0;
+    } else if arch == "qwen3moe" {
+        arch_moe = 1;
+    } else {
+        return Error("gguf: unsupported architecture (expected qwen2 or qwen3moe)");
     }
     if n_layer <= 0 || n_embd <= 0 || n_ff <= 0 || n_head <= 0 || n_head_kv <= 0 {
-        return Error("gguf: missing qwen2 model metadata");
+        return Error("gguf: missing model metadata");
     }
     if n_head_kv > n_head || n_head % n_head_kv != 0 {
         return Error("gguf: invalid head_count / head_count_kv");
     }
-    if n_embd % n_head != 0 {
-        return Error("gguf: embedding_length is not divisible by head_count");
+    let head_dim = 0;
+    if arch_moe == 0 {
+        if n_embd % n_head != 0 {
+            return Error("gguf: embedding_length is not divisible by head_count");
+        }
+        head_dim = n_embd / n_head;
+    } else {
+        if key_length <= 0 || value_length != key_length {
+            return Error("gguf: qwen3moe key/value_length must be equal and positive");
+        }
+        if key_length != 64 && key_length != 128 {
+            return Error("gguf: qwen3moe head_dim must be 64 or 128");
+        }
+        if n_experts <= 0 || n_experts > 256 {
+            return Error("gguf: qwen3moe expert_count is out of range");
+        }
+        if top_k <= 0 || top_k > 16 || top_k > n_experts {
+            return Error("gguf: qwen3moe expert_used_count is out of range");
+        }
+        if expert_ff <= 0 {
+            return Error("gguf: qwen3moe expert_feed_forward_length is missing");
+        }
+        if n_embd % 256 != 0 || expert_ff % 256 != 0 {
+            return Error("gguf: qwen3moe kernels require n_embd and expert_ff multiples of 256");
+        }
+        head_dim = key_length;
     }
-    let head_dim = n_embd / n_head;
     if head_dim <= 0 || head_dim % 2 != 0 {
         return Error("gguf: head_dim must be positive and even");
     }
-    if n_embd % 32 != 0 || n_ff % 32 != 0 {
-        return Error("gguf: Q8_0 kernels require n_embd and n_ff multiples of 32");
+    if arch_moe == 0 {
+        if n_embd % 32 != 0 || n_ff % 32 != 0 {
+            return Error("gguf: Q8_0 kernels require n_embd and n_ff multiples of 32");
+        }
     }
     if eps_bits < 0 || rope_theta_bits < 0 {
         return Error("gguf: missing rms epsilon or rope freq_base");
@@ -290,6 +346,8 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         return Error("gguf: missing tokenizer vocabulary");
     }
     let kv_dim = n_head_kv * head_dim;
+    let q_dim = n_head * head_dim;
+    let has_qk_norm = arch_moe;
 
     let names: List<Text> = [];
     let rel_offsets: List<Integer> = [];
@@ -398,6 +456,12 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         n_head_kv: n_head_kv,
         head_dim: head_dim,
         kv_dim: kv_dim,
+        q_dim: q_dim,
+        arch_moe: arch_moe,
+        n_experts: n_experts,
+        top_k: top_k,
+        expert_ff: expert_ff,
+        has_qk_norm: has_qk_norm,
         eps_bits: eps_bits,
         rope_theta_bits: rope_theta_bits,
         vocab: tokens_count,

@@ -1,3 +1,141 @@
+# Pure Helios (`.hl`) Phase 11 — Batched MoE Prefill & Decode Tuning (`Qwen3-30B-A3B`)
+
+Phase 11 adds **chunked batched MoE prefill** (`batch <= 16`) across the
+dual-GPU layer split, profiles the MoE decode path (`dev0`/`dev1`/`xfer`,
+barriers and dispatches per layer), removes per-layer redundant work, and adds
+a **non-cyclic needle-in-a-haystack recall check** (`--prompt NEEDLE`,
+`--kv-dtype f16`). Model: `Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf`
+(`17.28 GiB`), RTX 4060 Ti + RX 6700 XT, Helios `v4.16.0`.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Monotonic-ns telemetry (`moe_dev0_ms`, `moe_dev1_ms`, `moe_xfer_ms`, per-token averages, prefill breakdown, barrier/dispatch counts); fused FFN RMSNorm into the router (removes 1 dispatch + 1 barrier per MoE layer); full GPU RoPE cos/sin tables (removes 4 host writes per token); chunked batched MoE prefill (`prefill_chunk=16`) with one command per chunk size per shard for `prompt_len > 16`, `Batch` resources sized for `q_dim = 4096` and MoE scratch buffers, `with_embed` flag (embedding on `dev0` only), chunk command transfer via `x_host`; non-cyclic `--prompt NEEDLE` builder (RNG-varied filler sentences, one `velvet glacier` fact near the middle, recall question at the end; `--prompt-len` selects the target length, default `3072`). |
+| `shaders/qk_norm.comp` | Batched mode (`push.pad = batch count`, grid `batch * heads`) with token strides `q_dim`/`kv_dim`; full-table cos/sin indexed by position; page mapping mirrors the single-token KV page rule; single-token behavior unchanged (`pad = 0`). |
+| `shaders/moe_router.comp` | Fused FFN RMSNorm (writes `norm_buf`/`norm_batch`) + 512-thread router with 4 threads per expert (2 for `> 128`), deterministic serial softmax, parallel shared-memory top-k with lower-index tie-break; processes one token per workgroup so the same shader serves decode (`grid 1`) and prefill (`grid batch`). |
+| `shaders/moe_ffn_q4k.comp` | `BATCH` specialization: single dispatch for `batch` tokens (token-major route/activation/output offsets); `BATCH=0` decode path unchanged; UP accumulators moved to separate shared planes (no stride-2 bank conflicts). |
+| `shaders/moe_ffn_q6k.comp` | `BATCH` specialization: single dispatch for `batch` tokens over token-major `hidden[token][top_k][cols]`, routes and output/residual. |
+
+`cmd_replay_ok: true` remains printed; `P1`/`P2` outputs are byte-identical to
+the Phase 10 token-by-token path.
+
+## Commands
+
+```sh
+for s in qk_norm moe_router moe_ffn_q4k moe_ffn_q6k; do
+  glslangValidator -V --target-env vulkan1.0 shaders/$s.comp -o shaders/$s.spv
+  spirv-val --target-env vulkan1.0 shaders/$s.spv
+done
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+stat -c %s target/hl-runner
+
+M=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+# Solo decode profile, dual GPU (auto split L=30)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --max-tokens 64
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P2 --max-tokens 64
+# Batched MoE prefill (f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M \
+  --prompt P1 --prompt-len 4096 --max-tokens 64 --no-print-prompt --kv-dtype f16
+# Non-cyclic needle recall (~3k context, f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M \
+  --prompt NEEDLE --prompt-len 3072 --max-tokens 32 \
+  --no-print-prompt --kv-dtype f16
+```
+
+## Verification evidence (Phase 11)
+
+- `spirv-val --target-env vulkan1.0`: PASS on `qk_norm.spv`, `moe_router.spv`,
+  `moe_ffn_q4k.spv`, `moe_ffn_q6k.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (87 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1551408 B` (`1.48 MiB`).
+
+### `qwen2` regression parity (final binary, greedy)
+
+| Model / Prompt | Mode | `tok/s` | IDs |
+|---|---|---:|---|
+| `0.5B Q8_0` P1 | default 16 tok | `392.66` | exact 16 IDs: `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879` |
+| `7B Q4_K_M` P2 | dual `k=6`, 64 tok | `161.29` | exact 64 IDs (`gamma 0.7222`, starts `442, 308, 86117, 131620, ...`) |
+| `14B Q4_K_M` P1 | dual `k=6`, 64 tok | `86.82` | exact 64 IDs (`gamma 0.7879`, starts `12095, 13, 576, 6722, 315, ...`) |
+
+### `Qwen3-30B-A3B` decode profiling: Antes vs Después (`P1`/`P2`, 64 tok)
+
+`Antes` = same-machine baseline (`main` @ `1f35996` runner logic with the
+pre-Phase-11 shaders); `Phase 10` row is the published baseline. `dev0/dev1/xfer`
+are decode averages per forward (63 forwards for 64 generated tokens).
+
+| Run | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` | barriers/layer | dispatches/layer | `decode_ms` | `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Antes P1 (measured) | `6.990` | `18.121` | `0.152` | `9` | `10` | `1605.691` | `39.86` |
+| Antes P2 (measured) | — | — | — | `9` | `10` | `1620` | `39.51` |
+| Phase 10 P1 (published) | — | — | — | — | — | `1450` | `44.14` |
+| Phase 10 P2 (published) | — | — | — | — | — | `1390` | `46.04` |
+| Después P1 | `6.281` | `15.813` | `0.172` | `8` | `9` | `1414.145` | `45.26` |
+| Después P2 | `6.312` | `14.884` | `0.176` | `8` | `9` | `1357.806` | `47.13` |
+
+Same-machine improvements: P1 `39.86 -> 45.26 tok/s` (+13.5%), P2
+`39.51 -> 47.13 tok/s` (+19.3%); a second P1 run of the same final binary
+measured `48.80 tok/s` (`dev0 6.281 / dev1 14.26 / xfer 0.107 ms/tok`),
+reflecting RX 6700 XT DPM clock variance (`~±5%`). `generated_ids` are
+byte-identical to the baseline for both P1 and P2 (`P2` text is the same
+Fibonacci block).
+
+Split-layer sweep (P1, 64 tok, same binary):
+
+| `--split-layer` | dev0 layers | dev1 layers + head | `load_ms` | `dev0 ms/tok` | `dev1 ms/tok` | `decode_ms` | `tok/s` |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `28` | 28 | 20 | `27643` | `5.858` | `14.430` | `1299.955` | `49.23` |
+| `30` (auto) | 30 | 18 | `28310` | `6.281` | `15.813` | `1414.145` | `45.26` |
+| `32` | 32 | 16 | `28617` | `6.681` | `14.543` | `1354.717` | `47.24` |
+
+Auto stays at `L = 30` (`5/8`): `L = 28` gives a small gain but leaves only
+~0.5 GiB of VRAM headroom on the 12 GB card at `4096` f16 KV; `L = 30` leaves
+~0.7 GiB.
+
+### `Qwen3-30B-A3B` long-context batched prefill (`P1`, f16 KV, 64 tok)
+
+| `prompt_len` | Antes `prefill_ms` / tok/s | Después `prefill_ms` / tok/s | Speedup | Antes `decode_ms` / tok/s | Después `decode_ms` / tok/s | `kv_bytes_alloc` |
+|---:|---:|---:|---:|---:|---:|---:|
+| `512` | `18390` / `27.84` | `2875.5` / `178.05` | `6.39x` | `2650` / `24.15` | `1360.0` / `47.06` | `58,195,968` |
+| `2048` | `84700` / `24.18` | `11677.1` / `175.39` | `7.25x` | `2810` / `22.78` | `1537.8` / `41.62` | `209,190,912` |
+| `4096` | `154670` / `26.48` (Phase 10) | `26847.4` / `152.57` | `5.76x` | `2720` / `23.53` (Phase 10) | `1762.7` / `36.31` | `410,517,504` |
+
+Batched prefill uses `16`-token chunks (`32`/`128`/`256` chunks) and transfers
+the hidden chunk between GPUs (`8 KiB * batch`). Chunk breakdown for `4096`:
+dev0 `11666.2 ms`, xfer `743.8 ms`, dev1 `14370.9 ms`. Greedy `generated_ids`
+at `512` and `2048` are **byte-identical** to the token-by-token baseline;
+`4096` is coherent (`" capital of France isThe capital of France is..."`).
+
+### Non-cyclic needle recall (`--prompt NEEDLE`, `--prompt-len 3072`, f16 KV)
+
+- Prompt: `3083` tokens (RNG-varied filler sentences, one hidden fact
+  `Remember the secret passphrase is velvet glacier.` near the middle, recall
+  question `What was the secret passphrase ? write only the correct phrase.`).
+- `ctx_capacity: 3136`, `kv_dtype: f16`, `kv_bytes_alloc: 308,281,344`
+  (`294 MiB` total; `dev0 192,675,840`, `dev1 115,605,504`). At `4096` f16 KV
+  the total is `410,517,504` (`391.5 MiB`; `dev1 153,944,064` = `146.8 MiB`).
+- `prefill_ms: 18731.0` (`164.59 tok/s`, `193` chunks), `decode_ms: 816.0`
+  (`39.22 tok/s`), `cmd_replay_ok: true`.
+- Literal `generated_text`:
+
+```
+ velvet glacier. The secret passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet glacier. The passphrase is velvet
+```
+
+- `generated_ids` start `71326, 93767, 13, 576, 6234, 75493, 374, ...` =
+  ` velvet glacier. The secret passphrase is ...` (verbatim recall, not a
+  cyclic prompt).
+- Free VRAM note (idle): RTX 4060 Ti `15,793 MiB` free (`157 MiB` used);
+  RX 6700 XT `4,429,434,880 B` used by the desktop of `12,868,124,672 B`
+  (`~7.86 GiB` free). Auto split `L = 30` keeps `dev1` weights at `6.63 GiB`
+  + `146.8 MiB` f16 KV at `4096`, leaving ~`0.7 GiB` headroom; `L = 28` uses
+  `7.34 GiB` of weights and leaves ~`0.5 GiB` at `4096`.
+
+---
+
 # Pure Helios (`.hl`) Phase 10 — `Qwen3-30B-A3B` MoE + Dual-GPU Layer Split
 
 Pure Helios (`.hl`) runner now executes `qwen3moe` (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`,

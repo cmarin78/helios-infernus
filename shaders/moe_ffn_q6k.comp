@@ -1,24 +1,30 @@
-// MoE active-expert weighted down projection + residual for one token (Q6_K
-// expert matrix):
-//   y[r] = residual[r] + sum_k route_w[k] * dot(W_down[e_k, r], hidden[k])
+// MoE active-expert weighted down projection + residual for one token or a
+// batch of tokens (Q6_K expert matrix; specialization constant BATCH).
+//   y[t, r] = residual[t, r]
+//           + sum_k route_w[t, k] * dot(W_down[e_{t,k}, r], hidden[t, k])
+//
+// BATCH = 0 is the single-token decode path (t = 0); BATCH = 1 runs `batch`
+// tokens with token-major buffers:
+//   Hidden   f32[token][top_k][cols]
+//   RouteIdx u32[token * top_k], RouteW f32[token * top_k]
+//   Y        f32[token][rows_per_expert]
+//   Residual f32[token][rows_per_expert]
 //
 // Weight layout: word-aligned 212 bytes / 53 u32 words per 256-element Q6_K
 // super-block, uploaded with `rows = n_experts * rows_per_expert`, so expert
 // e's rows start at `e * rows_per_expert`.
 //
-// Thread mapping mirrors q6_k_matvec: one 256-invocation workgroup computes 4
-// rows with two warps per row. Each row loops over the top_k active experts,
-// reading only those expert rows.
-//
 // Bindings:
-//   0 weights (u32 words), 1 hidden (f32[top_k * cols] viewed as vec4),
-//   2 route idx (u32[top_k]), 3 route weights (f32[top_k]),
-//   4 y (f32[rows_per_expert]), 5 residual (f32[rows_per_expert]).
+//   0 weights (u32 words), 1 hidden (f32 viewed as vec4),
+//   2 route idx (u32), 3 route weights (f32),
+//   4 y (f32), 5 residual (f32).
 //
-// Push constants: rows_per_expert, cols, top_k, flags (bit 1 = add residual).
+// Push constants: rows_per_expert, cols, top_k, flags (bit 1 = add residual),
+// batch, pad, pad, pad.
 #version 450
 
 layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint BATCH = 0u;
 
 layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
 layout(std430, binding = 1) readonly buffer Hidden { vec4 x4[]; };
@@ -32,6 +38,10 @@ layout(push_constant) uniform Params {
     uint cols;
     uint top_k;
     uint flags;
+    uint batch;
+    uint pad2;
+    uint pad3;
+    uint pad4;
 } p;
 
 shared float partial[256];
@@ -88,8 +98,19 @@ void main() {
     uint warp_part = warp & 1u;
     uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u + row_pair;
     uint lane = lid & 31u;
+    uint total_rows = p.rows_per_expert;
+    if (BATCH != 0u) {
+        total_rows = p.batch * p.rows_per_expert;
+    }
+    bool keep = row < total_rows;
+    uint tok = 0u;
+    uint r = row;
+    if (BATCH != 0u) {
+        tok = row / p.rows_per_expert;
+        r = row - tok * p.rows_per_expert;
+    }
     float total = 0.0;
-    if (row < p.rows_per_expert) {
+    if (keep) {
         uint blocks = p.cols >> 8u;
         uint h_cols4 = p.cols >> 2u;
         uint sub = lane >> 4u;
@@ -100,9 +121,12 @@ void main() {
         uint split = (iterations + 1u) >> 1u;
         uint start = warp_part == 0u ? 0u : split;
         uint end = warp_part == 0u ? split : iterations;
+        uint route_base = (BATCH != 0u) ? tok * p.top_k : 0u;
+        uint hid_base = (BATCH != 0u) ? tok * p.top_k * h_cols4 : 0u;
         for (uint k = 0u; k < p.top_k; ++k) {
-            uint expert = idx[k];
-            uint row_full = expert * p.rows_per_expert + row;
+            uint route_pos = route_base + k;
+            uint expert = idx[route_pos];
+            uint row_full = expert * p.rows_per_expert + r;
             uint row_base = row_full * blocks * 53u;
             float acc = 0.0;
             for (uint it = start; it < end; ++it) {
@@ -124,7 +148,7 @@ void main() {
                     vec4 w2 = decode_q2(ql1w, qhw) * ds2;
                     vec4 w3 = decode_q3(ql0w, qhw) * ds3;
                     vec4 w4 = decode_q4(ql1w, qhw) * ds4;
-                    uint xbase4 = k * h_cols4 + b * 64u + hf * 32u + w;
+                    uint xbase4 = hid_base + k * h_cols4 + b * 64u + hf * 32u + w;
                     vec4 x1 = x4[xbase4];
                     vec4 x2 = x4[xbase4 + 8u];
                     vec4 x3 = x4[xbase4 + 16u];
@@ -132,7 +156,7 @@ void main() {
                     acc += dot(w1, x1) + dot(w2, x2) + dot(w3, x3) + dot(w4, x4v);
                 }
             }
-            total += acc * wts[k];
+            total += acc * wts[route_pos];
         }
     }
     partial[lid] = total;
@@ -161,11 +185,12 @@ void main() {
         combine[warp] = partial[lid];
     }
     barrier();
-    if (lane == 0u && warp_part == 0u && row < p.rows_per_expert) {
+    if (lane == 0u && warp_part == 0u && keep) {
         float out_acc = combine[warp] + combine[warp + 1u];
+        uint out_idx = (BATCH != 0u) ? tok * p.rows_per_expert + r : r;
         if ((p.flags & 2u) != 0u) {
-            out_acc += residual[row];
+            out_acc += residual[out_idx];
         }
-        y[row] = out_acc;
+        y[out_idx] = out_acc;
     }
 }

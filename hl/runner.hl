@@ -24,7 +24,7 @@
 //      "The capital of France is" (from `helios-infer tokenize`) and decode
 //      the generated token IDs through the GGUF vocabulary table.
 //
-// Effect signature is strictly `with sys, fs`.
+// Effect signature is `with sys, fs, time` (monotonic clocks for telemetry).
 
 import gguf;
 import push;
@@ -96,6 +96,8 @@ struct State {
     params_buf: Integer,
     cos_buf: Integer,
     sin_buf: Integer,
+    cos_tbl_gpu: Integer,
+    sin_tbl_gpu: Integer,
     x_host: Integer,
     params_host: Integer,
     idx_host: Integer,
@@ -255,6 +257,12 @@ struct Batch {
     push4: Integer,
     cmds: List<Integer>,
     prefill_cmds: List<Integer>,
+    moe_hidden_batch: Integer,
+    moe_route_idx: Integer,
+    moe_route_w: Integer,
+    sh_moe_up_batch: Integer,
+    sh_moe_down_q4_batch: Integer,
+    sh_moe_q6_batch: Integer,
     bmax: Integer
 }
 
@@ -1103,13 +1111,14 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         shader_count = shader_count + 1;
     }
     if need_moe {
-        let spec_moe_up: List<Integer> = [0];
-        let spec_moe_down: List<Integer> = [1];
+        let spec_moe_up: List<Integer> = [0, 0];
+        let spec_moe_down: List<Integer> = [1, 0];
+        let spec_moe_q6: List<Integer> = [0];
         sh_qk_norm = load_shader(spv_dir, "qk_norm.spv", 32, spec_attn, device)?;
-        sh_moe_router = load_shader(spv_dir, "moe_router.spv", 16, spec_none, device)?;
-        sh_moe_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 16, spec_moe_up, device)?;
-        sh_moe_down_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 16, spec_moe_down, device)?;
-        sh_moe_q6k = load_shader(spv_dir, "moe_ffn_q6k.spv", 16, spec_none, device)?;
+        sh_moe_router = load_shader(spv_dir, "moe_router.spv", 32, spec_none, device)?;
+        sh_moe_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_moe_up, device)?;
+        sh_moe_down_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_moe_down, device)?;
+        sh_moe_q6k = load_shader(spv_dir, "moe_ffn_q6k.spv", 32, spec_moe_q6, device)?;
         shader_count = shader_count + 5;
     }
     return Ok(record ShaderSet {
@@ -1366,8 +1375,8 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                 st.v_buf,
                 st.q_norm_w[layer],
                 st.k_norm_w[layer],
-                st.cos_buf,
-                st.sin_buf,
+                st.cos_tbl_gpu,
+                st.sin_tbl_gpu,
                 st.kv_keys,
                 st.kv_values,
                 st.kv_staging,
@@ -1499,29 +1508,31 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
         std::gpu::cmd_barrier(cmd)?;
 
         if st.is_moe != 0 {
-            push::u32_le(st.push8, 0, st.n_embd)?;
-            push::f32_le(st.push8, 4, eps)?;
-            std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
-                st.x_buf,
-                st.ffn_norm[layer],
-                st.norm_buf
-            ], [1, 1, 1], st.push8)?;
-            std::gpu::cmd_barrier(cmd)?;
-            push::u32_le(st.push16, 0, st.n_embd)?;
-            push::u32_le(st.push16, 4, st.n_experts)?;
-            push::u32_le(st.push16, 8, st.top_k)?;
-            push::u32_le(st.push16, 12, 0)?;
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.n_experts)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, 0)?;
+            push::f32_le(st.push32, 16, eps)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
             std::gpu::cmd_dispatch(cmd, st.sh_moe_router, [
-                st.norm_buf,
+                st.x_buf,
                 st.router_w[layer],
                 st.route_idx,
-                st.route_w
-            ], [1, 1, 1], st.push16)?;
+                st.route_w,
+                st.ffn_norm[layer],
+                st.norm_buf
+            ], [1, 1, 1], st.push32)?;
             std::gpu::cmd_barrier(cmd)?;
-            push::u32_le(st.push16, 0, st.expert_ff)?;
-            push::u32_le(st.push16, 4, st.n_embd)?;
-            push::u32_le(st.push16, 8, st.top_k)?;
-            push::u32_le(st.push16, 12, st.n_experts * st.expert_ff)?;
+            push::u32_le(st.push32, 0, st.expert_ff)?;
+            push::u32_le(st.push32, 4, st.n_embd)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, st.n_experts * st.expert_ff)?;
+            push::u32_le(st.push32, 16, 1)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
             let moe_up_grid = (st.top_k * st.expert_ff + 3) / 4;
             std::gpu::cmd_dispatch(cmd, st.sh_moe_q4k, [
                 st.gate_exps[layer],
@@ -1533,15 +1544,19 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                 st.up_exps[layer],
                 st.route_w,
                 st.x_buf
-            ], [moe_up_grid, 1, 1], st.push16)?;
+            ], [moe_up_grid, 1, 1], st.push32)?;
             std::gpu::cmd_barrier(cmd)?;
             let moe_down_kind = st.down_kind[layer];
             let moe_down_grid = (st.n_embd + 3) / 4;
             if moe_down_kind == 12 {
-                push::u32_le(st.push16, 0, st.n_embd)?;
-                push::u32_le(st.push16, 4, st.expert_ff)?;
-                push::u32_le(st.push16, 8, st.top_k)?;
-                push::u32_le(st.push16, 12, st.n_experts * st.n_embd)?;
+                push::u32_le(st.push32, 0, st.n_embd)?;
+                push::u32_le(st.push32, 4, st.expert_ff)?;
+                push::u32_le(st.push32, 8, st.top_k)?;
+                push::u32_le(st.push32, 12, st.n_experts * st.n_embd)?;
+                push::u32_le(st.push32, 16, 1)?;
+                push::u32_le(st.push32, 20, 0)?;
+                push::u32_le(st.push32, 24, 0)?;
+                push::u32_le(st.push32, 28, 0)?;
                 std::gpu::cmd_dispatch(cmd, st.sh_moe_down_q4k, [
                     st.down_exps[layer],
                     st.down_exps[layer],
@@ -1552,12 +1567,16 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                     st.down_exps[layer],
                     st.route_w,
                     st.x_buf
-                ], [moe_down_grid, 1, 1], st.push16)?;
+                ], [moe_down_grid, 1, 1], st.push32)?;
             } else if moe_down_kind == 14 {
-                push::u32_le(st.push16, 0, st.n_embd)?;
-                push::u32_le(st.push16, 4, st.expert_ff)?;
-                push::u32_le(st.push16, 8, st.top_k)?;
-                push::u32_le(st.push16, 12, 2)?;
+                push::u32_le(st.push32, 0, st.n_embd)?;
+                push::u32_le(st.push32, 4, st.expert_ff)?;
+                push::u32_le(st.push32, 8, st.top_k)?;
+                push::u32_le(st.push32, 12, 2)?;
+                push::u32_le(st.push32, 16, 1)?;
+                push::u32_le(st.push32, 20, 0)?;
+                push::u32_le(st.push32, 24, 0)?;
+                push::u32_le(st.push32, 28, 0)?;
                 std::gpu::cmd_dispatch(cmd, st.sh_moe_q6k, [
                     st.down_exps[layer],
                     st.moe_hidden,
@@ -1565,7 +1584,7 @@ fn record_forward(st: State) -> Result<Integer, Text> with sys, fs {
                     st.route_w,
                     st.x_buf,
                     st.x_buf
-                ], [moe_down_grid, 1, 1], st.push16)?;
+                ], [moe_down_grid, 1, 1], st.push32)?;
             } else {
                 return Error("runner: unsupported moe down expert type");
             }
@@ -1680,7 +1699,14 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
 // Execute one token across a dual-GPU layer split: layers 0..L-1 on `st0`
 // (cmd0), layers L..n_layer-1 + output head on `st1` (cmd1). Only the
 // n_embd * 4 B hidden-state vector crosses between the two GPUs per token.
-fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+struct SplitStep {
+    idx: Integer,
+    dev0_s: Real,
+    xfer_s: Real,
+    dev1_s: Real
+}
+
+fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<SplitStep, Text> with sys, fs, time {
     let page = pos;
     if st0.kv_sinks > 0 && st0.kv_window > 0 {
         if pos >= st0.kv_sinks {
@@ -1693,19 +1719,16 @@ fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, token_i
     push::u32_le(st0.params_host, 12, st0.kv_window)?;
     std::gpu::buffer_write_bytes(st0.params_buf, 0, st0.params_host, 0, 16)?;
     std::gpu::buffer_write_bytes(st1.params_buf, 0, st0.params_host, 0, 16)?;
-    let half_dim = st0.head_dim / 2;
-    let rope_off = pos * half_dim * 4;
-    let rope_len = half_dim * 4;
-    std::gpu::buffer_write_bytes(st0.cos_buf, 0, st0.cos_table, rope_off, rope_len)?;
-    std::gpu::buffer_write_bytes(st0.sin_buf, 0, st0.sin_table, rope_off, rope_len)?;
-    std::gpu::buffer_write_bytes(st1.cos_buf, 0, st0.cos_table, rope_off, rope_len)?;
-    std::gpu::buffer_write_bytes(st1.sin_buf, 0, st0.sin_table, rope_off, rope_len)?;
     dequant_embedding(st0, token_id)?;
     std::gpu::buffer_write_bytes(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    let t_dev0_0 = std::datetime::monotonic_ns();
     std::gpu::cmd_submit_wait(cmd0)?;
+    let t_dev0_1 = std::datetime::monotonic_ns();
     std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
     std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    let t_xfer_1 = std::datetime::monotonic_ns();
     std::gpu::cmd_submit_wait(cmd1)?;
+    let t_dev1_1 = std::datetime::monotonic_ns();
     if replay_check {
         dequant_embedding(st0, token_id)?;
         std::gpu::buffer_write_bytes(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
@@ -1719,7 +1742,12 @@ fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, token_i
         std::gpu::buffer_download_bytes_into(st1.out_argmax, 0, st1.idx_host, 0, 4)?;
         idx = std::bytes::read_u32_le(st1.idx_host, 0)?;
     }
-    return Ok(idx);
+    return Ok(record SplitStep {
+        idx: idx,
+        dev0_s: std::math::to_real(t_dev0_1 - t_dev0_0) / 1000000000.0,
+        xfer_s: std::math::to_real(t_xfer_1 - t_dev0_1) / 1000000000.0,
+        dev1_s: std::math::to_real(t_dev1_1 - t_xfer_1) / 1000000000.0
+    });
 }
 
 
@@ -1753,6 +1781,8 @@ struct Bufs {
     params_buf: Integer,
     cos_buf: Integer,
     sin_buf: Integer,
+    cos_tbl_gpu: Integer,
+    sin_tbl_gpu: Integer,
     x_host: Integer,
     params_host: Integer,
     idx_host: Integer,
@@ -1874,6 +1904,13 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
     let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
     fill_rope_tables(g.rope_theta_bits, g.head_dim, num_positions, cos_table, sin_table)?;
+    let cos_tbl_gpu = 0;
+    let sin_tbl_gpu = 0;
+    if g.arch_moe != 0 {
+        let tbl_len = num_positions * rope_len;
+        cos_tbl_gpu = std::gpu::buffer_upload_bytes(cos_table, 0, tbl_len, device)?;
+        sin_tbl_gpu = std::gpu::buffer_upload_bytes(sin_table, 0, tbl_len, device)?;
+    }
     let attn_out_buf = alloc_gpu_zero(q_elems * 4, device)?;
     let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4, device)?;
     let k_buf = 0;
@@ -1924,6 +1961,8 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
         params_buf: params_buf,
         cos_buf: cos_buf,
         sin_buf: sin_buf,
+        cos_tbl_gpu: cos_tbl_gpu,
+        sin_tbl_gpu: sin_tbl_gpu,
         x_host: x_host,
         params_host: params_host,
         idx_host: idx_host,
@@ -2034,6 +2073,8 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         params_buf: bf.params_buf,
         cos_buf: bf.cos_buf,
         sin_buf: bf.sin_buf,
+        cos_tbl_gpu: bf.cos_tbl_gpu,
+        sin_tbl_gpu: bf.sin_tbl_gpu,
         x_host: bf.x_host,
         params_host: bf.params_host,
         idx_host: bf.idx_host,
@@ -2119,6 +2160,12 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(st.params_buf)?;
     std::gpu::buffer_free(st.cos_buf)?;
     std::gpu::buffer_free(st.sin_buf)?;
+    if st.cos_tbl_gpu != 0 {
+        std::gpu::buffer_free(st.cos_tbl_gpu)?;
+    }
+    if st.sin_tbl_gpu != 0 {
+        std::gpu::buffer_free(st.sin_tbl_gpu)?;
+    }
     std::gpu::buffer_free(st.attn_out_buf)?;
     std::gpu::buffer_free(st.ffn_out_buf)?;
     if st.k_buf != 0 {
@@ -2403,6 +2450,112 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     });
 }
 
+fn needle_num_word(k: Integer) -> Integer {
+    let words: List<Integer> = [825, 1378, 3040, 8094, 11627, 7168];
+    return words[k % 6];
+}
+
+fn needle_sentence(tid: Integer, a: Integer, b: Integer, c: Integer) -> List<Integer> {
+    let na = needle_num_word(a);
+    let nb = needle_num_word(b);
+    let nc = needle_num_word(c);
+    let out: List<Integer> = [];
+    if tid == 0 {
+        let t: List<Integer> = [785, 2197, 1372, na, 5610, 1995, 911, 3772, nb, 323, 2150, nc, 13];
+        out = t;
+    } else if tid == 1 {
+        let t: List<Integer> = [9112, 429, 1895, 1372, na, 5302, 3565, 369, 3772, nb, 323, 1555, nc, 13];
+        out = t;
+    } else if tid == 2 {
+        let t: List<Integer> = [2132, 2727, 3255, 1372, na, 5646, 821, 369, 12453, nb, 323, 14311, nc, 13];
+        out = t;
+    } else if tid == 3 {
+        let t: List<Integer> = [785, 1034, 1372, na, 5610, 1467, 911, 4343, nb, 323, 897, nc, 13];
+        out = t;
+    } else if tid == 4 {
+        let t: List<Integer> = [785, 4194, 4244, 1588, 525, 1045, 2155, 22870, 429, 13289, 5944, 311, 5648, 24484, 13];
+        out = t;
+    } else if tid == 5 {
+        let t: List<Integer> = [9112, 429, 419, 3772, 374, 1101, 14396, 1467, 13];
+        out = t;
+    } else if tid == 6 {
+        let t: List<Integer> = [2132, 5610, 4302, 3281, 323, 902, 8177, 1995, 13];
+        out = t;
+    } else {
+        let t: List<Integer> = [785, 1895, 1372, na, 5302, 3565, 369, 3772, nb, 323, 2150, nc, 13];
+        out = t;
+    }
+    return out;
+}
+
+fn needle_next(st: Integer) -> Integer {
+    return (st * 48271) % 2147483647;
+}
+
+// Non-cyclic synthetic needle-in-a-haystack prompt: RNG-varied filler
+// sentences, one secret fact near the middle, and a recall question at the end.
+fn needle_prompt_ids(target: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    let needle: List<Integer> = [28590, 279, 6234, 75493, 374, 71326, 93767, 13];
+    let question: List<Integer> = [3838, 572, 279, 6234, 75493, 937, 3270, 1172, 279, 4396, 17133, 13];
+    let t = target;
+    if t < 128 {
+        t = 128;
+    }
+    let nlen = std::list::len(needle);
+    let qlen = std::list::len(question);
+    let filler = t - nlen - qlen;
+    if filler < 0 {
+        filler = 0;
+    }
+    let before = filler / 2;
+    let after_end = t - qlen;
+    let st = 20261229;
+    while std::list::len(out) < before {
+        st = needle_next(st);
+        let tid = st % 8;
+        st = needle_next(st);
+        let a = st % 6;
+        st = needle_next(st);
+        let b = st % 6;
+        st = needle_next(st);
+        let c = st % 6;
+        let sent = needle_sentence(tid, a, b, c);
+        let j = 0;
+        while j < std::list::len(sent) {
+            std::list::push(out, sent[j]);
+            j = j + 1;
+        }
+    }
+    let ni = 0;
+    while ni < nlen {
+        std::list::push(out, needle[ni]);
+        ni = ni + 1;
+    }
+    while std::list::len(out) < after_end {
+        st = needle_next(st);
+        let tid = st % 8;
+        st = needle_next(st);
+        let a = st % 6;
+        st = needle_next(st);
+        let b = st % 6;
+        st = needle_next(st);
+        let c = st % 6;
+        let sent = needle_sentence(tid, a, b, c);
+        let j = 0;
+        while j < std::list::len(sent) {
+            std::list::push(out, sent[j]);
+            j = j + 1;
+        }
+    }
+    let qi = 0;
+    while qi < qlen {
+        std::list::push(out, question[qi]);
+        qi = qi + 1;
+    }
+    return out;
+}
+
 fn prompt_ids_for(name: Text) -> Result<List<Integer>, Text> {
     let n = std::text::to_lower(std::text::trim(name));
     if n == "p1" || n == "the capital of france is" {
@@ -2499,7 +2652,7 @@ fn dispatch_batch_matmul(st: State, b: Batch, cmd: Integer, kind: Integer, weigh
     return Ok(true);
 }
 
-fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean) -> Result<Batch, Text> with sys, fs {
+fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, with_embed: Boolean) -> Result<Batch, Text> with sys, fs {
     let device = st.device;
     let spec_empty: List<Integer> = [];
     let spec_kv: List<Integer> = [];
@@ -2554,19 +2707,23 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     let emb_buf = 0;
     let tok_buf = 0;
     let tok_host = 0;
-    if st.emb_kind == 12 {
+    if with_embed && st.emb_kind == 12 {
         sh_embed = load_shader(spv_dir, "batch_embed.spv", 16, spec_empty, device)?;
         let emb_bytes = st.vocab * st.token_embd_row_bytes;
         emb_buf = std::gpu::buffer_upload_bytes(st.mm, st.token_embd_abs, emb_bytes, device)?;
         tok_buf = alloc_gpu_zero(bmax * 4, device)?;
         tok_host = std::bytes::new(bmax * 4, 0)?;
     }
+    let q_elems = st.n_embd;
+    if st.q_dim > q_elems {
+        q_elems = st.q_dim;
+    }
     let x_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
     let norm_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
-    let q_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let q_batch = alloc_gpu_zero(bmax * q_elems * 4, device)?;
     let k_batch = alloc_gpu_zero(bmax * st.kv_dim * 4, device)?;
     let v_batch = alloc_gpu_zero(bmax * st.kv_dim * 4, device)?;
-    let attn_batch = alloc_gpu_zero(bmax * st.n_embd * 4, device)?;
+    let attn_batch = alloc_gpu_zero(bmax * q_elems * 4, device)?;
     let gate_batch = alloc_gpu_zero(bmax * st.n_ff * 4, device)?;
     let up_batch = alloc_gpu_zero(bmax * st.n_ff * 4, device)?;
     let logits_batch = alloc_gpu_zero(bmax * st.vocab * 4, device)?;
@@ -2582,6 +2739,27 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     let x_host = std::bytes::new(bmax * st.n_embd * 4, 0)?;
     let cmds: List<Integer> = std::list::repeat(bmax + 1, 0);
     let prefill_cmds: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let moe_hidden_batch = 0;
+    let moe_route_idx = 0;
+    let moe_route_w = 0;
+    let sh_moe_up_batch = 0;
+    let sh_moe_down_q4_batch = 0;
+    let sh_moe_q6_batch = 0;
+    if st.is_moe != 0 {
+        moe_hidden_batch = alloc_gpu_zero(bmax * st.top_k * st.expert_ff * 4, device)?;
+        moe_route_idx = alloc_gpu_zero(bmax * st.top_k * 4, device)?;
+        moe_route_w = alloc_gpu_zero(bmax * st.top_k * 4, device)?;
+        if need_q4 {
+            let spec_up_b: List<Integer> = [0, 1];
+            let spec_down_b: List<Integer> = [1, 1];
+            sh_moe_up_batch = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_up_b, device)?;
+            sh_moe_down_q4_batch = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_down_b, device)?;
+        }
+        if need_q6 {
+            let spec_q6_b: List<Integer> = [1];
+            sh_moe_q6_batch = load_shader(spv_dir, "moe_ffn_q6k.spv", 32, spec_q6_b, device)?;
+        }
+    }
     return Ok(record Batch {
         sh_q4_mm: sh_q4_mm,
         sh_q6_mm: sh_q6_mm,
@@ -2618,6 +2796,12 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
         push4: push4,
         cmds: cmds,
         prefill_cmds: prefill_cmds,
+        moe_hidden_batch: moe_hidden_batch,
+        moe_route_idx: moe_route_idx,
+        moe_route_w: moe_route_w,
+        sh_moe_up_batch: sh_moe_up_batch,
+        sh_moe_down_q4_batch: sh_moe_down_q4_batch,
+        sh_moe_q6_batch: sh_moe_q6_batch,
         bmax: bmax
     });
 }
@@ -2775,6 +2959,265 @@ fn prewarm_prefill(st: State, b: Batch, batch_size: Integer) -> Result<Boolean, 
 // Upload the batch inputs and return the pre-recorded verify command; the
 // caller decides whether to wait synchronously or overlap it with another
 // device via cmd_submit.
+fn record_batch_moe_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    if b.sh_embed != 0 {
+        let blocks_row = st.n_embd / 256;
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, batch)?;
+        push::u32_le(st.push16, 8, 0)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_embed, [b.emb_buf, b.tok_buf, b.x_batch], [batch * blocks_row, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+    }
+    let layer = 0;
+    while layer < st.n_layer {
+        push::u32_le(st.push16, 0, st.n_embd)?;
+        push::u32_le(st.push16, 4, batch)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_rmsnorm, [b.x_batch, st.attn_norm[layer], b.norm_batch], [batch, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        dispatch_batch_matmul(st, b, cmd, st.q_kind[layer], st.q_w[layer], b.norm_batch, b.q_batch, st.q_dim, st.n_embd, 0, batch, 0, st.n_embd, st.q_dim)?;
+        dispatch_batch_matmul(st, b, cmd, st.k_kind[layer], st.k_w[layer], b.norm_batch, b.k_batch, st.kv_dim, st.n_embd, 0, batch, 0, st.n_embd, st.kv_dim)?;
+        dispatch_batch_matmul(st, b, cmd, st.v_kind[layer], st.v_w[layer], b.norm_batch, b.v_batch, st.kv_dim, st.n_embd, 0, batch, 0, st.n_embd, st.kv_dim)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.n_head)?;
+        push::u32_le(st.push32, 4, st.n_head_kv)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 16, st.capacity)?;
+        push::u32_le(st.push32, 20, st.kv_dim)?;
+        push::f32_le(st.push32, 24, eps)?;
+        push::u32_le(st.push32, 28, batch)?;
+        let qk_grid = batch * (st.n_head + st.n_head_kv);
+        std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
+            b.q_batch,
+            b.k_batch,
+            b.v_batch,
+            st.q_norm_w[layer],
+            st.k_norm_w[layer],
+            st.cos_tbl_gpu,
+            st.sin_tbl_gpu,
+            st.kv_keys,
+            st.kv_values,
+            st.kv_staging,
+            b.bparams_buf
+        ], [qk_grid, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.n_head)?;
+        push::u32_le(st.push32, 4, st.n_head_kv)?;
+        push::u32_le(st.push32, 8, st.head_dim)?;
+        push::u32_le(st.push32, 12, st.kv_dim)?;
+        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 20, st.capacity)?;
+        push::u32_le(st.push32, 24, st.q_dim)?;
+        push::f32_le(st.push32, 28, scale)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_attn, [
+            b.q_batch,
+            st.kv_keys,
+            st.kv_values,
+            st.pages,
+            b.scores_batch,
+            b.attn_batch,
+            b.bparams_buf
+        ], [st.n_head_kv, batch, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        dispatch_batch_matmul(st, b, cmd, st.o_kind[layer], st.o_w[layer], b.attn_batch, b.x_batch, st.n_embd, st.q_dim, 2, batch, 0, st.q_dim, st.n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.n_embd)?;
+        push::u32_le(st.push32, 4, st.n_experts)?;
+        push::u32_le(st.push32, 8, st.top_k)?;
+        push::u32_le(st.push32, 12, 0)?;
+        push::f32_le(st.push32, 16, eps)?;
+        push::u32_le(st.push32, 20, 0)?;
+        push::u32_le(st.push32, 24, 0)?;
+        push::u32_le(st.push32, 28, 0)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_moe_router, [
+            b.x_batch,
+            st.router_w[layer],
+            b.moe_route_idx,
+            b.moe_route_w,
+            st.ffn_norm[layer],
+            b.norm_batch
+        ], [batch, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(st.push32, 0, st.expert_ff)?;
+        push::u32_le(st.push32, 4, st.n_embd)?;
+        push::u32_le(st.push32, 8, st.top_k)?;
+        push::u32_le(st.push32, 12, st.n_experts * st.expert_ff)?;
+        push::u32_le(st.push32, 16, batch)?;
+        push::u32_le(st.push32, 20, 0)?;
+        push::u32_le(st.push32, 24, 0)?;
+        push::u32_le(st.push32, 28, 0)?;
+        let up_grid = (batch * st.top_k * st.expert_ff + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, b.sh_moe_up_batch, [
+            st.gate_exps[layer],
+            st.up_exps[layer],
+            b.norm_batch,
+            b.moe_route_idx,
+            b.moe_hidden_batch,
+            st.gate_exps[layer],
+            st.up_exps[layer],
+            b.moe_route_w,
+            b.x_batch
+        ], [up_grid, 1, 1], st.push32)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        let down_kind = st.down_kind[layer];
+        let down_grid = (batch * st.n_embd + 3) / 4;
+        if down_kind == 12 {
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.expert_ff)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, st.n_experts * st.n_embd)?;
+            push::u32_le(st.push32, 16, batch)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
+            std::gpu::cmd_dispatch(cmd, b.sh_moe_down_q4_batch, [
+                st.down_exps[layer],
+                st.down_exps[layer],
+                b.moe_hidden_batch,
+                b.moe_route_idx,
+                b.x_batch,
+                st.down_exps[layer],
+                st.down_exps[layer],
+                b.moe_route_w,
+                b.x_batch
+            ], [down_grid, 1, 1], st.push32)?;
+        } else if down_kind == 14 {
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.expert_ff)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, 2)?;
+            push::u32_le(st.push32, 16, batch)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
+            std::gpu::cmd_dispatch(cmd, b.sh_moe_q6_batch, [
+                st.down_exps[layer],
+                b.moe_hidden_batch,
+                b.moe_route_idx,
+                b.moe_route_w,
+                b.x_batch,
+                b.x_batch
+            ], [down_grid, 1, 1], st.push32)?;
+        } else {
+            return Error("batch: unsupported moe down expert type");
+        }
+        std::gpu::cmd_barrier(cmd)?;
+        layer = layer + 1;
+    }
+    return Ok(cmd);
+}
+
+fn prewarm_moe_prefill(st: State, b: Batch, batch_size: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch_size < 1 || batch_size > b.bmax {
+        return Error("prefill: MoE chunk size outside prepared range");
+    }
+    let cmd = record_batch_moe_cmd(st, b, batch_size)?;
+    std::list::set(b.prefill_cmds, batch_size, cmd);
+    return Ok(true);
+}
+
+struct MoeChunkTime {
+    dev0_s: Real,
+    xfer_s: Real,
+    dev1_s: Real
+}
+
+fn write_batch_params(b: Batch, start_pos: Integer, sinks: Integer, window: Integer) -> Result<Boolean, Text> with sys, fs {
+    push::u32_le(b.bparams_host, 0, start_pos)?;
+    push::u32_le(b.bparams_host, 4, start_pos)?;
+    push::u32_le(b.bparams_host, 8, sinks)?;
+    push::u32_le(b.bparams_host, 12, window)?;
+    std::gpu::buffer_write_bytes(b.bparams_buf, 0, b.bparams_host, 0, 16)?;
+    return Ok(true);
+}
+
+fn run_batch_moe_chunk(st0: State, b0: Batch, st1: State, b1: Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<MoeChunkTime, Text> with sys, fs, time {
+    let cmd0 = b0.prefill_cmds[batch];
+    let cmd1 = b1.prefill_cmds[batch];
+    if cmd0 == 0 || cmd1 == 0 {
+        return Error("prefill: MoE chunk command not recorded");
+    }
+    if b0.sh_embed != 0 {
+        let t = 0;
+        while t < batch {
+            push::u32_le(b0.tok_host, t * 4, tokens[token_start + t])?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b0.tok_buf, 0, b0.tok_host, 0, batch * 4)?;
+    } else {
+        let t = 0;
+        while t < batch {
+            dequant_embedding_at(st0, tokens[token_start + t], b0.x_host, t * st0.n_embd * 4)?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(b0.x_batch, 0, b0.x_host, 0, batch * st0.n_embd * 4)?;
+    }
+    write_batch_params(b0, start_pos, st0.kv_sinks, st0.kv_window)?;
+    write_batch_params(b1, start_pos, st0.kv_sinks, st0.kv_window)?;
+    let t0 = std::datetime::monotonic_ns();
+    std::gpu::cmd_submit_wait(cmd0)?;
+    let t1 = std::datetime::monotonic_ns();
+    std::gpu::buffer_download_bytes_into(b0.x_batch, 0, b0.x_host, 0, batch * st0.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(b1.x_batch, 0, b0.x_host, 0, batch * st0.n_embd * 4)?;
+    let t2 = std::datetime::monotonic_ns();
+    std::gpu::cmd_submit_wait(cmd1)?;
+    let t3 = std::datetime::monotonic_ns();
+    return Ok(record MoeChunkTime {
+        dev0_s: std::math::to_real(t1 - t0) / 1000000000.0,
+        xfer_s: std::math::to_real(t2 - t1) / 1000000000.0,
+        dev1_s: std::math::to_real(t3 - t2) / 1000000000.0
+    });
+}
+
+fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, b1: Batch, cmd1: Integer, prompt: List<Integer>, prompt_len: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs, time {
+    let total = prompt_len - 1;
+    let off = 0;
+    let dev0_s = 0.0;
+    let xfer_s = 0.0;
+    let dev1_s = 0.0;
+    let chunks = 0;
+    while off + chunk <= total {
+        let ct = run_batch_moe_chunk(st0, b0, st1, b1, prompt, off, chunk, off)?;
+        dev0_s = dev0_s + ct.dev0_s;
+        xfer_s = xfer_s + ct.xfer_s;
+        dev1_s = dev1_s + ct.dev1_s;
+        off = off + chunk;
+        chunks = chunks + 1;
+    }
+    let rem = total - off;
+    if rem > 0 {
+        let ct = run_batch_moe_chunk(st0, b0, st1, b1, prompt, off, rem, off)?;
+        dev0_s = dev0_s + ct.dev0_s;
+        xfer_s = xfer_s + ct.xfer_s;
+        dev1_s = dev1_s + ct.dev1_s;
+        off = off + rem;
+        chunks = chunks + 1;
+    }
+    let last_pos = prompt_len - 1;
+    let last = run_token_split(st0, cmd0, st1, cmd1, prompt[last_pos], last_pos, true, replay_check)?;
+    let d0_ms = std::math::round(dev0_s * 1000000.0) / 1000.0;
+    let xf_ms = std::math::round(xfer_s * 1000000.0) / 1000.0;
+    let d1_ms = std::math::round(dev1_s * 1000000.0) / 1000.0;
+    print(std::text::concat("moe_batched_prefill_chunks: ", std::text::from_int(chunks)));
+    print(std::text::concat("moe_batched_prefill_dev0_ms: ", std::text::from_real(d0_ms)));
+    print(std::text::concat("moe_batched_prefill_xfer_ms: ", std::text::from_real(xf_ms)));
+    print(std::text::concat("moe_batched_prefill_dev1_ms: ", std::text::from_real(d1_ms)));
+    return Ok(last.idx);
+}
+
 fn batch_verify_prepare(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer) -> Result<Integer, Text> with sys, fs {
     let batch = std::list::len(tokens);
     if batch < 1 || batch > b.bmax {
@@ -2939,6 +3382,18 @@ fn free_batch(b: Batch) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(b.cos_gpu)?;
     std::gpu::buffer_free(b.sin_gpu)?;
     std::gpu::buffer_free(b.bparams_buf)?;
+    if b.moe_hidden_batch != 0 {
+        std::gpu::buffer_free(b.moe_hidden_batch)?;
+        std::gpu::buffer_free(b.moe_route_idx)?;
+        std::gpu::buffer_free(b.moe_route_w)?;
+    }
+    if b.sh_moe_up_batch != 0 {
+        std::gpu::shader_free(b.sh_moe_up_batch)?;
+        std::gpu::shader_free(b.sh_moe_down_q4_batch)?;
+    }
+    if b.sh_moe_q6_batch != 0 {
+        std::gpu::shader_free(b.sh_moe_q6_batch)?;
+    }
     std::bytes::free(b.idx_host)?;
     std::bytes::free(b.x_host)?;
     std::bytes::free(b.bparams_host)?;
@@ -3136,7 +3591,7 @@ fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, s
     return load_model(model_path, "", device, capacity, positions, kv_f16, kv_sinks, kv_window, false);
 }
 
-fn run() -> Result<Text, Text> with sys, fs {
+fn run() -> Result<Text, Text> with sys, fs, time {
     let args = parse_args()?;
     let model_path = args.model_path;
     let draft_path = args.draft_path;
@@ -3154,17 +3609,28 @@ fn run() -> Result<Text, Text> with sys, fs {
     let is_moe = probe_g.arch_moe;
     let n_layer_total = probe_g.n_layer;
     std::bytes::free(probe_mm)?;
-    let prompt = prompt_ids_for(args.prompt_name)?;
-    let base_prompt = prompt;
-    let base_len = std::list::len(base_prompt);
-    if args.prompt_len > 0 {
-        let expanded: List<Integer> = [];
-        let pi0 = 0;
-        while pi0 < args.prompt_len {
-            std::list::push(expanded, base_prompt[pi0 % base_len]);
-            pi0 = pi0 + 1;
+    let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
+    let prompt: List<Integer> = [];
+    if pname_trim == "needle" || pname_trim == "needle-recall" {
+        let target = args.prompt_len;
+        if target <= 0 {
+            target = 3072;
         }
-        prompt = expanded;
+        prompt = needle_prompt_ids(target);
+    } else {
+        let base_prompt = prompt_ids_for(args.prompt_name)?;
+        let base_len = std::list::len(base_prompt);
+        if args.prompt_len > 0 {
+            let expanded: List<Integer> = [];
+            let pi0 = 0;
+            while pi0 < args.prompt_len {
+                std::list::push(expanded, base_prompt[pi0 % base_len]);
+                pi0 = pi0 + 1;
+            }
+            prompt = expanded;
+        } else {
+            prompt = base_prompt;
+        }
     }
     let prompt_len = std::list::len(prompt);
     let need_positions = prompt_len + max_tokens + 8;
@@ -3216,7 +3682,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         split_layer = 0;
     }
     let batched_prefill = false;
-    if is_moe == 0 && prompt_len > 16 {
+    if prompt_len > 16 {
         batched_prefill = true;
     }
     let prefill_chunk = 16;
@@ -3234,7 +3700,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         di = di + 2;
     }
 
-    let t_start = std::sysmon::uptime();
+    let t_start = std::datetime::monotonic_ns();
     let main = load_entry(model_path, "d0_", device, is_moe, split_device, split_layer, capacity, positions, kv_f16, kv_sinks, kv_window)?;
     let st = main.st;
     let g = main.g;
@@ -3280,8 +3746,15 @@ fn run() -> Result<Text, Text> with sys, fs {
         push4: 0,
         cmds: std::list::repeat(0, 0),
         prefill_cmds: std::list::repeat(0, 0),
+        moe_hidden_batch: 0,
+        moe_route_idx: 0,
+        moe_route_w: 0,
+        sh_moe_up_batch: 0,
+        sh_moe_down_q4_batch: 0,
+        sh_moe_q6_batch: 0,
         bmax: 0
     };
+    let moe_batch1 = batch;
     let has_draft = draft_path != "";
     if has_draft && is_moe != 0 {
         return Error("--draft is not supported with qwen3moe split");
@@ -3296,7 +3769,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         let draft_g = draft_loaded.g;
         if batched_prefill {
             let dneed = scan_needs(draft_g);
-            draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, dneed.q8, dneed.q4, dneed.q6)?;
+            draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, dneed.q8, dneed.q4, dneed.q6, true)?;
             prewarm_prefill(draft_state, draft_batch, prefill_chunk)?;
             if prefill_rem > 0 {
                 prewarm_prefill(draft_state, draft_batch, prefill_rem)?;
@@ -3312,19 +3785,33 @@ fn run() -> Result<Text, Text> with sys, fs {
     }
     if main_bmax > 0 {
         let need = scan_needs(g);
-        batch = create_batch(st, spv_dir, main_bmax, capacity, need.q8, need.q4, need.q6)?;
+        batch = create_batch(st, spv_dir, main_bmax, capacity, need.q8, need.q4, need.q6, true)?;
         if has_draft {
             prewarm_batch(st, batch, draft_k + 1)?;
             print(std::text::concat("batch_verify_cmds: ", std::text::from_int(draft_k + 1)));
         }
         if batched_prefill {
-            prewarm_prefill(st, batch, prefill_chunk)?;
-            if prefill_rem > 0 {
-                prewarm_prefill(st, batch, prefill_rem)?;
+            if is_moe != 0 {
+                prewarm_moe_prefill(st, batch, prefill_chunk)?;
+                if prefill_rem > 0 {
+                    prewarm_moe_prefill(st, batch, prefill_rem)?;
+                }
+                let need1 = scan_needs(g);
+                moe_batch1 = create_batch(s1.st, spv_dir, prefill_chunk, capacity, need1.q8, need1.q4, need1.q6, false)?;
+                prewarm_moe_prefill(s1.st, moe_batch1, prefill_chunk)?;
+                if prefill_rem > 0 {
+                    prewarm_moe_prefill(s1.st, moe_batch1, prefill_rem)?;
+                }
+                print(std::text::concat("moe_batch_prefill_cmds: ", std::text::from_int(main_bmax)));
+            } else {
+                prewarm_prefill(st, batch, prefill_chunk)?;
+                if prefill_rem > 0 {
+                    prewarm_prefill(st, batch, prefill_rem)?;
+                }
             }
         }
     }
-    let t_load_end = std::sysmon::uptime();
+    let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
     print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
@@ -3367,13 +3854,20 @@ fn run() -> Result<Text, Text> with sys, fs {
         print(prompt_text);
     }
 
-    let t_prefill_start = std::sysmon::uptime();
+    let t_prefill_start = std::datetime::monotonic_ns();
     let first_index = -1;
     let draft_first = -1;
+    let pre_dev0_s = 0.0;
+    let pre_xfer_s = 0.0;
+    let pre_dev1_s = 0.0;
     if batched_prefill {
-        first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_chunk, true)?;
-        if has_draft {
-            draft_first = prefill_tokens_batched(draft_state, draft_batch, draft_cmd, prompt, prompt_len, prefill_chunk, true)?;
+        if is_moe != 0 {
+            first_index = prefill_tokens_batched_moe(st, batch, fwd_cmd, s1.st, moe_batch1, s1.fwd_cmd, prompt, prompt_len, prefill_chunk, true)?;
+        } else {
+            first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_chunk, true)?;
+            if has_draft {
+                draft_first = prefill_tokens_batched(draft_state, draft_batch, draft_cmd, prompt, prompt_len, prefill_chunk, true)?;
+            }
         }
     } else {
         let ppos = 0;
@@ -3381,7 +3875,11 @@ fn run() -> Result<Text, Text> with sys, fs {
             let want = ppos == prompt_len - 1;
             let produced = -1;
             if is_moe != 0 {
-                produced = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
+                let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
+                produced = step_split.idx;
+                pre_dev0_s = pre_dev0_s + step_split.dev0_s;
+                pre_xfer_s = pre_xfer_s + step_split.xfer_s;
+                pre_dev1_s = pre_dev1_s + step_split.dev1_s;
             } else {
                 produced = run_token(st, fwd_cmd, prompt[ppos], ppos, want, ppos == 0)?;
             }
@@ -3403,7 +3901,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         }
     }
     print("cmd_replay_ok: true");
-    let t_prefill_end = std::sysmon::uptime();
+    let t_prefill_end = std::datetime::monotonic_ns();
 
     let generated: List<Integer> = [];
     let gen_text = "";
@@ -3414,6 +3912,10 @@ fn run() -> Result<Text, Text> with sys, fs {
     let catchup_s = 0.0;
     let verify_s = 0.0;
     let overlap_s = 0.0;
+    let dec_dev0_s = 0.0;
+    let dec_xfer_s = 0.0;
+    let dec_dev1_s = 0.0;
+    let dec_forwards = 0;
 
     if !has_draft {
         let pos = prompt_len;
@@ -3432,7 +3934,12 @@ fn run() -> Result<Text, Text> with sys, fs {
                 if step < max_tokens {
                     let next_index = -1;
                     if is_moe != 0 {
-                        next_index = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, tok, pos, true, false)?;
+                        let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, tok, pos, true, false)?;
+                        next_index = step_split.idx;
+                        dec_dev0_s = dec_dev0_s + step_split.dev0_s;
+                        dec_xfer_s = dec_xfer_s + step_split.xfer_s;
+                        dec_dev1_s = dec_dev1_s + step_split.dev1_s;
+                        dec_forwards = dec_forwards + 1;
                     } else {
                         next_index = run_token(st, fwd_cmd, tok, pos, true, false)?;
                     }
@@ -3475,7 +3982,7 @@ fn run() -> Result<Text, Text> with sys, fs {
             // 1. Draft burst: greedy proposal forwards. Tokens already fed by
             // a prior overlapped lookahead are reused; only the missing
             // proposals are generated here.
-            let t_d0 = std::sysmon::uptime();
+            let t_d0 = std::datetime::monotonic_ns();
             while k_eff > 0 && std::list::len(spec_fed) < k_eff - 1 {
                 let pos_d = old_len + std::list::len(spec_fed);
                 let next_d = run_token(draft_state, draft_cmd, draft_next_now, pos_d, true, false)?;
@@ -3492,8 +3999,8 @@ fn run() -> Result<Text, Text> with sys, fs {
                 }
                 di2 = di2 + 1;
             }
-            let t_d1 = std::sysmon::uptime();
-            draft_s = draft_s + (t_d1 - t_d0) / 1.0second;
+            let t_d1 = std::datetime::monotonic_ns();
+            draft_s = draft_s + std::math::to_real(t_d1 - t_d0) / 1000000000.0;
 
             // 2. Batched verification of k+1 tokens in one main-model pass.
             let verify_inputs: List<Integer> = [];
@@ -3506,7 +4013,7 @@ fn run() -> Result<Text, Text> with sys, fs {
                 vi = vi + 1;
             }
             let input_count = std::list::len(verify_inputs);
-            let t_v0 = std::sysmon::uptime();
+            let t_v0 = std::datetime::monotonic_ns();
             let preds: List<Integer> = [];
             if input_count > 0 {
                 if dual_overlap {
@@ -3519,7 +4026,7 @@ fn run() -> Result<Text, Text> with sys, fs {
                     let signaled = std::gpu::cmd_poll(fence)?;
                     let la_done = signaled;
                     let la_ok = true;
-                    let t_la0 = std::sysmon::uptime();
+                    let t_la0 = std::datetime::monotonic_ns();
                     while !la_done && la_ok {
                         let pos_la = old_len + std::list::len(spec_fed);
                         if pos_la > prompt_len + max_tokens - 1 || pos_la >= capacity {
@@ -3534,8 +4041,8 @@ fn run() -> Result<Text, Text> with sys, fs {
                             }
                         }
                     }
-                    let t_la1 = std::sysmon::uptime();
-                    overlap_s = overlap_s + (t_la1 - t_la0) / 1.0second;
+                    let t_la1 = std::datetime::monotonic_ns();
+                    overlap_s = overlap_s + std::math::to_real(t_la1 - t_la0) / 1000000000.0;
                     let _waited = std::gpu::cmd_wait(fence)?;
                     let got = batch_verify_finish(batch, input_count)?;
                     let gi = 0;
@@ -3552,8 +4059,8 @@ fn run() -> Result<Text, Text> with sys, fs {
                     }
                 }
             }
-            let t_v1 = std::sysmon::uptime();
-            verify_s = verify_s + (t_v1 - t_v0) / 1.0second;
+            let t_v1 = std::datetime::monotonic_ns();
+            verify_s = verify_s + std::math::to_real(t_v1 - t_v0) / 1000000000.0;
 
             // 3. Greedy acceptance and correction token.
             let accepted = 0;
@@ -3634,7 +4141,7 @@ fn run() -> Result<Text, Text> with sys, fs {
                 // `next_token` (stale KV beyond the current position is never
                 // read: attention is causal, so overwriting in order is a
                 // clean rollback).
-                let t_c0 = std::sysmon::uptime();
+                let t_c0 = std::datetime::monotonic_ns();
                 let fed_now = std::list::len(spec_fed);
                 if fed_now < accepted {
                     let aj = fed_now;
@@ -3659,16 +4166,16 @@ fn run() -> Result<Text, Text> with sys, fs {
                     draft_next_now = next_d;
                     spec_fed = [];
                 }
-                let t_c1 = std::sysmon::uptime();
-                catchup_s = catchup_s + (t_c1 - t_c0) / 1.0second;
+                let t_c1 = std::datetime::monotonic_ns();
+                catchup_s = catchup_s + std::math::to_real(t_c1 - t_c0) / 1000000000.0;
             }
         }
     }
-    let t_decode_end = std::sysmon::uptime();
+    let t_decode_end = std::datetime::monotonic_ns();
 
-    let load_s = (t_load_end - t_start) / 1.0second;
-    let prefill_s = (t_prefill_end - t_prefill_start) / 1.0second;
-    let decode_s = (t_decode_end - t_prefill_end) / 1.0second;
+    let load_s = std::math::to_real(t_load_end - t_start) / 1000000000.0;
+    let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
+    let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
     let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
     let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
     let prefill_tok_s = 0.0;
@@ -3691,6 +4198,39 @@ fn run() -> Result<Text, Text> with sys, fs {
     print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+    if is_moe != 0 {
+        let dec_dev0_ms = std::math::round(dec_dev0_s * 1000000.0) / 1000.0;
+        let dec_xfer_ms = std::math::round(dec_xfer_s * 1000000.0) / 1000.0;
+        let dec_dev1_ms = std::math::round(dec_dev1_s * 1000000.0) / 1000.0;
+        let pre_dev0_ms = std::math::round(pre_dev0_s * 1000000.0) / 1000.0;
+        let pre_xfer_ms = std::math::round(pre_xfer_s * 1000000.0) / 1000.0;
+        let pre_dev1_ms = std::math::round(pre_dev1_s * 1000000.0) / 1000.0;
+        let attn_splits_p = attn_split_count(st.n_head_kv, capacity);
+        let barriers_p = 8;
+        let dispatches_p = 9;
+        if attn_splits_p > 1 {
+            barriers_p = 9;
+            dispatches_p = 10;
+        }
+        print(std::text::concat("moe_dev0_ms: ", std::text::from_real(dec_dev0_ms)));
+        print(std::text::concat("moe_dev1_ms: ", std::text::from_real(dec_dev1_ms)));
+        print(std::text::concat("moe_xfer_ms: ", std::text::from_real(dec_xfer_ms)));
+        print(std::text::concat("moe_decode_forwards: ", std::text::from_int(dec_forwards)));
+        print(std::text::concat("moe_prefill_dev0_ms: ", std::text::from_real(pre_dev0_ms)));
+        print(std::text::concat("moe_prefill_xfer_ms: ", std::text::from_real(pre_xfer_ms)));
+        print(std::text::concat("moe_prefill_dev1_ms: ", std::text::from_real(pre_dev1_ms)));
+        print(std::text::concat("moe_barriers_per_layer: ", std::text::from_int(barriers_p)));
+        print(std::text::concat("moe_dispatches_per_layer: ", std::text::from_int(dispatches_p)));
+        print(std::text::concat("moe_attn_splits: ", std::text::from_int(attn_splits_p)));
+        if dec_forwards > 0 {
+            let dev0_pt = std::math::round((dec_dev0_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            let xfer_pt = std::math::round((dec_xfer_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            let dev1_pt = std::math::round((dec_dev1_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            print(std::text::concat("moe_dev0_ms_per_tok: ", std::text::from_real(dev0_pt)));
+            print(std::text::concat("moe_dev1_ms_per_tok: ", std::text::from_real(dev1_pt)));
+            print(std::text::concat("moe_xfer_ms_per_tok: ", std::text::from_real(xfer_pt)));
+        }
+    }
     if has_draft {
         let gamma = 0.0;
         if drafted_total > 0 {
@@ -3716,6 +4256,9 @@ fn run() -> Result<Text, Text> with sys, fs {
     if main_bmax > 0 {
         free_batch(batch)?;
     }
+    if is_moe != 0 && batched_prefill {
+        free_batch(moe_batch1)?;
+    }
     if has_draft && batched_prefill {
         free_batch(draft_batch)?;
     }
@@ -3732,7 +4275,7 @@ fn run() -> Result<Text, Text> with sys, fs {
     return Ok("done");
 }
 
-fn main() with sys, fs {
+fn main() with sys, fs, time {
     match run() {
         case Ok(_done): { }
         case Error(reason): {

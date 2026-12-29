@@ -1,9 +1,19 @@
-// MoE active-expert Q4_K kernels (specialization constant DOWN):
+// MoE active-expert Q4_K kernels (specialization constants DOWN, BATCH):
 //   DOWN = 0: gate/up + SwiGLU for the top_k selected experts:
-//     hidden[k * expert_ff + r] = silu(dot(W_gate[e_k, r], xnorm))
-//                               * dot(W_up[e_k, r], xnorm)
+//     hidden[t, k * expert_ff + r] = silu(dot(W_gate[e_{t,k}, r], xnorm[t]))
+//                                  * dot(W_up[e_{t,k}, r], xnorm[t])
 //   DOWN = 1: weighted down projection + residual:
-//     y[r] = residual[r] + sum_k route_w[k] * dot(W_down[e_k, r], hidden[k])
+//     y[t, r] = residual[t, r]
+//             + sum_k route_w[t, k] * dot(W_down[e_{t,k}, r], hidden[t, k])
+//
+// BATCH = 0 is the single-token decode path (t = 0); BATCH = 1 runs `batch`
+// tokens in one dispatch with token-major activation/route buffers:
+//   X          norm[token][cols]            (or hidden[token][top_k][expert_ff])
+//   RouteIdx   u32[token * top_k]
+//   RouteW     f32[token * top_k]
+//   Out        hidden[token * top_k * expert_ff] (UP) or
+//              y[token][rows_per_expert]          (DOWN)
+//   Residual   f32[token][rows_per_expert]      (DOWN)
 //
 // Weight layout: the compact two-plane Q4_K device layout (128-byte qs +
 // 16-byte meta per 256-weight block, 144 bytes/block) uploaded with
@@ -12,16 +22,17 @@
 //
 // Bindings:
 //   0 weights A (gate or down words), 1 weights B (up or dummy),
-//   2 X (f32[cols] viewed as vec4, xnorm or hidden),
-//   3 route idx (u32[top_k]), 4 out (hidden or y),
+//   2 X (f32 viewed as vec4, xnorm or hidden),
+//   3 route idx (u32), 4 out (hidden or y),
 //   5 meta A (uvec4), 6 meta B (uvec4, up or dummy),
-//   7 route weights (f32[top_k]), 8 residual (f32[rows_per_expert]).
+//   7 route weights (f32), 8 residual (f32[rows_per_expert]).
 //
-// Push constants: rows_per_expert, cols, top_k, total_rows.
+// Push constants: rows_per_expert, cols, top_k, total_rows, batch, pad, pad, pad.
 #version 450
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint DOWN = 0u;
+layout(constant_id = 1) const uint BATCH = 0u;
 
 layout(std430, binding = 0) readonly buffer WeightsA { uint words_a[]; };
 layout(std430, binding = 1) readonly buffer WeightsB { uint words_b[]; };
@@ -38,8 +49,14 @@ layout(push_constant) uniform Params {
     uint cols;
     uint top_k;
     uint total_rows;
+    uint batch;
+    uint pad2;
+    uint pad3;
+    uint pad4;
 } p;
 
+// Separate planes for the gate and up accumulators avoid shared-memory bank
+// conflicts on the r=2 access pattern of the interleaved layout.
 shared float partial[256];
 
 void q4_k_group_scales(
@@ -110,14 +127,34 @@ void main() {
 
     if (DOWN == 0u) {
         uint task = gl_WorkGroupID.x * 4u + warp;
-        bool keep = task < p.top_k * p.rows_per_expert;
+        uint total_tasks = p.top_k * p.rows_per_expert;
+        if (BATCH != 0u) {
+            total_tasks = p.batch * p.top_k * p.rows_per_expert;
+        }
+        bool keep = task < total_tasks;
         uint k = 0u;
         uint r = 0u;
         uint row = 0u;
+        uint route_pos = 0u;
+        uint out_base = 0u;
+        uint x_token4 = 0u;
         if (keep) {
-            k = task / p.rows_per_expert;
-            r = task - k * p.rows_per_expert;
-            uint expert = idx[k];
+            if (BATCH != 0u) {
+                uint tok_stride = p.top_k * p.rows_per_expert;
+                uint tok = task / tok_stride;
+                uint rem = task - tok * tok_stride;
+                k = rem / p.rows_per_expert;
+                r = rem - k * p.rows_per_expert;
+                route_pos = tok * p.top_k + k;
+                out_base = tok * tok_stride + k * p.rows_per_expert;
+                x_token4 = tok * (p.cols >> 2u);
+            } else {
+                k = task / p.rows_per_expert;
+                r = task - k * p.rows_per_expert;
+                route_pos = k;
+                out_base = k * p.rows_per_expert;
+            }
+            uint expert = idx[route_pos];
             row = expert * p.rows_per_expert + r;
         }
         uint row_block = row * blocks;
@@ -127,7 +164,7 @@ void main() {
         float acc_u = 0.0;
         if (keep) {
             for (uint b = 0u; b < blocks; ++b) {
-                uint xbase4 = b * 64u + g * 16u + w;
+                uint xbase4 = x_token4 + b * 64u + g * 16u + w;
                 vec4 x0 = x4[xbase4];
                 vec4 x1 = x4[xbase4 + 8u];
                 uint qs = row_qs + b * 32u;
@@ -140,37 +177,50 @@ void main() {
                 acc_u += dot(wlo, x0) + dot(whi, x1);
             }
         }
-        partial[lid * 2u] = acc_g;
-        partial[lid * 2u + 1u] = acc_u;
+        partial[lid] = acc_g;
+        partial[128u + lid] = acc_u;
         barrier();
         for (uint off = 16u; off > 0u; off >>= 1u) {
             if (lane < off) {
-                partial[lid * 2u] += partial[(lid + off) * 2u];
-                partial[lid * 2u + 1u] += partial[(lid + off) * 2u + 1u];
+                partial[lid] += partial[lid + off];
+                partial[128u + lid] += partial[128u + lid + off];
             }
             barrier();
         }
         if (lane == 0u && keep) {
-            float gv = partial[lid * 2u];
-            float uv = partial[lid * 2u + 1u];
+            float gv = partial[lid];
+            float uv = partial[128u + lid];
             float silu = gv / (1.0 + exp(-gv));
-            outv[k * p.rows_per_expert + r] = silu * uv;
+            outv[out_base + r] = silu * uv;
         }
     } else {
-        uint r = gl_WorkGroupID.x * 4u + warp;
-        bool keep = r < p.rows_per_expert;
+        uint row_task = gl_WorkGroupID.x * 4u + warp;
+        uint total_rows_tasks = p.rows_per_expert;
+        if (BATCH != 0u) {
+            total_rows_tasks = p.batch * p.rows_per_expert;
+        }
+        bool keep = row_task < total_rows_tasks;
+        uint r = row_task;
+        uint tok = 0u;
+        if (BATCH != 0u) {
+            tok = row_task / p.rows_per_expert;
+            r = row_task - tok * p.rows_per_expert;
+        }
+        uint route_base = (BATCH != 0u) ? tok * p.top_k : 0u;
+        uint hid_base = (BATCH != 0u) ? tok * p.top_k * (p.cols >> 2u) : 0u;
         uint h_cols4 = p.cols >> 2u;
         float total = 0.0;
         if (keep) {
             for (uint k = 0u; k < p.top_k; ++k) {
-                uint expert = idx[k];
+                uint route_pos = route_base + k;
+                uint expert = idx[route_pos];
                 uint row_full = expert * p.rows_per_expert + r;
                 uint row_block = row_full * blocks;
                 uint row_qs = row_block * 32u;
                 uint row_meta = meta_base + row_block;
                 float acc = 0.0;
                 for (uint b = 0u; b < blocks; ++b) {
-                    uint xbase4 = k * h_cols4 + b * 64u + g * 16u + w;
+                    uint xbase4 = hid_base + k * h_cols4 + b * 64u + g * 16u + w;
                     vec4 x0 = x4[xbase4];
                     vec4 x1 = x4[xbase4 + 8u];
                     uint qs = row_qs + b * 32u;
@@ -180,7 +230,7 @@ void main() {
                     scales_to_weights(words_a[qs + lane], meta_a4[meta], g, wlo, whi);
                     acc += dot(wlo, x0) + dot(whi, x1);
                 }
-                total += acc * wts[k];
+                total += acc * wts[route_pos];
             }
         }
         partial[lid] = total;
@@ -192,7 +242,8 @@ void main() {
             barrier();
         }
         if (lane == 0u && keep) {
-            outv[r] = partial[lid] + residual[r];
+            uint out_idx = (BATCH != 0u) ? tok * p.rows_per_expert + r : r;
+            outv[out_idx] = partial[lid] + residual[out_idx];
         }
     }
 }

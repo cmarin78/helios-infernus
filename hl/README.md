@@ -1,3 +1,41 @@
+# Pure Helios (`.hl`) Phase 9B — Embedded Base64 Shader Cleanup
+
+Removed all six opaque embedded SPIR-V base64 blobs from `hl/runner.hl`
+and deleted the unused `load_embedded_shader` decoder helper. Every batch
+kernel is now a validated shader file loaded with
+`load_shader(spv_dir, ...)`:
+
+- `shaders/batch_rmsnorm.spv`
+- `shaders/batch_rope_kv.spv`
+- `shaders/batch_attn.spv`
+- `shaders/batch_embed_q8.spv`
+- `shaders/batch_embed.spv`
+- `shaders/batch_argmax.spv`
+
+None reused `cmd_dispatch_offsets`: the existing `rmsnorm`, `rope`,
+`softmax_attn_static`, and `hl/argmax.spv` kernels are single-token
+implementations. Emulating a batch through them needs per-token dispatches
+and, for RoPE/attention, per-token KV page/position values that cannot be
+replayed from a pre-recorded command buffer. Extracting the exact validated
+batch SPIR-V keeps one dispatch per batch kernel with zero runtime overhead.
+
+## Verification evidence (Phase 9B)
+
+- `spirv-val --target-env vulkan1.0` PASS on all six `shaders/batch_*.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (71 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1254816 B` (`1.20 MiB`), down from
+  `1408768 B` (`-153952 B`, `-10.9%`).
+- Regression parity: byte-identical `generated_ids` vs Phase 9 on all five
+  rows (`0.5B` default `16`, `7B P2` dual `k=6` `64`, `14B P1` dual `k=6`
+  `64`, `0.5B @ 8192 --kv-dtype f16`, `7B @ 8192 --kv-dtype f16
+  --kv-sinks 4 --kv-window 1024`).
+- Only allowlisted files changed: `hl/runner.hl`, `hl/README.md`,
+  `shaders/batch_{argmax,attn,embed,embed_q8,rmsnorm,rope_kv}.spv`.
+
+---
+
 # Pure Helios (`.hl`) Phase 9 — `f16` KV (`packHalf2x16`) + *StreamingLLM*
 
 Pure Helios Qwen2.5 inference runner with **core GLSL `f16` KV cache**

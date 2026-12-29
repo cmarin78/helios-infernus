@@ -306,7 +306,7 @@ fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
 }
 
 fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
-    if gtype != 8 && gtype != 12 && gtype != 14 {
+    if gtype != 8 && gtype != 12 && gtype != 13 && gtype != 14 {
         return Error(std::text::concat("unsupported tensor type for: ", name));
     }
     if cols != want_cols {
@@ -575,6 +575,13 @@ fn upload_q6_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Intege
     return Ok(handle);
 }
 
+fn upload_q5_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks = (cols / 256) * rows;
+    let dev_bytes = blocks * 176;
+    let handle = std::gpu::buffer_upload_bytes(mm, abs_off, dev_bytes, device)?;
+    return Ok(handle);
+}
+
 fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
     if gtype == 8 {
         let h = upload_q8_matrix(mm, abs_off, cols, rows, device)?;
@@ -582,6 +589,10 @@ fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integ
     }
     if gtype == 12 {
         let h = upload_q4_k_matrix(mm, abs_off, cols, rows, device)?;
+        return Ok(h);
+    }
+    if gtype == 13 {
+        let h = upload_q5_k_matrix(mm, abs_off, cols, rows, device)?;
         return Ok(h);
     }
     if gtype == 14 {
@@ -818,6 +829,9 @@ fn quant_dev_bytes(gtype: Integer, cols: Integer, rows: Integer) -> Integer {
     }
     if gtype == 12 {
         return ((cols / 256) * rows) * 144;
+    }
+    if gtype == 13 {
+        return ((cols / 256) * rows) * 176;
     }
     if gtype == 14 {
         return ((cols / 256) * rows) * 212;
@@ -1810,7 +1824,8 @@ struct EmbedRes {
 struct Needs {
     q8: Boolean,
     q4: Boolean,
-    q6: Boolean
+    q6: Boolean,
+    q5: Boolean
 }
 
 struct Bufs {
@@ -1945,6 +1960,8 @@ fn validate_model(g: gguf::GgufInfo) -> Result<ModelMeta, Text> {
         token_embd_row_bytes = (g.n_embd / 32) * 34;
     } else if emb_kind == 12 {
         token_embd_row_bytes = (g.n_embd / 256) * 144;
+    } else if emb_kind == 13 {
+        token_embd_row_bytes = (g.n_embd / 256) * 176;
     } else if emb_kind == 14 {
         token_embd_row_bytes = (g.n_embd / 256) * 210;
     } else {
@@ -1965,6 +1982,7 @@ fn scan_needs(g: gguf::GgufInfo) -> Needs {
     let q8 = false;
     let q4 = false;
     let q6 = false;
+    let q5 = false;
     let scan = 0;
     while scan < std::list::len(g.types) {
         let ty = g.types[scan];
@@ -1972,12 +1990,14 @@ fn scan_needs(g: gguf::GgufInfo) -> Needs {
             q8 = true;
         } else if ty == 12 {
             q4 = true;
+        } else if ty == 13 {
+            q5 = true;
         } else if ty == 14 {
             q6 = true;
         }
         scan = scan + 1;
     }
-    return record Needs { q8: q8, q4: q4, q6: q6 };
+    return record Needs { q8: q8, q4: q4, q6: q6, q5: q5 };
 }
 
 fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, device: Integer) -> Result<Bufs, Text> with sys, fs {
@@ -2348,6 +2368,1158 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     }
     std::bytes::free(st.mm)?;
     return Ok(true);
+}
+
+struct Q35LayerData {
+    attn_norm: List<Integer>,
+    post_norm: List<Integer>,
+    qkv_w: List<Integer>,
+    attn_gate_w: List<Integer>,
+    alpha_w: List<Integer>,
+    beta_w: List<Integer>,
+    ssm_out_w: List<Integer>,
+    conv_w: List<Integer>,
+    ssm_a: List<Integer>,
+    ssm_dt: List<Integer>,
+    ssm_norm: List<Integer>,
+    q_w: List<Integer>,
+    k_w: List<Integer>,
+    v_w: List<Integer>,
+    o_w: List<Integer>,
+    q_norm_w: List<Integer>,
+    k_norm_w: List<Integer>,
+    gate_w: List<Integer>,
+    up_w: List<Integer>,
+    down_w: List<Integer>,
+    q_kind: List<Integer>,
+    k_kind: List<Integer>,
+    v_kind: List<Integer>,
+    o_kind: List<Integer>,
+    down_kind: List<Integer>,
+    q8_count: Integer,
+    q4_count: Integer,
+    q5_count: Integer,
+    q6_count: Integer,
+    f32_count: Integer
+}
+
+struct Q35Bufs {
+    push8: Integer,
+    push16: Integer,
+    push32: Integer,
+    x_buf: Integer,
+    norm_buf: Integer,
+    x_host: Integer,
+    params_buf: Integer,
+    params_host: Integer,
+    idx_host: Integer,
+    cos_buf: Integer,
+    sin_buf: Integer,
+    cos_table: Integer,
+    sin_table: Integer,
+    proj_buf: Integer,
+    z_buf: Integer,
+    alpha_buf: Integer,
+    beta_buf: Integer,
+    delta_out_buf: Integer,
+    qfull_buf: Integer,
+    k_buf: Integer,
+    v_buf: Integer,
+    gate_buf: Integer,
+    attn_out_buf: Integer,
+    scores_buf: Integer,
+    ffn_out_buf: Integer,
+    kv_keys: Integer,
+    kv_values: Integer,
+    conv_state: Integer,
+    ssm_state: Integer,
+    out_logits: Integer,
+    out_argmax: Integer
+}
+
+struct Q35State {
+    device: Integer,
+    n_layer: Integer,
+    n_embd: Integer,
+    n_ff: Integer,
+    n_head: Integer,
+    n_head_kv: Integer,
+    head_dim: Integer,
+    kv_dim: Integer,
+    q_dim: Integer,
+    vocab: Integer,
+    capacity: Integer,
+    positions: Integer,
+    kv_f16: Integer,
+    eps_bits: Integer,
+    rope_theta_bits: Integer,
+    rope_dim: Integer,
+    full_interval: Integer,
+    n_full: Integer,
+    n_linear: Integer,
+    ssm_state_size: Integer,
+    ssm_k_heads: Integer,
+    ssm_v_heads: Integer,
+    ssm_key_dim: Integer,
+    ssm_value_dim: Integer,
+    ssm_conv_dim: Integer,
+    eos_token_id: Integer,
+    mm: Integer,
+    token_embd_abs: Integer,
+    token_embd_row_bytes: Integer,
+    emb_kind: Integer,
+    out_kind: Integer,
+    sh_rmsnorm: Integer,
+    sh_argmax: Integer,
+    sh_q4_matvec: Integer,
+    sh_q6_matvec: Integer,
+    sh_q8_matvec: Integer,
+    sh_q5_matvec: Integer,
+    sh_q4_ffn: Integer,
+    sh_delta_conv: Integer,
+    sh_delta_rec: Integer,
+    sh_attn_prep: Integer,
+    sh_attn_core: Integer,
+    push8: Integer,
+    push16: Integer,
+    push32: Integer,
+    x_buf: Integer,
+    norm_buf: Integer,
+    x_host: Integer,
+    params_buf: Integer,
+    params_host: Integer,
+    idx_host: Integer,
+    cos_buf: Integer,
+    sin_buf: Integer,
+    cos_table: Integer,
+    sin_table: Integer,
+    proj_buf: Integer,
+    z_buf: Integer,
+    alpha_buf: Integer,
+    beta_buf: Integer,
+    delta_out_buf: Integer,
+    qfull_buf: Integer,
+    k_buf: Integer,
+    v_buf: Integer,
+    gate_buf: Integer,
+    attn_out_buf: Integer,
+    scores_buf: Integer,
+    ffn_out_buf: Integer,
+    kv_keys: Integer,
+    kv_values: Integer,
+    conv_state: Integer,
+    ssm_state: Integer,
+    out_norm: Integer,
+    out_w: Integer,
+    out_logits: Integer,
+    out_argmax: Integer,
+    attn_norm: List<Integer>,
+    post_norm: List<Integer>,
+    qkv_w: List<Integer>,
+    attn_gate_w: List<Integer>,
+    alpha_w: List<Integer>,
+    beta_w: List<Integer>,
+    ssm_out_w: List<Integer>,
+    conv_w: List<Integer>,
+    ssm_a: List<Integer>,
+    ssm_dt: List<Integer>,
+    ssm_norm: List<Integer>,
+    q_w: List<Integer>,
+    k_w: List<Integer>,
+    v_w: List<Integer>,
+    o_w: List<Integer>,
+    q_norm_w: List<Integer>,
+    k_norm_w: List<Integer>,
+    gate_w: List<Integer>,
+    up_w: List<Integer>,
+    down_w: List<Integer>,
+    q_kind: List<Integer>,
+    k_kind: List<Integer>,
+    v_kind: List<Integer>,
+    o_kind: List<Integer>,
+    down_kind: List<Integer>
+}
+
+struct Q35Loaded {
+    st: Q35State,
+    g: gguf::GgufInfo,
+    fwd_cmd: Integer
+}
+
+fn q35_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Result<Q35LayerData, Text> with sys, fs {
+    let attn_norm: List<Integer> = [];
+    let post_norm: List<Integer> = [];
+    let qkv_w: List<Integer> = [];
+    let attn_gate_w: List<Integer> = [];
+    let alpha_w: List<Integer> = [];
+    let beta_w: List<Integer> = [];
+    let ssm_out_w: List<Integer> = [];
+    let conv_w: List<Integer> = [];
+    let ssm_a: List<Integer> = [];
+    let ssm_dt: List<Integer> = [];
+    let ssm_norm: List<Integer> = [];
+    let q_w: List<Integer> = [];
+    let k_w: List<Integer> = [];
+    let v_w: List<Integer> = [];
+    let o_w: List<Integer> = [];
+    let q_norm_w: List<Integer> = [];
+    let k_norm_w: List<Integer> = [];
+    let gate_w: List<Integer> = [];
+    let up_w: List<Integer> = [];
+    let down_w: List<Integer> = [];
+    let q_kind: List<Integer> = [];
+    let k_kind: List<Integer> = [];
+    let v_kind: List<Integer> = [];
+    let o_kind: List<Integer> = [];
+    let down_kind: List<Integer> = [];
+    let q8_count = 0;
+    let q4_count = 0;
+    let q5_count = 0;
+    let q6_count = 0;
+    let f32_count = 0;
+
+    let n_v_heads = g.ssm_time_step_rank;
+    let state_size = g.ssm_state_size;
+    let key_dim = g.ssm_group_count * state_size;
+    let value_dim = g.ssm_inner_size;
+    let conv_dim = 2 * key_dim + value_dim;
+
+    let layer = 0;
+    while layer < g.n_layer {
+        let prefix = std::text::concat("blk.", std::text::from_int(layer));
+        let nan = std::text::concat(prefix, ".attn_norm.weight");
+        let ian = require_tensor(g.names, nan)?;
+        check_f32(g.types[ian], g.cols[ian], g.rows[ian], g.n_embd, nan)?;
+        std::list::push(attn_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ian], g.byte_sizes[ian], device)?);
+        f32_count = f32_count + 1;
+        let npn = std::text::concat(prefix, ".post_attention_norm.weight");
+        let ipn = require_tensor(g.names, npn)?;
+        check_f32(g.types[ipn], g.cols[ipn], g.rows[ipn], g.n_embd, npn)?;
+        std::list::push(post_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ipn], g.byte_sizes[ipn], device)?);
+        f32_count = f32_count + 1;
+
+        if gguf::is_linear_layer(g, layer) {
+            let nqkv = std::text::concat(prefix, ".attn_qkv.weight");
+            let iqkv = require_tensor(g.names, nqkv)?;
+            let tqkv = g.types[iqkv];
+            if tqkv != 13 {
+                return Error(std::text::concat("runner: qwen35 attn_qkv must be Q5_K: ", nqkv));
+            }
+            check_quant(tqkv, g.cols[iqkv], g.rows[iqkv], g.n_embd, conv_dim, nqkv)?;
+            std::list::push(qkv_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iqkv], g.cols[iqkv], g.rows[iqkv], tqkv, nqkv, device)?);
+            q5_count = q5_count + 1;
+
+            let nhg = std::text::concat(prefix, ".attn_gate.weight");
+            let ihg = require_tensor(g.names, nhg)?;
+            let thg = g.types[ihg];
+            if thg != 12 {
+                return Error(std::text::concat("runner: qwen35 attn_gate must be Q4_K: ", nhg));
+            }
+            check_quant(thg, g.cols[ihg], g.rows[ihg], g.n_embd, value_dim, nhg)?;
+            std::list::push(attn_gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ihg], g.cols[ihg], g.rows[ihg], thg, nhg, device)?);
+            q4_count = q4_count + 1;
+
+            let na = std::text::concat(prefix, ".ssm_alpha.weight");
+            let ia = require_tensor(g.names, na)?;
+            let ta = g.types[ia];
+            if ta != 8 {
+                return Error(std::text::concat("runner: qwen35 ssm_alpha must be Q8_0: ", na));
+            }
+            check_quant(ta, g.cols[ia], g.rows[ia], g.n_embd, n_v_heads, na)?;
+            std::list::push(alpha_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ia], g.cols[ia], g.rows[ia], ta, na, device)?);
+            q8_count = q8_count + 1;
+
+            let nb = std::text::concat(prefix, ".ssm_beta.weight");
+            let ib = require_tensor(g.names, nb)?;
+            let tb = g.types[ib];
+            if tb != 8 {
+                return Error(std::text::concat("runner: qwen35 ssm_beta must be Q8_0: ", nb));
+            }
+            check_quant(tb, g.cols[ib], g.rows[ib], g.n_embd, n_v_heads, nb)?;
+            std::list::push(beta_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ib], g.cols[ib], g.rows[ib], tb, nb, device)?);
+            q8_count = q8_count + 1;
+
+            let nso = std::text::concat(prefix, ".ssm_out.weight");
+            let iso = require_tensor(g.names, nso)?;
+            let tso = g.types[iso];
+            if tso != 13 {
+                return Error(std::text::concat("runner: qwen35 ssm_out must be Q5_K: ", nso));
+            }
+            check_quant(tso, g.cols[iso], g.rows[iso], value_dim, g.n_embd, nso)?;
+            std::list::push(ssm_out_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iso], g.cols[iso], g.rows[iso], tso, nso, device)?);
+            q5_count = q5_count + 1;
+
+            let ncv = std::text::concat(prefix, ".ssm_conv1d.weight");
+            let icv = require_tensor(g.names, ncv)?;
+            check_f32_2d(g.types[icv], g.cols[icv], g.rows[icv], 4, conv_dim, ncv)?;
+            std::list::push(conv_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[icv], g.byte_sizes[icv], device)?);
+            f32_count = f32_count + 1;
+
+            let nsa = std::text::concat(prefix, ".ssm_a");
+            let isa = require_tensor(g.names, nsa)?;
+            check_f32(g.types[isa], g.cols[isa], g.rows[isa], n_v_heads, nsa)?;
+            std::list::push(ssm_a, upload_f32_raw(mm, g.data_offset + g.rel_offsets[isa], g.byte_sizes[isa], device)?);
+            f32_count = f32_count + 1;
+
+            let ndt = std::text::concat(prefix, ".ssm_dt.bias");
+            let idt = require_tensor(g.names, ndt)?;
+            check_f32(g.types[idt], g.cols[idt], g.rows[idt], n_v_heads, ndt)?;
+            std::list::push(ssm_dt, upload_f32_raw(mm, g.data_offset + g.rel_offsets[idt], g.byte_sizes[idt], device)?);
+            f32_count = f32_count + 1;
+
+            let nsn = std::text::concat(prefix, ".ssm_norm.weight");
+            let isn = require_tensor(g.names, nsn)?;
+            check_f32(g.types[isn], g.cols[isn], g.rows[isn], state_size, nsn)?;
+            std::list::push(ssm_norm, upload_f32_raw(mm, g.data_offset + g.rel_offsets[isn], g.byte_sizes[isn], device)?);
+            f32_count = f32_count + 1;
+
+            std::list::push(q_w, 0);
+            std::list::push(k_w, 0);
+            std::list::push(v_w, 0);
+            std::list::push(o_w, 0);
+            std::list::push(q_norm_w, 0);
+            std::list::push(k_norm_w, 0);
+            std::list::push(q_kind, 0);
+            std::list::push(k_kind, 0);
+            std::list::push(v_kind, 0);
+            std::list::push(o_kind, 0);
+        } else {
+            std::list::push(qkv_w, 0);
+            std::list::push(attn_gate_w, 0);
+            std::list::push(alpha_w, 0);
+            std::list::push(beta_w, 0);
+            std::list::push(ssm_out_w, 0);
+            std::list::push(conv_w, 0);
+            std::list::push(ssm_a, 0);
+            std::list::push(ssm_dt, 0);
+            std::list::push(ssm_norm, 0);
+
+            let nq = std::text::concat(prefix, ".attn_q.weight");
+            let iq = require_tensor(g.names, nq)?;
+            let tq = g.types[iq];
+            check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, 2 * g.q_dim, nq)?;
+            std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?);
+            if tq == 8 { q8_count = q8_count + 1; } else if tq == 12 { q4_count = q4_count + 1; } else if tq == 13 { q5_count = q5_count + 1; } else { q6_count = q6_count + 1; }
+
+            let nk = std::text::concat(prefix, ".attn_k.weight");
+            let ik = require_tensor(g.names, nk)?;
+            let tk = g.types[ik];
+            check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
+            std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?);
+            if tk == 8 { q8_count = q8_count + 1; } else if tk == 12 { q4_count = q4_count + 1; } else if tk == 13 { q5_count = q5_count + 1; } else { q6_count = q6_count + 1; }
+
+            let nv = std::text::concat(prefix, ".attn_v.weight");
+            let iv = require_tensor(g.names, nv)?;
+            let tv = g.types[iv];
+            check_quant(tv, g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
+            std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv, device)?);
+            if tv == 8 { q8_count = q8_count + 1; } else if tv == 12 { q4_count = q4_count + 1; } else if tv == 13 { q5_count = q5_count + 1; } else { q6_count = q6_count + 1; }
+
+            let no = std::text::concat(prefix, ".attn_output.weight");
+            let oi = require_tensor(g.names, no)?;
+            let to = g.types[oi];
+            check_quant(to, g.cols[oi], g.rows[oi], g.q_dim, g.n_embd, no)?;
+            std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[oi], g.cols[oi], g.rows[oi], to, no, device)?);
+            if to == 8 { q8_count = q8_count + 1; } else if to == 12 { q4_count = q4_count + 1; } else if to == 13 { q5_count = q5_count + 1; } else { q6_count = q6_count + 1; }
+
+            let nqn = std::text::concat(prefix, ".attn_q_norm.weight");
+            let iqn = require_tensor(g.names, nqn)?;
+            check_f32(g.types[iqn], g.cols[iqn], g.rows[iqn], g.head_dim, nqn)?;
+            std::list::push(q_norm_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqn], g.byte_sizes[iqn], device)?);
+            f32_count = f32_count + 1;
+            let nkn = std::text::concat(prefix, ".attn_k_norm.weight");
+            let ikn = require_tensor(g.names, nkn)?;
+            check_f32(g.types[ikn], g.cols[ikn], g.rows[ikn], g.head_dim, nkn)?;
+            std::list::push(k_norm_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikn], g.byte_sizes[ikn], device)?);
+            f32_count = f32_count + 1;
+
+            std::list::push(q_kind, tq);
+            std::list::push(k_kind, tk);
+            std::list::push(v_kind, tv);
+            std::list::push(o_kind, to);
+        }
+
+        let ng = std::text::concat(prefix, ".ffn_gate.weight");
+        let ig = require_tensor(g.names, ng)?;
+        let tg = g.types[ig];
+        if tg != 12 {
+            return Error(std::text::concat("runner: qwen35 ffn_gate must be Q4_K: ", ng));
+        }
+        check_quant(tg, g.cols[ig], g.rows[ig], g.n_embd, g.n_ff, ng)?;
+        std::list::push(gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig], tg, ng, device)?);
+        q4_count = q4_count + 1;
+
+        let nu = std::text::concat(prefix, ".ffn_up.weight");
+        let iu = require_tensor(g.names, nu)?;
+        let tu = g.types[iu];
+        if tu != 12 {
+            return Error(std::text::concat("runner: qwen35 ffn_up must be Q4_K: ", nu));
+        }
+        check_quant(tu, g.cols[iu], g.rows[iu], g.n_embd, g.n_ff, nu)?;
+        std::list::push(up_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu], tu, nu, device)?);
+        q4_count = q4_count + 1;
+
+        let nd = std::text::concat(prefix, ".ffn_down.weight");
+        let id = require_tensor(g.names, nd)?;
+        let td = g.types[id];
+        if td != 12 && td != 14 {
+            return Error(std::text::concat("runner: qwen35 ffn_down must be Q4_K or Q6_K: ", nd));
+        }
+        check_quant(td, g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
+        std::list::push(down_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id], td, nd, device)?);
+        std::list::push(down_kind, td);
+        if td == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+
+        layer = layer + 1;
+    }
+
+    return Ok(record Q35LayerData {
+        attn_norm: attn_norm,
+        post_norm: post_norm,
+        qkv_w: qkv_w,
+        attn_gate_w: attn_gate_w,
+        alpha_w: alpha_w,
+        beta_w: beta_w,
+        ssm_out_w: ssm_out_w,
+        conv_w: conv_w,
+        ssm_a: ssm_a,
+        ssm_dt: ssm_dt,
+        ssm_norm: ssm_norm,
+        q_w: q_w,
+        k_w: k_w,
+        v_w: v_w,
+        o_w: o_w,
+        q_norm_w: q_norm_w,
+        k_norm_w: k_norm_w,
+        gate_w: gate_w,
+        up_w: up_w,
+        down_w: down_w,
+        q_kind: q_kind,
+        k_kind: k_kind,
+        v_kind: v_kind,
+        o_kind: o_kind,
+        down_kind: down_kind,
+        q8_count: q8_count,
+        q4_count: q4_count,
+        q5_count: q5_count,
+        q6_count: q6_count,
+        f32_count: f32_count
+    });
+}
+
+fn q35_alloc_bufs(g: gguf::GgufInfo, n_full: Integer, n_linear: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, device: Integer) -> Result<Q35Bufs, Text> with sys, fs {
+    let push8 = std::bytes::new(8, 0)?;
+    let push16 = std::bytes::new(16, 0)?;
+    let push32 = std::bytes::new(32, 0)?;
+    let x_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+    let norm_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+    let x_host = std::bytes::new(g.n_embd * 4, 0)?;
+    let params_buf = alloc_gpu_zero(16, device)?;
+    let params_host = std::bytes::new(16, 0)?;
+    let idx_host = std::bytes::new(4, 0)?;
+    let rope_len = (g.rope_dim_count / 2) * 4;
+    let cos_buf = alloc_gpu_zero(rope_len, device)?;
+    let sin_buf = alloc_gpu_zero(rope_len, device)?;
+    let cos_table = std::bytes::new(positions * rope_len, 0)?;
+    let sin_table = std::bytes::new(positions * rope_len, 0)?;
+    fill_rope_tables(g.rope_theta_bits, g.rope_dim_count, positions, cos_table, sin_table)?;
+    let state_size = g.ssm_state_size;
+    let n_v_heads = g.ssm_time_step_rank;
+    let key_dim = g.ssm_group_count * state_size;
+    let value_dim = g.ssm_inner_size;
+    let conv_dim = 2 * key_dim + value_dim;
+    let proj_buf = alloc_gpu_zero(conv_dim * 4, device)?;
+    let z_buf = alloc_gpu_zero(value_dim * 4, device)?;
+    let alpha_buf = alloc_gpu_zero(n_v_heads * 4, device)?;
+    let beta_buf = alloc_gpu_zero(n_v_heads * 4, device)?;
+    let delta_out_buf = alloc_gpu_zero(value_dim * 4, device)?;
+    let qfull_buf = alloc_gpu_zero(2 * g.q_dim * 4, device)?;
+    let k_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
+    let v_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
+    let gate_buf = alloc_gpu_zero(g.q_dim * 4, device)?;
+    let attn_out_buf = alloc_gpu_zero(g.q_dim * 4, device)?;
+    let scores_buf = alloc_gpu_zero(g.n_head * capacity * 4, device)?;
+    let ffn_out_buf = alloc_gpu_zero(g.n_ff * 4, device)?;
+    let kvn = n_full;
+    if kvn < 1 {
+        kvn = 1;
+    }
+    let kv_elem_b = 4;
+    if kv_f16 != 0 {
+        kv_elem_b = 2;
+    }
+    let kv_bytes = kvn * capacity * g.kv_dim * kv_elem_b;
+    let kv_keys = alloc_gpu_zero(kv_bytes, device)?;
+    let kv_values = alloc_gpu_zero(kv_bytes, device)?;
+    let conv_bytes = n_linear * 3 * conv_dim * 4;
+    if conv_bytes < 4 {
+        conv_bytes = 4;
+    }
+    let conv_state = alloc_gpu_zero(conv_bytes, device)?;
+    let ssm_bytes = n_linear * n_v_heads * state_size * state_size * 4;
+    if ssm_bytes < 4 {
+        ssm_bytes = 4;
+    }
+    let ssm_state = alloc_gpu_zero(ssm_bytes, device)?;
+    let out_logits = alloc_gpu_zero(g.vocab * 4, device)?;
+    let out_argmax = alloc_gpu_zero(4, device)?;
+    return Ok(record Q35Bufs {
+        push8: push8,
+        push16: push16,
+        push32: push32,
+        x_buf: x_buf,
+        norm_buf: norm_buf,
+        x_host: x_host,
+        params_buf: params_buf,
+        params_host: params_host,
+        idx_host: idx_host,
+        cos_buf: cos_buf,
+        sin_buf: sin_buf,
+        cos_table: cos_table,
+        sin_table: sin_table,
+        proj_buf: proj_buf,
+        z_buf: z_buf,
+        alpha_buf: alpha_buf,
+        beta_buf: beta_buf,
+        delta_out_buf: delta_out_buf,
+        qfull_buf: qfull_buf,
+        k_buf: k_buf,
+        v_buf: v_buf,
+        gate_buf: gate_buf,
+        attn_out_buf: attn_out_buf,
+        scores_buf: scores_buf,
+        ffn_out_buf: ffn_out_buf,
+        kv_keys: kv_keys,
+        kv_values: kv_values,
+        conv_state: conv_state,
+        ssm_state: ssm_state,
+        out_logits: out_logits,
+        out_argmax: out_argmax
+    });
+}
+
+fn q35_dispatch_matvec(st: Q35State, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer) -> Result<Boolean, Text> with sys, fs {
+    push::u32_le(st.push16, 0, rows)?;
+    push::u32_le(st.push16, 4, cols)?;
+    push::u32_le(st.push16, 8, flags)?;
+    push::u32_le(st.push16, 12, 0)?;
+    if kind == 8 {
+        let grid = (rows + 7) / 8;
+        std::gpu::cmd_dispatch(cmd, st.sh_q8_matvec, [weight, x, y, y, y], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    if kind == 12 {
+        let grid = (rows + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q4_matvec, [weight, x, y, y, y, weight], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    if kind == 13 {
+        let grid = (rows + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q5_matvec, [weight, x, y, y, y], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    if kind == 14 {
+        let grid = (rows + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q6_matvec, [weight, x, y, y, y], [grid, 1, 1], st.push16)?;
+        return Ok(true);
+    }
+    return Error("runner: unsupported qwen35 matvec tensor type");
+}
+
+fn is_linear_from(interval: Integer, layer: Integer) -> Boolean {
+    return ((layer + 1) % interval) != 0;
+}
+
+fn q35_record_forward(st: Q35State) -> Result<Integer, Text> with sys, fs {
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    let layer = 0;
+    while layer < st.n_layer {
+        push::u32_le(st.push8, 0, st.n_embd)?;
+        push::f32_le(st.push8, 4, eps)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.attn_norm[layer], st.norm_buf], [1, 1, 1], st.push8)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        if is_linear_from(st.full_interval, layer) {
+            let slot = layer - layer / st.full_interval;
+            q35_dispatch_matvec(st, cmd, 13, st.qkv_w[layer], st.norm_buf, st.proj_buf, st.ssm_conv_dim, st.n_embd, 0)?;
+            q35_dispatch_matvec(st, cmd, 12, st.attn_gate_w[layer], st.norm_buf, st.z_buf, st.ssm_value_dim, st.n_embd, 0)?;
+            q35_dispatch_matvec(st, cmd, 8, st.alpha_w[layer], st.norm_buf, st.alpha_buf, st.ssm_v_heads, st.n_embd, 0)?;
+            q35_dispatch_matvec(st, cmd, 8, st.beta_w[layer], st.norm_buf, st.beta_buf, st.ssm_v_heads, st.n_embd, 0)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(st.push32, 0, slot)?;
+            push::u32_le(st.push32, 4, st.ssm_conv_dim)?;
+            push::u32_le(st.push32, 8, st.ssm_k_heads)?;
+            push::u32_le(st.push32, 12, st.ssm_v_heads)?;
+            push::u32_le(st.push32, 16, st.ssm_state_size)?;
+            push::u32_le(st.push32, 20, st.ssm_key_dim)?;
+            push::u32_le(st.push32, 24, st.ssm_value_dim)?;
+            push::u32_le(st.push32, 28, st.eps_bits)?;
+            let conv_grid = st.ssm_conv_dim / 128;
+            std::gpu::cmd_dispatch(cmd, st.sh_delta_conv, [
+                st.proj_buf,
+                st.conv_w[layer],
+                st.conv_state,
+                st.z_buf,
+                st.alpha_buf,
+                st.beta_buf,
+                st.ssm_a[layer],
+                st.ssm_dt[layer],
+                st.ssm_state,
+                st.ssm_norm[layer],
+                st.delta_out_buf
+            ], [conv_grid, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_delta_rec, [
+                st.proj_buf,
+                st.conv_w[layer],
+                st.conv_state,
+                st.z_buf,
+                st.alpha_buf,
+                st.beta_buf,
+                st.ssm_a[layer],
+                st.ssm_dt[layer],
+                st.ssm_state,
+                st.ssm_norm[layer],
+                st.delta_out_buf
+            ], [st.ssm_v_heads, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            q35_dispatch_matvec(st, cmd, 13, st.ssm_out_w[layer], st.delta_out_buf, st.x_buf, st.n_embd, st.ssm_value_dim, 2)?;
+            std::gpu::cmd_barrier(cmd)?;
+        } else {
+            let slot = layer / st.full_interval;
+            q35_dispatch_matvec(st, cmd, st.q_kind[layer], st.q_w[layer], st.norm_buf, st.qfull_buf, 2 * st.q_dim, st.n_embd, 0)?;
+            q35_dispatch_matvec(st, cmd, st.k_kind[layer], st.k_w[layer], st.norm_buf, st.k_buf, st.kv_dim, st.n_embd, 0)?;
+            q35_dispatch_matvec(st, cmd, st.v_kind[layer], st.v_w[layer], st.norm_buf, st.v_buf, st.kv_dim, st.n_embd, 0)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(st.push32, 0, st.n_head)?;
+            push::u32_le(st.push32, 4, st.n_head_kv)?;
+            push::u32_le(st.push32, 8, st.head_dim)?;
+            push::u32_le(st.push32, 12, st.kv_dim)?;
+            push::u32_le(st.push32, 16, slot)?;
+            push::u32_le(st.push32, 20, st.capacity)?;
+            push::u32_le(st.push32, 24, st.rope_dim)?;
+            push::f32_le(st.push32, 28, scale)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_attn_prep, [
+                st.qfull_buf,
+                st.k_buf,
+                st.v_buf,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                st.cos_buf,
+                st.sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.gate_buf,
+                st.params_buf,
+                st.attn_out_buf,
+                st.scores_buf
+            ], [st.n_head + st.n_head_kv, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_attn_core, [
+                st.qfull_buf,
+                st.k_buf,
+                st.v_buf,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                st.cos_buf,
+                st.sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.gate_buf,
+                st.params_buf,
+                st.attn_out_buf,
+                st.scores_buf
+            ], [st.n_head, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            q35_dispatch_matvec(st, cmd, st.o_kind[layer], st.o_w[layer], st.attn_out_buf, st.x_buf, st.n_embd, st.q_dim, 2)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
+
+        push::u32_le(st.push16, 0, st.n_ff)?;
+        push::u32_le(st.push16, 4, st.n_embd)?;
+        push::f32_le(st.push16, 8, eps)?;
+        push::u32_le(st.push16, 12, 0)?;
+        let ffn_grid = (st.n_ff + 3) / 4;
+        std::gpu::cmd_dispatch(cmd, st.sh_q4_ffn, [
+            st.gate_w[layer],
+            st.x_buf,
+            st.ffn_out_buf,
+            st.up_w[layer],
+            st.post_norm[layer],
+            st.gate_w[layer],
+            st.up_w[layer]
+        ], [ffn_grid, 1, 1], st.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+        q35_dispatch_matvec(st, cmd, st.down_kind[layer], st.down_w[layer], st.ffn_out_buf, st.x_buf, st.n_embd, st.n_ff, 2)?;
+        std::gpu::cmd_barrier(cmd)?;
+        layer = layer + 1;
+    }
+    push::u32_le(st.push8, 0, st.n_embd)?;
+    push::f32_le(st.push8, 4, eps)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.out_norm, st.norm_buf], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
+    q35_dispatch_matvec(st, cmd, st.out_kind, st.out_w, st.norm_buf, st.out_logits, st.vocab, st.n_embd, 0)?;
+    std::gpu::cmd_barrier(cmd)?;
+    push::u32_le(st.push8, 0, st.vocab)?;
+    push::u32_le(st.push8, 4, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_argmax, [st.out_logits, st.out_argmax], [1, 1, 1], st.push8)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+fn q35_dequant_embedding(st: Q35State, token_id: Integer) -> Result<Boolean, Text> {
+    if st.emb_kind != 12 {
+        return Error("runner: qwen35 unsupported token_embd tensor type");
+    }
+    let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
+    let out_i = 0;
+    let blocks = st.n_embd / 256;
+    let b = 0;
+    while b < blocks {
+        let s = row_off + b * 144;
+        let d = f32_round(std::bytes::read_f16(st.mm, s)?);
+        let dmin = f32_round(std::bytes::read_f16(st.mm, s + 2)?);
+        let g = 0;
+        while g < 4 {
+            let p1 = scale_min_at(st.mm, s + 4, 2 * g)?;
+            let p2 = scale_min_at(st.mm, s + 4, 2 * g + 1)?;
+            let d1 = f32_round(d * std::math::to_real(p1 / 256));
+            let m1f = f32_round(dmin * std::math::to_real(p1 % 256));
+            let d2 = f32_round(d * std::math::to_real(p2 / 256));
+            let m2f = f32_round(dmin * std::math::to_real(p2 % 256));
+            let qoff = s + 16 + g * 32;
+            let l = 0;
+            while l < 32 {
+                let qb = std::bytes::get(st.mm, qoff + l)?;
+                let lo = std::math::to_real(qb & 15);
+                let hi = std::math::to_real(qb >> 4);
+                let v1 = f32_round(f32_round(d1 * lo) - m1f);
+                let v2 = f32_round(f32_round(d2 * hi) - m2f);
+                std::bytes::write_f32(st.x_host, (out_i + l) * 4, v1)?;
+                std::bytes::write_f32(st.x_host, (out_i + 32 + l) * 4, v2)?;
+                l = l + 1;
+            }
+            out_i = out_i + 64;
+            g = g + 1;
+        }
+        b = b + 1;
+    }
+    return Ok(true);
+}
+
+fn q35_run_token(st: Q35State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
+    q35_dequant_embedding(st, token_id)?;
+    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+    push::u32_le(st.params_host, 0, pos)?;
+    push::u32_le(st.params_host, 4, pos)?;
+    push::u32_le(st.params_host, 8, st.eps_bits)?;
+    push::u32_le(st.params_host, 12, 0)?;
+    std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 16)?;
+    let rope_len = (st.rope_dim / 2) * 4;
+    let rope_off = pos * rope_len;
+    std::gpu::buffer_write_bytes(st.cos_buf, 0, st.cos_table, rope_off, rope_len)?;
+    std::gpu::buffer_write_bytes(st.sin_buf, 0, st.sin_table, rope_off, rope_len)?;
+    std::gpu::cmd_submit_wait(fwd_cmd)?;
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st.out_argmax, 0, st.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st.idx_host, 0)?;
+    }
+    return Ok(idx);
+}
+
+fn q35_free_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    let n = std::list::len(handles);
+    let i = 0;
+    while i < n {
+        if handles[i] != 0 {
+            std::gpu::buffer_free(handles[i])?;
+        }
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+fn q35_free_state(st: Q35State) -> Result<Boolean, Text> with sys, fs {
+    q35_free_list(st.attn_norm)?;
+    q35_free_list(st.post_norm)?;
+    q35_free_list(st.qkv_w)?;
+    q35_free_list(st.attn_gate_w)?;
+    q35_free_list(st.alpha_w)?;
+    q35_free_list(st.beta_w)?;
+    q35_free_list(st.ssm_out_w)?;
+    q35_free_list(st.conv_w)?;
+    q35_free_list(st.ssm_a)?;
+    q35_free_list(st.ssm_dt)?;
+    q35_free_list(st.ssm_norm)?;
+    q35_free_list(st.q_w)?;
+    q35_free_list(st.k_w)?;
+    q35_free_list(st.v_w)?;
+    q35_free_list(st.o_w)?;
+    q35_free_list(st.q_norm_w)?;
+    q35_free_list(st.k_norm_w)?;
+    q35_free_list(st.gate_w)?;
+    q35_free_list(st.up_w)?;
+    q35_free_list(st.down_w)?;
+    std::gpu::buffer_free(st.x_buf)?;
+    std::gpu::buffer_free(st.norm_buf)?;
+    std::gpu::buffer_free(st.params_buf)?;
+    std::gpu::buffer_free(st.cos_buf)?;
+    std::gpu::buffer_free(st.sin_buf)?;
+    std::gpu::buffer_free(st.proj_buf)?;
+    std::gpu::buffer_free(st.z_buf)?;
+    std::gpu::buffer_free(st.alpha_buf)?;
+    std::gpu::buffer_free(st.beta_buf)?;
+    std::gpu::buffer_free(st.delta_out_buf)?;
+    std::gpu::buffer_free(st.qfull_buf)?;
+    std::gpu::buffer_free(st.k_buf)?;
+    std::gpu::buffer_free(st.v_buf)?;
+    std::gpu::buffer_free(st.gate_buf)?;
+    std::gpu::buffer_free(st.attn_out_buf)?;
+    std::gpu::buffer_free(st.scores_buf)?;
+    std::gpu::buffer_free(st.ffn_out_buf)?;
+    std::gpu::buffer_free(st.kv_keys)?;
+    std::gpu::buffer_free(st.kv_values)?;
+    std::gpu::buffer_free(st.conv_state)?;
+    std::gpu::buffer_free(st.ssm_state)?;
+    std::gpu::buffer_free(st.out_w)?;
+    std::gpu::buffer_free(st.out_norm)?;
+    std::gpu::buffer_free(st.out_logits)?;
+    std::gpu::buffer_free(st.out_argmax)?;
+    std::gpu::shader_free(st.sh_rmsnorm)?;
+    std::gpu::shader_free(st.sh_argmax)?;
+    std::gpu::shader_free(st.sh_q4_matvec)?;
+    std::gpu::shader_free(st.sh_q6_matvec)?;
+    std::gpu::shader_free(st.sh_q8_matvec)?;
+    std::gpu::shader_free(st.sh_q5_matvec)?;
+    std::gpu::shader_free(st.sh_q4_ffn)?;
+    std::gpu::shader_free(st.sh_delta_conv)?;
+    std::gpu::shader_free(st.sh_delta_rec)?;
+    std::gpu::shader_free(st.sh_attn_prep)?;
+    std::gpu::shader_free(st.sh_attn_core)?;
+    std::bytes::free(st.x_host)?;
+    std::bytes::free(st.params_host)?;
+    std::bytes::free(st.idx_host)?;
+    std::bytes::free(st.cos_table)?;
+    std::bytes::free(st.sin_table)?;
+    std::bytes::free(st.push8)?;
+    std::bytes::free(st.push16)?;
+    std::bytes::free(st.push32)?;
+    std::bytes::free(st.mm)?;
+    return Ok(true);
+}
+
+fn q35_load_model(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, kv_f16: Integer) -> Result<Q35Loaded, Text> with sys, fs {
+    let spv_dir = spv_dir_path();
+    let mm = std::bytes::from_mmap(model_path)?;
+    let g = gguf::parse(mm)?;
+    print(std::text::concat(label, std::text::concat("gguf_magic: ", std::text::from_int(g.magic))));
+    print(std::text::concat(label, std::text::concat("gguf_version: ", std::text::from_int(g.version))));
+    print(std::text::concat(label, std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count))));
+    print(std::text::concat(label, std::text::concat("gguf_metadata_entries: ", std::text::from_int(g.metadata_count))));
+    print(std::text::concat(label, std::text::concat("model_layers: ", std::text::from_int(g.n_layer))));
+    print(std::text::concat(label, std::text::concat("model_n_embd: ", std::text::from_int(g.n_embd))));
+    print(std::text::concat(label, std::text::concat("model_n_ff: ", std::text::from_int(g.n_ff))));
+    print(std::text::concat(label, std::text::concat("model_n_head: ", std::text::from_int(g.n_head))));
+    print(std::text::concat(label, std::text::concat("model_n_head_kv: ", std::text::from_int(g.n_head_kv))));
+    print(std::text::concat(label, std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim))));
+    print(std::text::concat(label, std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim))));
+    print(std::text::concat(label, std::text::concat("model_vocab: ", std::text::from_int(g.vocab))));
+    print(std::text::concat(label, "model_arch_qwen35: 1"));
+    print(std::text::concat(label, std::text::concat("model_full_attention_interval: ", std::text::from_int(g.full_attn_interval))));
+    print(std::text::concat(label, std::text::concat("model_rope_dim: ", std::text::from_int(g.rope_dim_count))));
+    print(std::text::concat(label, std::text::concat("model_path: ", model_path)));
+
+    let meta = validate_model(g)?;
+    let i_out = require_tensor(g.names, "output.weight")?;
+    let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+
+    let spec_none: List<Integer> = [];
+    let spec_nv: List<Integer> = [0];
+    let spec_conv: List<Integer> = [0];
+    let spec_rec: List<Integer> = [1];
+    let spec_prep_f32: List<Integer> = [0, 0];
+    let spec_core_f32: List<Integer> = [1, 0];
+    let spec_prep_f16: List<Integer> = [0, 1];
+    let spec_core_f16: List<Integer> = [1, 1];
+    let spec_prep = spec_prep_f32;
+    let spec_core = spec_core_f32;
+    if kv_f16 != 0 {
+        spec_prep = spec_prep_f16;
+        spec_core = spec_core_f16;
+    }
+    let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none, device)?;
+    let sh_argmax = load_shader("", argmax_spv_path(), 8, spec_none, device)?;
+    let sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none, device)?;
+    let sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none, device)?;
+    let sh_q8_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_nv, device)?;
+    let sh_q5_matvec = load_shader(spv_dir, "q5_k_matvec.spv", 16, spec_none, device)?;
+    let sh_q4_ffn = load_shader(spv_dir, "q4_k_ffn.spv", 16, spec_none, device)?;
+    let sh_delta_conv = load_shader(spv_dir, "deltanet_step.spv", 32, spec_conv, device)?;
+    let sh_delta_rec = load_shader(spv_dir, "deltanet_step.spv", 32, spec_rec, device)?;
+    let sh_attn_prep = load_shader(spv_dir, "qwen35_attn_gate.spv", 32, spec_prep, device)?;
+    let sh_attn_core = load_shader(spv_dir, "qwen35_attn_gate.spv", 32, spec_core, device)?;
+    print(std::text::concat(label, "shaders_loaded: 11"));
+
+    let ld = q35_upload_layer_range(mm, g, device)?;
+    let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], meta.out_kind, "output.weight", device)?;
+    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
+    let q8_count = ld.q8_count;
+    let q4_count = ld.q4_count + 1;
+    let q5_count = ld.q5_count;
+    let q6_count = ld.q6_count;
+    let f32_count = ld.f32_count + 1;
+    if meta.out_kind == 8 {
+        q8_count = q8_count + 1;
+    } else if meta.out_kind == 12 {
+        q4_count = q4_count + 1;
+    } else if meta.out_kind == 13 {
+        q5_count = q5_count + 1;
+    } else {
+        q6_count = q6_count + 1;
+    }
+    print(std::text::concat(label, std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + q4_count + q5_count + q6_count + f32_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q4_k: ", std::text::from_int(q4_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q5_k: ", std::text::from_int(q5_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q6_k: ", std::text::from_int(q6_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count))));
+
+    let n_full = (g.n_layer + g.full_attn_interval - 1) / g.full_attn_interval;
+    let n_linear = g.n_layer - n_full;
+    let bf = q35_alloc_bufs(g, n_full, n_linear, capacity, positions, kv_f16, device)?;
+
+    let st = record Q35State {
+        device: device,
+        n_layer: g.n_layer,
+        n_embd: g.n_embd,
+        n_ff: g.n_ff,
+        n_head: g.n_head,
+        n_head_kv: g.n_head_kv,
+        head_dim: g.head_dim,
+        kv_dim: g.kv_dim,
+        q_dim: g.q_dim,
+        vocab: g.vocab,
+        capacity: capacity,
+        positions: positions,
+        kv_f16: kv_f16,
+        eps_bits: g.eps_bits,
+        rope_theta_bits: g.rope_theta_bits,
+        rope_dim: g.rope_dim_count,
+        full_interval: g.full_attn_interval,
+        n_full: n_full,
+        n_linear: n_linear,
+        ssm_state_size: g.ssm_state_size,
+        ssm_k_heads: g.ssm_group_count,
+        ssm_v_heads: g.ssm_time_step_rank,
+        ssm_key_dim: g.ssm_group_count * g.ssm_state_size,
+        ssm_value_dim: g.ssm_inner_size,
+        ssm_conv_dim: 2 * g.ssm_group_count * g.ssm_state_size + g.ssm_inner_size,
+        eos_token_id: g.eos_token_id,
+        mm: mm,
+        token_embd_abs: meta.token_embd_abs,
+        token_embd_row_bytes: meta.token_embd_row_bytes,
+        emb_kind: meta.emb_kind,
+        out_kind: meta.out_kind,
+        sh_rmsnorm: sh_rmsnorm,
+        sh_argmax: sh_argmax,
+        sh_q4_matvec: sh_q4_matvec,
+        sh_q6_matvec: sh_q6_matvec,
+        sh_q8_matvec: sh_q8_matvec,
+        sh_q5_matvec: sh_q5_matvec,
+        sh_q4_ffn: sh_q4_ffn,
+        sh_delta_conv: sh_delta_conv,
+        sh_delta_rec: sh_delta_rec,
+        sh_attn_prep: sh_attn_prep,
+        sh_attn_core: sh_attn_core,
+        push8: bf.push8,
+        push16: bf.push16,
+        push32: bf.push32,
+        x_buf: bf.x_buf,
+        norm_buf: bf.norm_buf,
+        x_host: bf.x_host,
+        params_buf: bf.params_buf,
+        params_host: bf.params_host,
+        idx_host: bf.idx_host,
+        cos_buf: bf.cos_buf,
+        sin_buf: bf.sin_buf,
+        cos_table: bf.cos_table,
+        sin_table: bf.sin_table,
+        proj_buf: bf.proj_buf,
+        z_buf: bf.z_buf,
+        alpha_buf: bf.alpha_buf,
+        beta_buf: bf.beta_buf,
+        delta_out_buf: bf.delta_out_buf,
+        qfull_buf: bf.qfull_buf,
+        k_buf: bf.k_buf,
+        v_buf: bf.v_buf,
+        gate_buf: bf.gate_buf,
+        attn_out_buf: bf.attn_out_buf,
+        scores_buf: bf.scores_buf,
+        ffn_out_buf: bf.ffn_out_buf,
+        kv_keys: bf.kv_keys,
+        kv_values: bf.kv_values,
+        conv_state: bf.conv_state,
+        ssm_state: bf.ssm_state,
+        out_norm: out_norm,
+        out_w: out_w,
+        out_logits: bf.out_logits,
+        out_argmax: bf.out_argmax,
+        attn_norm: ld.attn_norm,
+        post_norm: ld.post_norm,
+        qkv_w: ld.qkv_w,
+        attn_gate_w: ld.attn_gate_w,
+        alpha_w: ld.alpha_w,
+        beta_w: ld.beta_w,
+        ssm_out_w: ld.ssm_out_w,
+        conv_w: ld.conv_w,
+        ssm_a: ld.ssm_a,
+        ssm_dt: ld.ssm_dt,
+        ssm_norm: ld.ssm_norm,
+        q_w: ld.q_w,
+        k_w: ld.k_w,
+        v_w: ld.v_w,
+        o_w: ld.o_w,
+        q_norm_w: ld.q_norm_w,
+        k_norm_w: ld.k_norm_w,
+        gate_w: ld.gate_w,
+        up_w: ld.up_w,
+        down_w: ld.down_w,
+        q_kind: ld.q_kind,
+        k_kind: ld.k_kind,
+        v_kind: ld.v_kind,
+        o_kind: ld.o_kind,
+        down_kind: ld.down_kind
+    };
+    let fwd_cmd = q35_record_forward(st)?;
+    print(std::text::concat(label, "replayable_forward_cmds: 1"));
+    return Ok(record Q35Loaded {
+        st: st,
+        g: g,
+        fwd_cmd: fwd_cmd
+    });
+}
+
+fn needle_num_word_q35(k: Integer) -> Integer {
+    let words: List<Integer> = [799, 1330, 2943, 7840, 11292, 6942];
+    return words[k % 6];
+}
+
+fn needle_sentence_q35(tid: Integer, a: Integer, b: Integer, c: Integer) -> List<Integer> {
+    let na = needle_num_word_q35(a);
+    let nb = needle_num_word_q35(b);
+    let nc = needle_num_word_q35(c);
+    let tmpl: List<Integer> = [];
+    if tid == 0 {
+        tmpl = [760, 2128, 1324, -1, 5435, 1928, 883, 3644, -2, 321, 2081, -3, 13];
+    } else if tid == 1 {
+        tmpl = [8839, 421, 1830, 1324, -1, 5134, 3447, 364, 3644, -2, 321, 1500, -3, 13];
+    } else if tid == 2 {
+        tmpl = [2064, 2640, 3150, 1324, -1, 5469, 795, 364, 12096, -2, 321, 13901, -3, 13];
+    } else if tid == 3 {
+        tmpl = [760, 999, 1324, -1, 5435, 1414, 883, 4202, -2, 321, 869, -3, 13];
+    } else if tid == 4 {
+        tmpl = [760, 4055, 4105, 1532, 513, 1010, 2086, 22157, 421, 12904, 5759, 310, 5471, 23709, 13];
+    } else if tid == 5 {
+        tmpl = [8839, 421, 411, 3644, 369, 1066, 13983, 1414, 13];
+    } else if tid == 6 {
+        tmpl = [2064, 5435, 4161, 3175, 321, 874, 7920, 1928, 13];
+    } else {
+        tmpl = [760, 1830, 1324, -1, 5134, 3447, 364, 3644, -2, 321, 2081, -3, 13];
+    }
+    let out: List<Integer> = [];
+    let i = 0;
+    while i < std::list::len(tmpl) {
+        let t = tmpl[i];
+        if t == -1 {
+            std::list::push(out, na);
+        } else if t == -2 {
+            std::list::push(out, nb);
+        } else if t == -3 {
+            std::list::push(out, nc);
+        } else {
+            std::list::push(out, t);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn needle_prompt_ids_q35(target: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    let needle: List<Integer> = [27656, 279, 6038, 72917, 369, 68905, 90533, 13];
+    let question: List<Integer> = [3710, 557, 279, 6038, 72917, 907, 3165, 1132, 279, 4252, 16629, 13];
+    let t = target;
+    if t < 128 {
+        t = 128;
+    }
+    let nlen = std::list::len(needle);
+    let qlen = std::list::len(question);
+    let filler = t - nlen - qlen;
+    if filler < 0 {
+        filler = 0;
+    }
+    let before = filler / 2;
+    let after_end = t - qlen;
+    let st = 20261229;
+    while std::list::len(out) < before {
+        st = needle_next(st);
+        let tid = st % 8;
+        st = needle_next(st);
+        let a = st % 6;
+        st = needle_next(st);
+        let b = st % 6;
+        st = needle_next(st);
+        let c = st % 6;
+        let sent = needle_sentence_q35(tid, a, b, c);
+        let j = 0;
+        while j < std::list::len(sent) {
+            std::list::push(out, sent[j]);
+            j = j + 1;
+        }
+    }
+    let ni = 0;
+    while ni < nlen {
+        std::list::push(out, needle[ni]);
+        ni = ni + 1;
+    }
+    while std::list::len(out) < after_end {
+        st = needle_next(st);
+        let tid = st % 8;
+        st = needle_next(st);
+        let a = st % 6;
+        st = needle_next(st);
+        let b = st % 6;
+        st = needle_next(st);
+        let c = st % 6;
+        let sent = needle_sentence_q35(tid, a, b, c);
+        let j = 0;
+        while j < std::list::len(sent) {
+            std::list::push(out, sent[j]);
+            j = j + 1;
+        }
+    }
+    let qi = 0;
+    while qi < qlen {
+        std::list::push(out, question[qi]);
+        qi = qi + 1;
+    }
+    return out;
+}
+
+fn prompt_ids_for_q35(name: Text) -> Result<List<Integer>, Text> {
+    let n = std::text::to_lower(std::text::trim(name));
+    if n == "p1" || n == "the capital of france is" {
+        let ids: List<Integer> = [760, 6511, 314, 9338, 369];
+        return Ok(ids);
+    }
+    if n == "p2" || n == "fn fibonacci(n: u64) -> u64 {" {
+        let ids: List<Integer> = [8556, 73111, 1393, 25, 560, 21, 19, 8, 1411, 560, 21, 19, 313];
+        return Ok(ids);
+    }
+    return Error("unknown --prompt (use P1, P2 or NEEDLE)");
 }
 
 fn parse_args() -> Result<ModelArgs, Text> with sys {
@@ -3711,6 +4883,191 @@ fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, s
     return load_model(model_path, "", device, capacity, positions, kv_f16, kv_sinks, kv_window, false);
 }
 
+fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
+    let model_path = args.model_path;
+    let device = args.device;
+    if args.draft_path != "" {
+        return Error("--draft is not supported with qwen35");
+    }
+    if args.draft_device != device && args.draft_path != "" {
+        return Error("--draft-device is not supported with qwen35");
+    }
+    if args.split_device >= 0 {
+        return Error("--split-device is not supported for qwen35 models");
+    }
+    if args.split_layer > 0 {
+        return Error("--split-layer is not supported for qwen35 models");
+    }
+    if args.kv_sinks > 0 || args.kv_window > 0 {
+        return Error("--kv-sinks/--kv-window are not supported for qwen35 models");
+    }
+    let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
+    let prompt: List<Integer> = [];
+    if pname_trim == "needle" || pname_trim == "needle-recall" {
+        let target = args.prompt_len;
+        if target <= 0 {
+            target = 3072;
+        }
+        prompt = needle_prompt_ids_q35(target);
+    } else {
+        let base_prompt = prompt_ids_for_q35(args.prompt_name)?;
+        let base_len = std::list::len(base_prompt);
+        if args.prompt_len > 0 {
+            let expanded: List<Integer> = [];
+            let pi0 = 0;
+            while pi0 < args.prompt_len {
+                std::list::push(expanded, base_prompt[pi0 % base_len]);
+                pi0 = pi0 + 1;
+            }
+            prompt = expanded;
+        } else {
+            prompt = base_prompt;
+        }
+    }
+    let prompt_len = std::list::len(prompt);
+    let max_tokens = args.max_tokens;
+    let need_positions = prompt_len + max_tokens + 8;
+    if args.ctx > 0 && args.ctx < need_positions {
+        return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
+    }
+    let positions = 32;
+    if args.ctx > 0 {
+        positions = args.ctx;
+    } else {
+        while positions < need_positions {
+            positions = positions + 16;
+        }
+    }
+    let capacity = positions;
+    let kv_f16 = args.kv_f16;
+    let spv_dir = spv_dir_path();
+
+    print(std::text::concat("main_device: ", std::text::from_int(device)));
+    let dinfo = std::gpu::device_info();
+    let di = 0;
+    while di + 1 < std::list::len(dinfo) {
+        if dinfo[di] == "adapter" || dinfo[di] == "device" {
+            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
+        }
+        di = di + 2;
+    }
+
+    let t_start = std::datetime::monotonic_ns();
+    let main = q35_load_model(model_path, "", device, capacity, positions, kv_f16)?;
+    let st = main.st;
+    let g = main.g;
+    let fwd_cmd = main.fwd_cmd;
+    let t_load_end = std::datetime::monotonic_ns();
+
+    print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
+    print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+    let kv_dtype_name = "f32";
+    if st.kv_f16 != 0 {
+        kv_dtype_name = "f16";
+    }
+    print(std::text::concat("kv_dtype: ", kv_dtype_name));
+    print("kv_sinks: 0");
+    print("kv_window: 0");
+    let kv_elem_b = 4;
+    if st.kv_f16 != 0 {
+        kv_elem_b = 2;
+    }
+    let kv_bytes_alloc = 2 * st.n_full * st.kv_dim * capacity * kv_elem_b;
+    print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
+    let ssm_state_bytes = st.n_linear * st.ssm_v_heads * st.ssm_state_size * st.ssm_state_size * 4;
+    print(std::text::concat("ssm_state_bytes: ", std::text::from_int(ssm_state_bytes)));
+    let ssm_conv_bytes = st.n_linear * 3 * st.ssm_conv_dim * 4;
+    print(std::text::concat("ssm_conv_bytes: ", std::text::from_int(ssm_conv_bytes)));
+    print(std::text::concat("qwen35_deltanet_layers: ", std::text::from_int(st.n_linear)));
+    print(std::text::concat("qwen35_full_attn_layers: ", std::text::from_int(st.n_full)));
+
+    let print_prompt = !args.no_print_prompt && prompt_len <= 64;
+    if print_prompt {
+        let prompt_text = "";
+        let pi = 0;
+        while pi < prompt_len {
+            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
+            prompt_text = std::text::concat(prompt_text, piece);
+            pi = pi + 1;
+        }
+        print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+        print("prompt_text:");
+        print(prompt_text);
+    }
+
+    let t_prefill_start = std::datetime::monotonic_ns();
+    let first_index = -1;
+    let ppos = 0;
+    while ppos < prompt_len {
+        let want = ppos == prompt_len - 1;
+        let produced = q35_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+        if want {
+            first_index = produced;
+        }
+        ppos = ppos + 1;
+    }
+    print("cmd_replay_ok: true");
+    let t_prefill_end = std::datetime::monotonic_ns();
+
+    let generated: List<Integer> = [];
+    let gen_text = "";
+    let pos = prompt_len;
+    let step = 0;
+    let running = true;
+    let current_index = first_index;
+    while step < max_tokens && running {
+        let tok = current_index;
+        let is_stop = false;
+        if tok == st.eos_token_id || tok == 151645 || tok == 248044 {
+            is_stop = true;
+        }
+        if is_stop {
+            running = false;
+        } else {
+            std::list::push(generated, tok);
+            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
+            gen_text = std::text::concat(gen_text, piece);
+            step = step + 1;
+            if step < max_tokens {
+                let next_index = q35_run_token(st, fwd_cmd, tok, pos, true)?;
+                current_index = next_index;
+                pos = pos + 1;
+            }
+        }
+    }
+    let t_decode_end = std::datetime::monotonic_ns();
+
+    let load_s = std::math::to_real(t_load_end - t_start) / 1000000000.0;
+    let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
+    let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
+    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
+    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+    let prefill_tok_s = 0.0;
+    if prefill_s > 0.0 {
+        prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
+    }
+    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
+    let gen_count = std::list::len(generated);
+    let tok_per_s = 0.0;
+    if decode_s > 0.0 {
+        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
+    }
+
+    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
+    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
+    print("generated_text:");
+    print(gen_text);
+    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
+    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+    print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
+    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
+    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+
+    std::gpu::cmd_free(fwd_cmd)?;
+    q35_free_state(st)?;
+    return Ok("done");
+}
+
 fn run() -> Result<Text, Text> with sys, fs, time {
     let args = parse_args()?;
     let model_path = args.model_path;
@@ -3727,6 +5084,10 @@ fn run() -> Result<Text, Text> with sys, fs, time {
     let profile_head = args.profile_head;
     let probe_mm = std::bytes::from_mmap(model_path)?;
     let probe_g = gguf::parse(probe_mm)?;
+    if probe_g.arch_qwen35 != 0 {
+        std::bytes::free(probe_mm)?;
+        return q35_run(args);
+    }
     let is_moe = probe_g.arch_moe;
     let n_layer_total = probe_g.n_layer;
     let probe_kv_dim = probe_g.kv_dim;

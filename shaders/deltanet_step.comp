@@ -1,0 +1,177 @@
+// Gated DeltaNet step for Qwen3.5 hybrid layers.
+//
+// Specialization constant MODE:
+//   0 = causal depthwise conv1d(k=4) + SiLU over all conv_dim channels.
+//       Grid = conv_dim / 128 workgroups, one channel per invocation. Reads
+//       the raw fused q/k/v projection from `proj`, multiplies the 4-tap
+//       window `[h0, h1, h2, x]` with the GGUF `ssm_conv1d` weights
+//       (`channel * 4 + tap`), shifts the per-layer history, and writes
+//       `silu(conv)` back into `proj`.
+//   1 = gated delta rule recurrence + gated RMSNorm per value head.
+//       Grid = n_v_heads workgroups, 128 invocations = value head dimension.
+//       q/k of the matching key head (h % n_k_heads) are L2-normalized in
+//       shared memory (eps = rms_eps); the per-head decay is
+//       `g = softplus(alpha + dt) * ssm_a`, `decay = exp(g)`, and
+//       `beta = sigmoid(beta_raw)`. The recurrent state for a value head is
+//       stored as `S[i * state_size + j] = S[i][j]` (k dimension i, value
+//       dimension j) so row i is contiguous across the 128 threads j:
+//         delta[j] = (v[j] - decay * dot_i(S[i][j], k[i])) * beta
+//         S[i][j] = decay * S[i][j] + k[i] * delta[j]
+//         o[j]     = (sum_i S[i][j] * q[i]) / sqrt(state_size)
+//       Then `out[h, j] = rmsnorm(o, ssm_norm) * silu(z[h, j])`.
+//
+// Bindings:
+//   0 proj        (f32[conv_dim], raw -> conv mixed)
+//   1 conv_w      (f32[conv_dim * 4], GGUF [4, conv_dim])
+//   2 conv_state  (f32[n_delta_layers * 3 * conv_dim], [layer][tap][channel])
+//   3 z           (f32[value_dim], attn_gate projection)
+//   4 alpha       (f32[n_v_heads])
+//   5 beta        (f32[n_v_heads])
+//   6 ssm_a       (f32[n_v_heads], already -exp(A_log))
+//   7 ssm_dt      (f32[n_v_heads])
+//   8 state       (f32[n_delta_layers * n_v_heads * S * S], [layer][head][i][j])
+//   9 ssm_norm    (f32[state_size])
+//  10 out         (f32[value_dim])
+//
+// Push constants: slot, conv_dim, n_k_heads, n_v_heads, state_size, key_dim,
+//                 value_dim, eps_bits (f32 bit pattern).
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(std430, binding = 0) buffer Proj { float proj[]; };
+layout(std430, binding = 1) readonly buffer ConvW { float conv_w[]; };
+layout(std430, binding = 2) buffer ConvState { float conv_state[]; };
+layout(std430, binding = 3) readonly buffer Z { float z[]; };
+layout(std430, binding = 4) readonly buffer Alpha { float alpha[]; };
+layout(std430, binding = 5) readonly buffer Beta { float beta[]; };
+layout(std430, binding = 6) readonly buffer SsmA { float ssm_a[]; };
+layout(std430, binding = 7) readonly buffer SsmDt { float ssm_dt[]; };
+layout(std430, binding = 8) buffer State { float state[]; };
+layout(std430, binding = 9) readonly buffer SsmNorm { float ssm_norm[]; };
+layout(std430, binding = 10) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform Params {
+    uint slot;
+    uint conv_dim;
+    uint n_k_heads;
+    uint n_v_heads;
+    uint state_size;
+    uint key_dim;
+    uint value_dim;
+    uint eps_bits;
+} p;
+
+shared float qs[128];
+shared float ks[128];
+shared float red[128];
+
+float silu(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+float sigmoid(float x) {
+    return 1.0 / (1.0 + exp(-x));
+}
+
+float softplus(float x) {
+    if (x > 20.0) {
+        return x;
+    }
+    return log(1.0 + exp(x));
+}
+
+void main() {
+    if (MODE == 0u) {
+        uint c = gl_GlobalInvocationID.x;
+        if (c >= p.conv_dim) {
+            return;
+        }
+        uint base = p.slot * 3u * p.conv_dim + c;
+        float h0 = conv_state[base];
+        float h1 = conv_state[base + p.conv_dim];
+        float h2 = conv_state[base + 2u * p.conv_dim];
+        float x = proj[c];
+        float w0 = conv_w[c * 4u + 0u];
+        float w1 = conv_w[c * 4u + 1u];
+        float w2 = conv_w[c * 4u + 2u];
+        float w3 = conv_w[c * 4u + 3u];
+        float y = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+        conv_state[base] = h1;
+        conv_state[base + p.conv_dim] = h2;
+        conv_state[base + 2u * p.conv_dim] = x;
+        proj[c] = silu(y);
+        return;
+    }
+
+    uint h = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint S = p.state_size;
+    uint kh = h % p.n_k_heads;
+    float eps = uintBitsToFloat(p.eps_bits);
+    float qv = proj[kh * S + lid];
+    float kv = proj[p.key_dim + kh * S + lid];
+    // L2 norm: ggml_rms_norm(x, eps/S) * (1/sqrt(S)) == x / sqrt(sum(x^2) + eps).
+    // Use separate reductions for q and k to match independent norms.
+    float qsum = 0.0;
+    float ksum = 0.0;
+    qsum = qv * qv;
+    ksum = kv * kv;
+    red[lid] = qsum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float invq = 1.0 / sqrt(red[0] + eps);
+    barrier();
+    red[lid] = ksum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float invk = 1.0 / sqrt(red[0] + eps);
+    qs[lid] = qv * invq;
+    ks[lid] = kv * invk;
+    barrier();
+
+    uint j = lid;
+    float vval = proj[2u * p.key_dim + h * S + j];
+    float alpha_biased = alpha[h] + ssm_dt[h];
+    float g = softplus(alpha_biased) * ssm_a[h];
+    float decay = exp(g);
+    float beta_val = sigmoid(beta[h]);
+    uint sbase = (p.slot * p.n_v_heads + h) * S * S;
+    float acc_k = 0.0;
+    for (uint i = 0u; i < S; ++i) {
+        acc_k += state[sbase + i * S + j] * ks[i];
+    }
+    acc_k = acc_k * decay;
+    float delta = (vval - acc_k) * beta_val;
+    float acc_q = 0.0;
+    for (uint i = 0u; i < S; ++i) {
+        uint idx = sbase + i * S + j;
+        float snew = state[idx] * decay + ks[i] * delta;
+        state[idx] = snew;
+        acc_q += snew * qs[i];
+    }
+    float oval = acc_q / sqrt(float(S));
+    red[lid] = oval * oval;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float inv_rms = 1.0 / sqrt(red[0] / float(S) + eps);
+    float gz = z[h * S + j];
+    float out_val = oval * inv_rms * ssm_norm[j] * silu(gz);
+    outv[h * S + j] = out_val;
+}

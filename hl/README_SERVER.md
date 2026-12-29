@@ -1,35 +1,43 @@
-# `hl/server.hl` — Pure Helios OpenAI-Compatible HTTP Server
+# `hl/server.hl` — Pure Helios Resident OpenAI-Compatible Server
 
-Standalone HTTP/1.1 server written in pure Helios on top of
-`std::http` (`serve_init`, `serve_step`, `respond_async`, `serve_close`)
-and `std::json`. It exposes OpenAI-compatible endpoints and invokes the
-compiled `target/hl-runner` for inference. No C, Python, Node or Rust
-glue is involved.
+Standalone HTTP/1.1 server written in pure Helios on top of `std::http`
+(`serve_init`, `serve_step`, `respond_async`, `serve_close`), `std::json`,
+`std::socket`, and `std::eventloop`. It starts **one resident**
+`target/hl-runner` daemon over a Unix socket, so the model is loaded once
+at startup and every later request reports `load_ms: 0`. No C, Python,
+Node or Rust glue is involved.
 
 ## Build
 
 ```bash
-HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/server.hl
+export HELIOS_GPU_BACKEND=vulkan
+~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios check hl/server.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
 ~/.helios/bin/helios build hl/server.hl -o target/hl-server
-stat -c %s target/hl-server
+stat -c '%n %s' target/hl-runner target/hl-server
 ```
 
-The standard build requires the runtime network authorization when the
-server binds its listener:
+Measured sizes on this tree:
+
+```text
+target/hl-runner 2480344 B (~2.37 MiB)
+target/hl-server 1030008 B (~0.98 MiB)
+```
+
+The network gate for `std::http` and `std::socket` is opened either at run
+time or at build time:
 
 ```bash
+# runtime authorization
 export HELIOS_HTTP_ALLOW_LIVE=1
-```
 
-For a sealed production binary that carries the authorization itself,
-build with `--allow-live-net` instead:
-
-```bash
+# or a sealed binary that carries the authorization itself
 ~/.helios/bin/helios build --allow-live-net hl/server.hl -o target/hl-server
 ```
 
-The child `hl-runner` inherits `HELIOS_GPU_BACKEND`; when unset the
-server passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
+The child `hl-runner` inherits `HELIOS_GPU_BACKEND`; when unset the server
+passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 
 ## CLI flags
 
@@ -40,33 +48,48 @@ server passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
 | `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32` or `f16`. |
-| `--max-tokens` | `256` | Fail-closed cap on request `max_tokens` (`1..=4096`). Requests above the cap are rejected with `400`. |
+| `--max-tokens` | `1024` | Fail-closed cap on request `max_tokens` (`1..=4096`). Requests above the cap are rejected with `400`. |
+| `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 
 Unknown flags, missing values, a missing model/runner file, an invalid
-port, or an invalid `--kv-dtype` exit non-zero before the listener opens.
+port, an invalid `--ctx` or an invalid `--kv-dtype` exit non-zero before
+the listener opens. If the resident runner cannot load the model, the
+server exits before listening and prints the runner error tail.
 
 ## Run
 
 ```bash
 export HELIOS_HTTP_ALLOW_LIVE=1   # omit if built with --allow-live-net
-HELIOS_GPU_BACKEND=vulkan ./target/hl-server \
+export HELIOS_GPU_BACKEND=vulkan
+
+M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+
+./target/hl-server \
   --host 127.0.0.1 \
   --port 18090 \
-  --model /path/to/model.gguf \
+  --model "$M" \
   --runner target/hl-runner \
-  --kv-dtype f32 \
-  --max-tokens 256
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192
 ```
 
-`SIGINT` and `SIGTERM` stop the loop cleanly and call `serve_close`.
+Open the built-in chat UI at **<http://127.0.0.1:18090/>**.
+
+At startup the server spawns one resident runner on
+`/tmp/hl-runner-<server-pid>.sock` (stdout/stderr under
+`/tmp/hl-runner-<server-pid>.log` and `.err`). `SIGINT` and `SIGTERM`
+stop the server loop, close the listener, terminate the resident runner,
+and remove the socket/log files.
 
 ## Endpoints
 
 | Method | Path | Success |
 |---|---|---|
-| `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus"}` |
+| `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
+| `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
 | `GET` | `/v1/models` | `200` OpenAI `list` envelope with one model (GGUF basename) |
-| `POST` | `/v1/chat/completions` | `200` OpenAI `chat.completion` envelope (`choices[].message.content`, `usage`, `timings`) |
+| `POST` | `/v1/chat/completions` | `200` OpenAI `chat.completion` (or `text/event-stream` when `stream:true`), `choices[].message.content` or `tool_calls`, `usage`, `timings` |
 | `POST` | `/v1/completions` | `200` OpenAI `text_completion` envelope (`choices[].text`, `usage`, `timings`) |
 | `POST` | `/completion` | Same `text_completion` envelope as `/v1/completions` |
 
@@ -74,13 +97,12 @@ Every error is a controlled JSON response; the server loop stays alive:
 
 | Condition | Status |
 |---|---|
-| Invalid JSON, missing fields, bad types, bad `max_tokens`/`temperature`, `stream:true`, oversized body/prompt, too many messages | `400` JSON error |
+| Invalid JSON, missing fields, bad types, bad `max_tokens`/`temperature`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
+| `stream:true` on `/v1/completions` (chat only) | `400` JSON error |
+| `prompt + max_tokens` exceeds resident context | `400` JSON error (`context_exceeded`) |
+| Malformed `<tool_call>` body/schema when `tools` was provided | `502` JSON error (`tool_call_error`, fail-closed) |
 | Unknown method/path | `404` JSON error |
-| Runner failure (non-zero exit, missing markers) | `500` JSON error (`engine_error`) |
-
-Response `usage` reports `prompt_tokens` and `completion_tokens` read
-from the runner output; `timings` reports `load_ms`, `prefill_ms`,
-`prefill_tok_per_s`, `decode_ms` and `tok_per_s`.
+| Runner failure (runner died, read timeout, invalid response) | `500` JSON error (`engine_error`) |
 
 ### Request handling
 
@@ -88,8 +110,9 @@ from the runner output; `timings` reports `load_ms`, `prefill_ms`,
 - Prompt limit: `65536` bytes; at most `256` chat messages.
 - Chat `messages`: array of `{ "role": ..., "content": ... }`.
   `content` may be a string or an array of text parts
-  (`[{"type":"text","text":"..."}]`). The last `user` message is used
-  as the engine prompt (or the last message when no `user` role exists).
+  (`[{"type":"text","text":"..."}]`). Messages are rendered with the
+  Qwen ChatML template (`<|im_start|>role\ncontent<|im_end|>\n` plus a
+  final `<|im_start|>assistant\n`).
 - Completions `prompt`: string or an array whose first element is the
   prompt string.
 - `max_tokens`: integer in `1..=<cap>`; default `16` (capped by the
@@ -97,60 +120,225 @@ from the runner output; `timings` reports `load_ms`, `prefill_ms`,
 - `temperature`: number in `0..=2`; validated and accepted. The current
   runner is deterministic greedy decoding, so temperature does not
   change sampling.
-- `stream`: `false` (or omitted) only. `stream:true` is refused with
-  `400` rather than faked.
+- `stream`: supported on `/v1/chat/completions`. `stream:false` (or
+  omitted) returns one JSON `chat.completion`; `stream:true` returns
+  `text/event-stream`.
 - `model` in requests is accepted but not used to switch models; the
   model is fixed at startup by `--model`.
+
+### Streaming SSE (`stream: true`)
+
+Response headers:
+
+```text
+Content-Type: text/event-stream; charset=utf-8
+Cache-Control: no-cache
+X-Accel-Buffering: no
+```
+
+Each frame is an OpenAI `chat.completion.chunk`:
+
+```text
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{"content":"Paris"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":1,"total_tokens":14},"timings":{"load_ms":0,"prefill_ms":10.8,"prefill_tok_per_s":1200.8,"decode_ms":2.8,"tok_per_s":355.9}}
+
+data: [DONE]
+
+```
+
+The final chunk carries `usage` and `timings` so clients (including the
+built-in UI) can show `TTFT` (`timings.prefill_ms`), `tok/s`
+(`timings.tok_per_s`) and `tokens` (`usage.completion_tokens`).
+
+> **Honest `std::http` limitation:** `respond_async` accepts one complete
+> body and writes one complete HTTP response; the module has no
+> `respond_stream` / chunked-flush API. The SSE frames are valid and
+> ordered, and `data: [DONE]` is sent, but the server buffers the whole
+> event-stream body and flushes it after generation finishes (the runner
+> does emit token-by-token events over the Unix socket; the HTTP layer is
+> what buffers). Therefore **wire TTFT equals total generation wall time**
+> under `std::http`, while engine TTFT is exactly `timings.prefill_ms`.
+> True incremental SSE needs a Helios `std::http` streaming response rule
+> (`respond_stream` / `respond_async_chunk`) added to the standard
+> library.
+
+### OpenAI `tool_calls`
+
+Send a `tools` array in `POST /v1/chat/completions`. The server prepends
+a system instruction with the compact JSON tool schemas and asks the
+model to answer with one `<tool_call>{"name":"...","arguments":{...}}</tool_call>`
+block. On response:
+
+- If the generated text contains `<tool_call>...</tool_call>` (or
+  `<tool_call>` followed by a JSON object, with an optional missing
+  closing tag accepted), the server parses the body strictly with
+  `std::json` and returns:
+
+```json
+{
+  "choices": [{
+    "index": 0,
+    "message": {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [{
+        "id": "call_..._req-...",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Madrid\",\"unit\":\"celsius\"}"
+        }
+      }]
+    },
+    "finish_reason": "tool_calls"
+  }]
+}
+```
+
+- Missing closing tag is tolerated **only** when the remaining body is a
+  valid JSON object with a non-empty `name` and an object-valued
+  `arguments`. Invalid JSON, missing `name`, or non-object `arguments`
+  returns a controlled `502` `tool_call_error` (fail-closed; the server
+  stays alive).
+- In `stream:true` mode a tool call is emitted as a final
+  `delta.tool_calls` chunk with `finish_reason: "tool_calls"`, followed by
+  `data: [DONE]`.
+
+## Built-in Chat UI (`GET /`)
+
+Served directly by `hl/server.hl` as one self-contained `text/html` page
+with zero external CDN, zero modules and zero npm:
+
+- dark theme, prompt box (`Ctrl+Enter` sends), `max_tokens` input;
+- streams the SSE response token-by-token into the transcript;
+- live `TTFT`, `tok/s` and `tokens` badges from the final chunk's
+  `timings`/`usage`;
+- `Copy` button and an `HTML Preview` button that renders a generated
+  ```` ```html ```` block (or a raw `<!DOCTYPE html>` / `<html>` page) in
+  a sandboxed `<iframe srcdoc>`.
+
+## Prompt tokenization (runner CLI)
+
+`hl/runner.hl` also works directly for scripted prompts:
+
+```bash
+M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+
+# Arbitrary text (tokenized with the GGUF GPT-2/Qwen byte-level BPE)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
+  --prompt-text 'The capital of France is' --max-tokens 16
+
+# From a file
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
+  --prompt-file /tmp/prompt.txt --max-tokens 64
+
+# Resident Unix-socket mode used by hl-server
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
+  --serve-unix /tmp/hl-runner-test.sock --ctx 8192 \
+  --kv-dtype f16 --max-tokens 1024
+```
+
+The tokenizer reads `tokenizer.ggml.merges` and the vocabulary from the
+GGUF, applies the GPT-2 byte-to-unicode mapping, the cl100k-style
+pretokenizer, ranked BPE merges, and atomic special tokens
+(`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, `<tool_call>`,
+`</tool_call>`, etc.). Built-in `P1`/`P2`/`NEEDLE` prompts still work.
+
+- **Supported for arbitrary prompts / resident serve:** `qwen2`
+  (`Qwen2.5-*`), `qwen3moe`, `qwen35` (`Qwen3.5-9B`) — all use
+  `tokenizer.ggml.model = "gpt2"` merges.
+- **Limitation:** `gemma4` uses a different SentencePiece-style tokenizer
+  (`tokenizer.ggml.model = "gemma4"`); `--prompt-text`, `--prompt-file`
+  and `--serve-unix` return an explicit error for `gemma4`. Its built-in
+  `P1`/`P2`/`NEEDLE` single-shot prompts still work.
 
 ## Examples
 
 ```bash
-# Health
-curl -sS http://127.0.0.1:18090/health
+H=http://127.0.0.1:18090
+
+# UI and health
+curl -sS -D - "$H/" -o /tmp/ui.html | head -5
+curl -sS "$H/health"
 
 # Models
-curl -sS http://127.0.0.1:18090/v1/models
+curl -sS "$H/v1/models"
 
-# Chat completion
-curl -sS http://127.0.0.1:18090/v1/chat/completions \
+# Chat completion (non-streaming)
+curl -sS "$H/v1/chat/completions" \
   -H 'Content-Type: application/json' \
   -d '{
-    "model": "qwen2.5-0.5b-instruct-q8_0",
+    "model": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
     "messages": [{"role": "user", "content": "The capital of France is"}],
     "max_tokens": 16,
-    "temperature": 0.7,
     "stream": false
   }'
 
-# Text completions (both route spellings)
-curl -sS http://127.0.0.1:18090/v1/completions \
+# Chat completion (SSE)
+curl -sS "$H/v1/chat/completions" \
   -H 'Content-Type: application/json' \
-  -d '{"prompt": "The capital of France is", "max_tokens": 8}'
+  -d '{
+    "messages": [{"role": "user", "content": "The capital of France is"}],
+    "max_tokens": 16,
+    "stream": true
+  }'
 
-curl -sS http://127.0.0.1:18090/completion \
+# tool_calls
+curl -sS "$H/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "messages": [{"role": "user", "content": "What is the weather in Madrid? Use the get_weather tool."}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }}],
+    "max_tokens": 160
+  }'
+
+# Text completions (both route spellings)
+curl -sS "$H/v1/completions" \
   -H 'Content-Type: application/json' \
   -d '{"prompt": "The capital of France is", "max_tokens": 8}'
 
 # Adversarial malformed JSON -> 400; the server remains healthy
 curl -sS -w '\nHTTP_STATUS:%{http_code}\n' \
-  http://127.0.0.1:18090/v1/chat/completions \
+  "$H/v1/chat/completions" \
   -H 'Content-Type: application/json' -d '{bad'
-curl -sS http://127.0.0.1:18090/health
+curl -sS "$H/health"
 ```
 
-## Engine note (current runner boundary)
+## Real-world eval (`benches/real_world_eval.py`)
 
-The server shells out to the compiled `target/hl-runner` per request.
-The current runner CLI resolves prompts through its built-in prompt
-table: `P1` (case-insensitive alias `The capital of France is`), `P2`
-(alias `fn fibonacci(n: u64) -> u64 {`) and `NEEDLE` for supported
-models. Those prompts produce real inference and a `200` envelope;
-other prompt texts make the runner exit non-zero and the server returns
-a controlled `500` `engine_error` while staying alive. This is the
-runner's existing boundary, not a server crash.
+Pure Python stdlib (no pip dependencies). It spawns the server on an
+ephemeral loopback port, runs a warmup + resident-reuse check, and tears
+the whole process tree down in `finally`.
 
-Each inference also pays the runner cold-start cost (model load, about
-`0.8 s` for `0.5B Q8_0` in the smoke runs). Once Phase 15A merges and
-engine state can move in-process, the server can call the engine
-directly and remove the per-request cold start and subprocess boundary
-without changing the HTTP surface or envelopes documented here.
+```bash
+python3 benches/real_world_eval.py \
+  --model /home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
+  --server target/hl-server --runner target/hl-runner \
+  --kv-dtype f16 --ctx 8192 --max-tokens 1024
+```
+
+Measured on `Qwen2.5-7B-Instruct-Q4_K_M.gguf` (RTX 4060 Ti 16 GB,
+`kv-dtype f16`, `ctx 8192`, `max-tokens cap 1024`, greedy):
+
+| Check | Result | Key metrics |
+|---|---|---|
+| Server startup + resident load | PASS | startup `7.831 s`; warmup `load_ms: 7.50`; 2nd request `load_ms: 0`, wall `0.092 s` |
+| Tool calling (`get_weather`, Madrid) | PASS | `finish_reason: tool_calls`, `{"city":"Madrid","unit":"celsius"}`, `prompt_tokens: 222`, `completion_tokens: 19`, `prefill_ms: 598.7`, `decode tok/s: 56.03` |
+| Complex coding (animated HTML/CSS/JS) | PASS | `582` completion tokens, `2353` bytes, `<html>/<style>/<script>/canvas` checks true, `584` SSE chunks + `[DONE]`, engine `prefill_ms: 255.5`, `decode_ms: 10407.4`, `decode tok/s: 55.92`, wall `10.681 s` |
+| Non-cyclic ~4k recall | PASS | `prompt_tokens: 4794`, `completion_tokens: 17`, prefill `15279.5 ms` / `313.75 tok/s`, decode `51.07 tok/s`, wall `15.642 s`, answer `KESTREL-7Q-1934, 7443` |
+
+Notes:
+
+- The server handles one HTTP request at a time (single-threaded
+  `serve_step` loop) — fine for local UI and sequential clients; it is
+  not a concurrent multi-tenant server.
+- `std::http` buffers the complete SSE body before flushing (see the
+  limitation above); `wire_ttft_s` in the eval report therefore equals
+  wall time, while engine TTFT is `timings.prefill_ms`.

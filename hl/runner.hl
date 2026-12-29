@@ -289,7 +289,10 @@ struct ModelArgs {
     kv_f16: Integer,
     kv_sinks: Integer,
     kv_window: Integer,
-    profile_head: Boolean
+    profile_head: Boolean,
+    prompt_text: Text,
+    prompt_file: Text,
+    serve_unix: Text
 }
 
 struct SplitStats {
@@ -5677,6 +5680,12 @@ fn g4_needle_prompt_ids(target: Integer) -> List<Integer> {
 fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let model_path = args.model_path;
     let device = args.device;
+    if args.serve_unix != "" {
+        return Error("--serve-unix is not supported for gemma4 models (requires GPT-2/Qwen byte-level BPE)");
+    }
+    if args.prompt_text != "" || args.prompt_file != "" {
+        return Error("arbitrary --prompt-text/--prompt-file is not supported for gemma4 models; use P1/P2/NEEDLE");
+    }
     if args.draft_path != "" {
         return Error("--draft is not supported with gemma4");
     }
@@ -5875,6 +5884,540 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     return Ok("done");
 }
 
+// ---------------------------------------------------------------------------
+// Byte-level BPE tokenizer (GPT-2 / Qwen2 / Qwen3.5 GGUF vocabulary).
+// ---------------------------------------------------------------------------
+//
+// The vocabulary and the merge table live in the GGUF metadata. The
+// tokenizer reads them once, maps the input bytes with the GPT-2
+// byte-to-unicode table, pretokenizes with the cl100k-style rules and
+// applies the ranked merges. Special tokens are matched atomically.
+
+struct Tokenizer {
+    rank: Text,
+    vocab: Text,
+    b2u: List<Text>,
+    special_names: List<Text>,
+    special_ids: List<Integer>
+}
+
+fn tc_u64_le(mm: Integer, pos: Integer) -> Result<Integer, Text> {
+    let lo = std::bytes::read_u32_le(mm, pos)?;
+    let hi = std::bytes::read_u32_le(mm, pos + 4)?;
+    if hi > 4095 {
+        return Error("tokenizer: u64 value out of range");
+    }
+    if hi == 0 {
+        return Ok(lo);
+    }
+    return Ok(lo + hi * 4294967296);
+}
+
+fn tc_skip_value(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> Result<Integer, Text> {
+    if pos < 0 {
+        return Error("tokenizer: negative value offset");
+    }
+    if vtype == 0 || vtype == 1 || vtype == 7 {
+        return Ok(pos + 1);
+    }
+    if vtype == 2 || vtype == 3 {
+        return Ok(pos + 2);
+    }
+    if vtype == 4 || vtype == 5 || vtype == 6 {
+        return Ok(pos + 4);
+    }
+    if vtype == 10 || vtype == 11 || vtype == 12 {
+        return Ok(pos + 8);
+    }
+    if vtype == 8 {
+        let len = tc_u64_le(mm, pos)?;
+        let end_pos = pos + 8 + len;
+        if end_pos > limit {
+            return Error("tokenizer: string value extends past the end of the file");
+        }
+        return Ok(end_pos);
+    }
+    if vtype == 9 {
+        let elem_type = std::bytes::read_u32_le(mm, pos)?;
+        let count = tc_u64_le(mm, pos + 4)?;
+        let base = pos + 12;
+        if elem_type == 8 {
+            let cur = base;
+            let i = 0;
+            while i < count {
+                let slen = tc_u64_le(mm, cur)?;
+                cur = cur + 8 + slen;
+                if cur > limit {
+                    return Error("tokenizer: string array extends past the end of the file");
+                }
+                i = i + 1;
+            }
+            return Ok(cur);
+        }
+        let width = 0;
+        if elem_type == 0 || elem_type == 1 || elem_type == 7 {
+            width = 1;
+        } else if elem_type == 2 || elem_type == 3 {
+            width = 2;
+        } else if elem_type == 4 || elem_type == 5 || elem_type == 6 {
+            width = 4;
+        } else if elem_type == 10 || elem_type == 11 || elem_type == 12 {
+            width = 8;
+        } else {
+            return Error("tokenizer: unsupported metadata array element type");
+        }
+        let end_pos = base + count * width;
+        if end_pos > limit {
+            return Error("tokenizer: metadata array extends past the end of the file");
+        }
+        return Ok(end_pos);
+    }
+    return Error("tokenizer: unsupported metadata value type");
+}
+
+fn tc_load_rank_map(mm: Integer, kv_count: Integer) -> Result<Text, Text> {
+    let limit = std::bytes::len(mm)?;
+    let pos = 24;
+    let kvi = 0;
+    let rank = std::map::new();
+    let found = false;
+    while kvi < kv_count {
+        let klen = tc_u64_le(mm, pos)?;
+        pos = pos + 8;
+        let key = std::bytes::to_text(mm, pos, klen)?;
+        pos = pos + klen;
+        let vtype = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        if key == "tokenizer.ggml.merges" && vtype == 9 {
+            let et = std::bytes::read_u32_le(mm, pos)?;
+            if et != 8 {
+                return Error("tokenizer: merges is not a string array");
+            }
+            let count = tc_u64_le(mm, pos + 4)?;
+            let cur = pos + 12;
+            let idx = 0;
+            while idx < count {
+                let slen = tc_u64_le(mm, cur)?;
+                if slen < 0 || slen > 1048576 {
+                    return Error("tokenizer: merge string length out of range");
+                }
+                let s = std::bytes::to_text(mm, cur + 8, slen)?;
+                rank = std::map::insert(rank, s, std::math::to_real(idx));
+                cur = cur + 8 + slen;
+                idx = idx + 1;
+            }
+            found = true;
+            pos = cur;
+        } else {
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
+        }
+        kvi = kvi + 1;
+    }
+    if !found {
+        return Error("tokenizer: model has no tokenizer.ggml.merges (GPT-2/Qwen byte-level BPE required)");
+    }
+    return Ok(rank);
+}
+
+fn tc_load_vocab(mm: Integer, offsets: List<Integer>) -> Result<Text, Text> {
+    let vocab = std::map::new();
+    let n = std::list::len(offsets);
+    let i = 0;
+    while i < n {
+        let tok = gguf::token_text(mm, offsets, i)?;
+        vocab = std::map::insert(vocab, tok, std::math::to_real(i));
+        i = i + 1;
+    }
+    return Ok(vocab);
+}
+
+fn tc_utf8_cp(cp: Integer) -> Text {
+    let bs: List<Integer> = [];
+    if cp < 128 {
+        std::list::push(bs, cp);
+    } else if cp < 2048 {
+        std::list::push(bs, 192 + cp / 64);
+        std::list::push(bs, 128 + cp % 64);
+    } else {
+        std::list::push(bs, 224 + cp / 4096);
+        std::list::push(bs, 128 + (cp / 64) % 64);
+        std::list::push(bs, 128 + cp % 64);
+    }
+    let enc = std::crypto::base64url_encode_bytes(bs);
+    let out = "";
+    match std::crypto::base64url_decode(enc) {
+        case Ok(t): { out = t; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn tc_b2u() -> List<Text> {
+    let bs: List<Integer> = [];
+    let cs: List<Integer> = [];
+    let i = 33;
+    while i <= 126 {
+        std::list::push(bs, i);
+        std::list::push(cs, i);
+        i = i + 1;
+    }
+    i = 161;
+    while i <= 172 {
+        std::list::push(bs, i);
+        std::list::push(cs, i);
+        i = i + 1;
+    }
+    i = 174;
+    while i <= 255 {
+        std::list::push(bs, i);
+        std::list::push(cs, i);
+        i = i + 1;
+    }
+    let n = 0;
+    let b = 0;
+    while b < 256 {
+        let present = false;
+        let j = 0;
+        while j < std::list::len(bs) {
+            if bs[j] == b {
+                present = true;
+            }
+            j = j + 1;
+        }
+        if !present {
+            std::list::push(bs, b);
+            std::list::push(cs, 256 + n);
+            n = n + 1;
+        }
+        b = b + 1;
+    }
+    let table: List<Text> = std::list::repeat(256, "");
+    i = 0;
+    while i < std::list::len(bs) {
+        std::list::set(table, bs[i], tc_utf8_cp(cs[i]));
+        i = i + 1;
+    }
+    return table;
+}
+
+fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<Tokenizer, Text> {
+    let rank = tc_load_rank_map(mm, kv_count)?;
+    let vocab = tc_load_vocab(mm, offsets)?;
+    let b2u = tc_b2u();
+    let candidates: List<Text> = [
+        "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+        "<|image_pad|>", "<|video_pad|>",
+        "<tool_call>", "</tool_call>",
+        "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+        "<|repo_name|>", "<|file_sep|>"
+    ];
+    let sn: List<Text> = [];
+    let si: List<Integer> = [];
+    let k = 0;
+    while k < std::list::len(candidates) {
+        match std::map::get(vocab, candidates[k]) {
+            case Ok(v): {
+                std::list::push(sn, candidates[k]);
+                std::list::push(si, std::math::to_int(v));
+            }
+            case Error(_): { }
+        }
+        k = k + 1;
+    }
+    return Ok(record Tokenizer {
+        rank: rank,
+        vocab: vocab,
+        b2u: b2u,
+        special_names: sn,
+        special_ids: si
+    });
+}
+
+fn tc_is_letter(b: Integer) -> Boolean {
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    if b >= 128 {
+        return true;
+    }
+    return false;
+}
+
+fn tc_is_digit(b: Integer) -> Boolean {
+    return b >= 48 && b <= 57;
+}
+
+fn tc_is_ws(b: Integer) -> Boolean {
+    return b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12;
+}
+
+fn tc_is_nl(b: Integer) -> Boolean {
+    return b == 10 || b == 13;
+}
+
+fn tc_lower_ascii(b: Integer) -> Integer {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+fn tc_append_chunk(tok: Tokenizer, bytes: List<Integer>, start: Integer, stop_idx: Integer, out: List<Integer>) -> Result<Boolean, Text> {
+    let parts: List<Text> = [];
+    let k = start;
+    while k < stop_idx {
+        std::list::push(parts, tok.b2u[bytes[k]]);
+        k = k + 1;
+    }
+    let merging = true;
+    while merging && std::list::len(parts) > 1 {
+        let np = std::list::len(parts);
+        let best = -1.0;
+        let best_i = -1;
+        let j = 0;
+        while j + 1 < np {
+            let key = parts[j] + " " + parts[j + 1];
+            let r = -1.0;
+            match std::map::get(tok.rank, key) {
+                case Ok(v): { r = v; }
+                case Error(_): { r = -1.0; }
+            }
+            if r >= 0.0 && (best_i < 0 || r < best) {
+                best = r;
+                best_i = j;
+            }
+            j = j + 1;
+        }
+        if best_i < 0 {
+            merging = false;
+        } else {
+            let merged = parts[best_i] + parts[best_i + 1];
+            let next: List<Text> = [];
+            let q = 0;
+            while q < np {
+                if q == best_i {
+                    std::list::push(next, merged);
+                    q = q + 2;
+                } else {
+                    std::list::push(next, parts[q]);
+                    q = q + 1;
+                }
+            }
+            parts = next;
+        }
+    }
+    let q2 = 0;
+    while q2 < std::list::len(parts) {
+        match std::map::get(tok.vocab, parts[q2]) {
+            case Ok(v): { std::list::push(out, std::math::to_int(v)); }
+            case Error(_): { return Error("tokenizer: piece not in vocabulary"); }
+        }
+        q2 = q2 + 1;
+    }
+    return Ok(true);
+}
+
+fn tc_encode_plain(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    let bytes: List<Integer> = [];
+    if std::text::length(text) > 0 {
+        match std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(text)) {
+            case Ok(bs): { bytes = bs; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+    }
+    let out: List<Integer> = [];
+    let n = std::list::len(bytes);
+    let i = 0;
+    while i < n {
+        let b = bytes[i];
+        // 1. Contractions: 's 't 're 've 'm 'll 'd
+        let clen = 0;
+        if b == 39 && i + 1 < n {
+            let c1 = tc_lower_ascii(bytes[i + 1]);
+            if i + 2 < n {
+                let c2 = tc_lower_ascii(bytes[i + 2]);
+                if (c1 == 114 && c2 == 101) || (c1 == 118 && c2 == 101) || (c1 == 108 && c2 == 108) {
+                    clen = 3;
+                }
+            }
+            if clen == 0 {
+                if c1 == 115 || c1 == 116 || c1 == 109 || c1 == 100 {
+                    clen = 2;
+                }
+            }
+        }
+        if clen > 0 {
+            tc_append_chunk(tok, bytes, i, i + clen, out)?;
+            i = i + clen;
+            continue;
+        }
+        // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+        let j2 = i;
+        if !tc_is_nl(b) && !tc_is_letter(b) && !tc_is_digit(b) {
+            if i + 1 < n && tc_is_letter(bytes[i + 1]) {
+                j2 = i + 1;
+            }
+        }
+        if tc_is_letter(bytes[j2]) {
+            let k2 = j2;
+            while k2 < n && tc_is_letter(bytes[k2]) {
+                k2 = k2 + 1;
+            }
+            tc_append_chunk(tok, bytes, i, k2, out)?;
+            i = k2;
+            continue;
+        }
+        // 3. \p{N}
+        if tc_is_digit(b) {
+            tc_append_chunk(tok, bytes, i, i + 1, out)?;
+            i = i + 1;
+            continue;
+        }
+        // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+        let j4 = i;
+        let alt4 = false;
+        if b == 32 && i + 1 < n {
+            let c = bytes[i + 1];
+            if !tc_is_ws(c) && !tc_is_letter(c) && !tc_is_digit(c) {
+                j4 = i + 1;
+                alt4 = true;
+            }
+        } else if !tc_is_ws(b) && !tc_is_letter(b) && !tc_is_digit(b) {
+            alt4 = true;
+        }
+        if alt4 {
+            let k4 = j4;
+            while k4 < n && !tc_is_ws(bytes[k4]) && !tc_is_letter(bytes[k4]) && !tc_is_digit(bytes[k4]) {
+                k4 = k4 + 1;
+            }
+            if k4 > j4 {
+                while k4 < n && tc_is_nl(bytes[k4]) {
+                    k4 = k4 + 1;
+                }
+                tc_append_chunk(tok, bytes, i, k4, out)?;
+                i = k4;
+                continue;
+            }
+        }
+        // 5/6/7. Whitespace runs.
+        if tc_is_ws(b) {
+            let k5 = i;
+            while k5 < n && tc_is_ws(bytes[k5]) {
+                k5 = k5 + 1;
+            }
+            let last_nl = -1;
+            let q = i;
+            while q < k5 {
+                if tc_is_nl(bytes[q]) {
+                    last_nl = q;
+                }
+                q = q + 1;
+            }
+            if last_nl >= 0 {
+                let e = last_nl + 1;
+                while e < k5 && tc_is_nl(bytes[e]) {
+                    e = e + 1;
+                }
+                tc_append_chunk(tok, bytes, i, e, out)?;
+                i = e;
+                continue;
+            }
+            if k5 == n {
+                tc_append_chunk(tok, bytes, i, k5, out)?;
+                i = k5;
+                continue;
+            }
+            if k5 - i >= 2 {
+                tc_append_chunk(tok, bytes, i, k5 - 1, out)?;
+                i = k5 - 1;
+                continue;
+            }
+            tc_append_chunk(tok, bytes, i, k5, out)?;
+            i = k5;
+            continue;
+        }
+        tc_append_chunk(tok, bytes, i, i + 1, out)?;
+        i = i + 1;
+    }
+    return Ok(out);
+}
+
+fn tc_encode(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    let out: List<Integer> = [];
+    let rem = text;
+    while std::text::length(rem) > 0 {
+        let best_pos = -1;
+        let best_idx = -1;
+        let best_name = "";
+        let si = 0;
+        while si < std::list::len(tok.special_names) {
+            let name = tok.special_names[si];
+            match std::text::index_of(rem, name) {
+                case Ok(p): {
+                    if best_pos < 0 || p < best_pos {
+                        best_pos = p;
+                        best_idx = si;
+                        best_name = name;
+                    }
+                }
+                case Error(_): { }
+            }
+            si = si + 1;
+        }
+        if best_pos < 0 {
+            let ids = tc_encode_plain(tok, rem)?;
+            let k = 0;
+            while k < std::list::len(ids) {
+                std::list::push(out, ids[k]);
+                k = k + 1;
+            }
+            rem = "";
+        } else {
+            if best_pos > 0 {
+                let prefix = std::text::slice(rem, 0, best_pos);
+                let ids = tc_encode_plain(tok, prefix)?;
+                let k = 0;
+                while k < std::list::len(ids) {
+                    std::list::push(out, ids[k]);
+                    k = k + 1;
+                }
+            }
+            std::list::push(out, tok.special_ids[best_idx]);
+            let skip = best_pos + std::text::length(best_name);
+            rem = std::text::slice(rem, skip, std::text::length(rem));
+        }
+    }
+    return Ok(out);
+}
+
+fn runner_send_error(client: Text, msg: Text) -> Result<Boolean, Text> with net {
+    let line = "{\"event\":\"error\",\"error\":\"" + runner_json_escape(msg) + "\"}\n";
+    match std::socket::unix_write(client, line) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::socket::unix_close(client) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    return Ok(true);
+}
+
+fn runner_json_escape(s: Text) -> Text {
+    let m = std::map::new();
+    m = std::map::insert_text(m, "v", s);
+    let quoted = std::json::stringify_map(m);
+    let n = std::text::length(quoted);
+    if n < 8 {
+        return "";
+    }
+    return std::text::slice(quoted, 6, n - 2);
+}
+
 fn parse_args() -> Result<ModelArgs, Text> with sys {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let draft_path = "";
@@ -5892,6 +6435,9 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let kv_sinks = 0;
     let kv_window = 0;
     let profile_head = false;
+    let prompt_text = "";
+    let prompt_file = "";
+    let serve_unix = "";
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -5980,6 +6526,24 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
             no_print_prompt = true;
         } else if a == "--profile-head" {
             profile_head = true;
+        } else if a == "--prompt-text" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --prompt-text");
+            }
+            prompt_text = argv[i];
+        } else if a == "--prompt-file" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --prompt-file");
+            }
+            prompt_file = argv[i];
+        } else if a == "--serve-unix" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --serve-unix");
+            }
+            serve_unix = argv[i];
         } else if a == "--device" {
             i = i + 1;
             if i >= n {
@@ -6077,7 +6641,10 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         kv_f16: kv_f16,
         kv_sinks: kv_sinks,
         kv_window: kv_window,
-        profile_head: profile_head
+        profile_head: profile_head,
+        prompt_text: prompt_text,
+        prompt_file: prompt_file,
+        serve_unix: serve_unix
     });
 }
 
@@ -7192,7 +7759,39 @@ fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, s
     return load_model(model_path, "", device, capacity, positions, kv_f16, kv_sinks, kv_window, false);
 }
 
-fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
+fn q35_reset_state(st: Q35State) -> Result<Boolean, Text> with sys, fs {
+    let ssm_bytes = st.n_linear * st.ssm_v_heads * st.ssm_state_size * st.ssm_state_size * 4;
+    if ssm_bytes < 4 {
+        ssm_bytes = 4;
+    }
+    match std::bytes::new(ssm_bytes, 0) {
+        case Ok(zs): {
+            std::gpu::buffer_write_bytes(st.ssm_state, 0, zs, 0, ssm_bytes)?;
+            match std::bytes::free(zs) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        case Error(e): { return Error(e); }
+    }
+    let conv_bytes = st.n_linear * 3 * st.ssm_conv_dim * 4;
+    if conv_bytes < 4 {
+        conv_bytes = 4;
+    }
+    match std::bytes::new(conv_bytes, 0) {
+        case Ok(zc): {
+            std::gpu::buffer_write_bytes(st.conv_state, 0, zc, 0, conv_bytes)?;
+            match std::bytes::free(zc) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        case Error(e): { return Error(e); }
+    }
+    return Ok(true);
+}
+
+fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     let model_path = args.model_path;
     let device = args.device;
     if args.draft_path != "" {
@@ -7210,9 +7809,33 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     if args.kv_sinks > 0 || args.kv_window > 0 {
         return Error("--kv-sinks/--kv-window are not supported for qwen35 models");
     }
+    let serve_mode = args.serve_unix != "";
+    let has_static_text = !serve_mode && (args.prompt_text != "" || args.prompt_file != "");
+    let static_prompt: List<Integer> = [];
+    if has_static_text {
+        let ptext = args.prompt_text;
+        if args.prompt_file != "" {
+            match std::filesystem::read_text(args.prompt_file) {
+                case Ok(v): { ptext = v; }
+                case Error(e): { return Error("prompt file read failed: " + e); }
+            }
+        }
+        if std::text::length(ptext) == 0 {
+            return Error("prompt text is empty");
+        }
+        let pmm = std::bytes::from_mmap(model_path)?;
+        let pg = gguf::parse(pmm)?;
+        let tok_static = tc_build(pmm, pg.metadata_count, pg.token_offsets)?;
+        static_prompt = tc_encode(tok_static, ptext)?;
+        std::bytes::free(pmm)?;
+    }
     let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
     let prompt: List<Integer> = [];
-    if pname_trim == "needle" || pname_trim == "needle-recall" {
+    if serve_mode {
+        // Tokenized per request in the resident loop.
+    } else if has_static_text {
+        prompt = static_prompt;
+    } else if pname_trim == "needle" || pname_trim == "needle-recall" {
         let target = args.prompt_len;
         if target <= 0 {
             target = 3072;
@@ -7235,16 +7858,23 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     }
     let prompt_len = std::list::len(prompt);
     let max_tokens = args.max_tokens;
-    let need_positions = prompt_len + max_tokens + 8;
-    if args.ctx > 0 && args.ctx < need_positions {
-        return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
-    }
     let positions = 32;
-    if args.ctx > 0 {
+    if serve_mode {
+        if args.ctx < 16 {
+            return Error("--serve-unix requires --ctx >= 16");
+        }
         positions = args.ctx;
     } else {
-        while positions < need_positions {
-            positions = positions + 16;
+        let need_positions = prompt_len + max_tokens + 8;
+        if args.ctx > 0 && args.ctx < need_positions {
+            return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
+        }
+        if args.ctx > 0 {
+            positions = args.ctx;
+        } else {
+            while positions < need_positions {
+                positions = positions + 16;
+            }
         }
     }
     let capacity = positions;
@@ -7266,12 +7896,18 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let st = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
-    let batched_prefill = prompt_len > 16;
+    let batched_prefill = serve_mode || prompt_len > 16;
     let prefill_chunk = 16;
-    let prefill_total = prompt_len - 1;
-    let prefill_rem = prefill_total % prefill_chunk;
     let q35b = create_q35_batch(st, spv_dir, prefill_chunk)?;
-    if batched_prefill {
+    if serve_mode {
+        let ps = 1;
+        while ps <= prefill_chunk {
+            q35_prewarm_batch_prefill(st, q35b, ps)?;
+            ps = ps + 1;
+        }
+    } else if batched_prefill {
+        let prefill_total = prompt_len - 1;
+        let prefill_rem = prefill_total % prefill_chunk;
         q35_prewarm_batch_prefill(st, q35b, prefill_chunk)?;
         if prefill_rem > 0 {
             q35_prewarm_batch_prefill(st, q35b, prefill_rem)?;
@@ -7280,7 +7916,6 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
-    print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
     let kv_dtype_name = "f32";
     if st.kv_f16 != 0 {
         kv_dtype_name = "f16";
@@ -7301,101 +7936,333 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("qwen35_deltanet_layers: ", std::text::from_int(st.n_linear)));
     print(std::text::concat("qwen35_full_attn_layers: ", std::text::from_int(st.n_full)));
 
-    let print_prompt = !args.no_print_prompt && prompt_len <= 64;
-    if print_prompt {
-        let prompt_text = "";
-        let pi = 0;
-        while pi < prompt_len {
-            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
-            prompt_text = std::text::concat(prompt_text, piece);
-            pi = pi + 1;
-        }
-        print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
-        print("prompt_text:");
-        print(prompt_text);
+    let empty_ts: List<Text> = [];
+    let empty_is: List<Integer> = [];
+    let tok_ctx_q = record Tokenizer {
+        rank: "",
+        vocab: "",
+        b2u: empty_ts,
+        special_names: empty_ts,
+        special_ids: empty_is
+    };
+    let tok_ctx = tok_ctx_q;
+    if serve_mode {
+        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets)?;
     }
-
-    let t_prefill_start = std::datetime::monotonic_ns();
-    let first_index = -1;
-    if batched_prefill {
-        let off = 0;
-        while off + prefill_chunk <= prefill_total {
-            q35_run_batch_prefill(st, q35b, prompt, off, prefill_chunk, off)?;
-            off = off + prefill_chunk;
+    let load_ms_total = std::math::round(std::math::to_real(t_load_end - t_start) / 1000000.0) / 1000.0;
+    let listener = "";
+    let sleeper = "";
+    if serve_mode {
+        match std::process::trap_signal(2) {
+            case Ok(_): { }
+            case Error(_): { }
         }
-        let rem = prefill_total - off;
-        if rem > 0 {
-            q35_run_batch_prefill(st, q35b, prompt, off, rem, off)?;
+        match std::process::trap_signal(15) {
+            case Ok(_): { }
+            case Error(_): { }
         }
-        let last_pos = prompt_len - 1;
-        first_index = q35_run_token(st, fwd_cmd, prompt[last_pos], last_pos, true)?;
-    } else {
-        let ppos = 0;
-        while ppos < prompt_len {
-            let want = ppos == prompt_len - 1;
-            let produced = q35_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
-            if want {
-                first_index = produced;
+        listener = std::socket::unix_listen(args.serve_unix)?;
+        sleeper = std::eventloop::create()?;
+        print("hl-runner serving on unix:" + args.serve_unix);
+    }
+    let default_max_tokens = args.max_tokens;
+    let requests_active = true;
+    let first_request = true;
+    while requests_active {
+        let req_prompt: List<Integer> = [];
+        let req_max_tokens = default_max_tokens;
+        let client_id = "";
+        if serve_mode {
+            let stop = false;
+            match std::process::check_signal(2) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
             }
-            ppos = ppos + 1;
-        }
-    }
-    print("cmd_replay_ok: true");
-    let t_prefill_end = std::datetime::monotonic_ns();
-
-    let generated: List<Integer> = [];
-    let gen_text = "";
-    let pos = prompt_len;
-    let step = 0;
-    let running = true;
-    let current_index = first_index;
-    while step < max_tokens && running {
-        let tok = current_index;
-        let is_stop = false;
-        if tok == st.eos_token_id || tok == 151645 || tok == 248044 {
-            is_stop = true;
-        }
-        if is_stop {
-            running = false;
+            match std::process::check_signal(15) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
+            }
+            if stop {
+                requests_active = false;
+                continue;
+            }
+            let accepted = false;
+            while !accepted && requests_active {
+                match std::socket::unix_accept(listener) {
+                    case Ok(c): {
+                        client_id = c;
+                        accepted = true;
+                    }
+                    case Error(e): {
+                        if e == "no client came" {
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(2) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(15) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                        } else {
+                            return Error(e);
+                        }
+                    }
+                }
+            }
+            if !requests_active {
+                continue;
+            }
+            let buf = "";
+            let req_line = "";
+            let got_line = false;
+            let read_loops = 0;
+            let deadline_ns = std::datetime::monotonic_ns() + 300000000000;
+            while !got_line && read_loops < 100000000 {
+                match std::socket::unix_read(client_id, 65536) {
+                    case Ok(chunk): {
+                        buf = buf + chunk;
+                        match std::text::index_of(buf, "\n") {
+                            case Ok(idx): {
+                                req_line = std::text::slice(buf, 0, idx);
+                                got_line = true;
+                            }
+                            case Error(_): { }
+                        }
+                    }
+                    case Error(e): {
+                        if e == "the stream carries no byte" {
+                            if std::datetime::monotonic_ns() > deadline_ns {
+                                read_loops = 100000000;
+                            }
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                        } else {
+                            read_loops = 100000000;
+                        }
+                    }
+                }
+                read_loops = read_loops + 1;
+            }
+            if !got_line {
+                match std::socket::unix_close(client_id) {
+                    case Ok(_): { }
+                    case Error(_): { }
+                }
+                continue;
+            }
+            if !std::json::is_valid(req_line) {
+                runner_send_error(client_id, "request is not valid JSON")?;
+                continue;
+            }
+            let ptext = "";
+            match std::json::get(req_line, "prompt") {
+                case Ok(v): { ptext = v; }
+                case Error(_): {
+                    runner_send_error(client_id, "prompt is required")?;
+                    continue;
+                }
+            }
+            match std::json::get_number(req_line, "max_tokens") {
+                case Ok(v): {
+                    if v < 1.0 || v > 4096.0 || v != std::math::floor(v) {
+                        runner_send_error(client_id, "max_tokens must be an integer in 1..=4096")?;
+                        continue;
+                    }
+                    req_max_tokens = std::math::to_int(v);
+                }
+                case Error(_): { }
+            }
+            if std::text::length(ptext) == 0 {
+                runner_send_error(client_id, "prompt must not be empty")?;
+                continue;
+            }
+            match tc_encode(tok_ctx, ptext) {
+                case Ok(ids): { req_prompt = ids; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
+            }
+            prompt = req_prompt;
+            prompt_len = std::list::len(prompt);
+            max_tokens = req_max_tokens;
+            if prompt_len < 1 || max_tokens < 1 || prompt_len + max_tokens + 8 > capacity {
+                runner_send_error(client_id, "prompt + max_tokens exceeds the resident context")?;
+                continue;
+            }
         } else {
-            std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
-            gen_text = std::text::concat(gen_text, piece);
-            step = step + 1;
-            if step < max_tokens {
-                let next_index = q35_run_token(st, fwd_cmd, tok, pos, true)?;
-                current_index = next_index;
-                pos = pos + 1;
+            max_tokens = default_max_tokens;
+        }
+        print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+        let print_prompt = !args.no_print_prompt && prompt_len <= 64;
+        if print_prompt {
+            let prompt_text = "";
+            let pi = 0;
+            while pi < prompt_len {
+                let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
+                prompt_text = std::text::concat(prompt_text, piece);
+                pi = pi + 1;
+            }
+            print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+            print("prompt_text:");
+            print(prompt_text);
+        }
+
+        let batched_prefill = prompt_len > 16;
+        let prefill_total = prompt_len - 1;
+        if serve_mode {
+            q35_reset_state(st)?;
+        }
+        let t_prefill_start = std::datetime::monotonic_ns();
+        let first_index = -1;
+        if batched_prefill {
+            let off = 0;
+            while off + prefill_chunk <= prefill_total {
+                q35_run_batch_prefill(st, q35b, prompt, off, prefill_chunk, off)?;
+                off = off + prefill_chunk;
+            }
+            let rem = prefill_total - off;
+            if rem > 0 {
+                q35_run_batch_prefill(st, q35b, prompt, off, rem, off)?;
+            }
+            let last_pos = prompt_len - 1;
+            first_index = q35_run_token(st, fwd_cmd, prompt[last_pos], last_pos, true)?;
+        } else {
+            let ppos = 0;
+            while ppos < prompt_len {
+                let want = ppos == prompt_len - 1;
+                let produced = q35_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+                if want {
+                    first_index = produced;
+                }
+                ppos = ppos + 1;
             }
         }
-    }
-    let t_decode_end = std::datetime::monotonic_ns();
+        print("cmd_replay_ok: true");
+        let t_prefill_end = std::datetime::monotonic_ns();
 
-    let load_s = std::math::to_real(t_load_end - t_start) / 1000000000.0;
-    let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
-    let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
-    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
-    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
-    let prefill_tok_s = 0.0;
-    if prefill_s > 0.0 {
-        prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
-    }
-    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
-    let gen_count = std::list::len(generated);
-    let tok_per_s = 0.0;
-    if decode_s > 0.0 {
-        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
-    }
+        let generated: List<Integer> = [];
+        let gen_text = "";
+        let pieces: List<Text> = [];
+        let pos = prompt_len;
+        let step = 0;
+        let running = true;
+        let current_index = first_index;
+        while step < max_tokens && running {
+            let tok = current_index;
+            let is_stop = false;
+            if tok == st.eos_token_id || tok == 151645 || tok == 248044 {
+                is_stop = true;
+            }
+            if is_stop {
+                running = false;
+            } else {
+                std::list::push(generated, tok);
+                let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
+                gen_text = std::text::concat(gen_text, piece);
+                std::list::push(pieces, piece);
+                step = step + 1;
+                if step < max_tokens {
+                    let next_index = q35_run_token(st, fwd_cmd, tok, pos, true)?;
+                    current_index = next_index;
+                    pos = pos + 1;
+                }
+            }
+        }
+        let t_decode_end = std::datetime::monotonic_ns();
 
-    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
-    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
-    print("generated_text:");
-    print(gen_text);
-    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
-    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
-    print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
-    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
-    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+        let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
+        let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
+        let load_ms = load_ms_total;
+        if serve_mode && !first_request {
+            load_ms = 0.0;
+        }
+        let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+        let prefill_tok_s = 0.0;
+        if prefill_s > 0.0 {
+            prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
+        }
+        let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
+        let gen_count = std::list::len(generated);
+        let tok_per_s = 0.0;
+        if decode_s > 0.0 {
+            tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
+        }
+
+        print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
+        print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
+        print("generated_text:");
+        print(gen_text);
+        print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
+        print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+        print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
+        print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
+        print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+
+        if serve_mode {
+            let ev_i = 0;
+            while ev_i < std::list::len(pieces) {
+                let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(pieces[ev_i]) + "\"}\n";
+                match std::socket::unix_write(client_id, line) {
+                    case Ok(_): { }
+                    case Error(_): { }
+                }
+                ev_i = ev_i + 1;
+            }
+            let req_load_ms = 0.0;
+            if first_request {
+                req_load_ms = load_ms_total;
+            }
+            let finish = "stop";
+            if gen_count >= max_tokens {
+                finish = "length";
+            }
+            let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)
+                + "\",\"prompt_tokens\":" + std::text::from_int(prompt_len)
+                + ",\"completion_tokens\":" + std::text::from_int(gen_count)
+                + ",\"load_ms\":" + std::text::from_real(req_load_ms)
+                + ",\"prefill_ms\":" + std::text::from_real(prefill_ms)
+                + ",\"prefill_tok_per_s\":" + std::text::from_real(prefill_tok_s)
+                + ",\"decode_ms\":" + std::text::from_real(decode_ms)
+                + ",\"tok_per_s\":" + std::text::from_real(tok_per_s)
+                + ",\"finish\":\"" + finish + "\"}\n";
+            match std::socket::unix_write(client_id, done_line) {
+                case Ok(_): { }
+                case Error(e): { print("hl-runner write error: " + e); }
+            }
+            match std::socket::unix_close(client_id) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+            first_request = false;
+            continue;
+        }
+        break;
+    }
+    if serve_mode {
+        if listener != "" {
+            match std::socket::unix_close(listener) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        if sleeper != "" {
+            match std::eventloop::close(sleeper) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        match std::filesystem::remove_file(args.serve_unix) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+    }
 
     q35_free_batch(q35b)?;
     std::gpu::cmd_free(fwd_cmd)?;
@@ -7403,7 +8270,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     return Ok("done");
 }
 
-fn run() -> Result<Text, Text> with sys, fs, time {
+fn run() -> Result<Text, Text> with sys, fs, time, net {
     let args = parse_args()?;
     let model_path = args.model_path;
     let draft_path = args.draft_path;
@@ -7431,10 +8298,31 @@ fn run() -> Result<Text, Text> with sys, fs, time {
     let n_layer_total = probe_g.n_layer;
     let probe_kv_dim = probe_g.kv_dim;
     let ss = split_stats(probe_g);
+    let serve_mode = args.serve_unix != "";
+    let has_static_text = !serve_mode && (args.prompt_text != "" || args.prompt_file != "");
+    let static_prompt: List<Integer> = [];
+    if has_static_text {
+        let ptext = args.prompt_text;
+        if args.prompt_file != "" {
+            match std::filesystem::read_text(args.prompt_file) {
+                case Ok(v): { ptext = v; }
+                case Error(e): { return Error("prompt file read failed: " + e); }
+            }
+        }
+        if std::text::length(ptext) == 0 {
+            return Error("prompt text is empty");
+        }
+        let tok_static = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets)?;
+        static_prompt = tc_encode(tok_static, ptext)?;
+    }
     std::bytes::free(probe_mm)?;
     let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
     let prompt: List<Integer> = [];
-    if pname_trim == "needle" || pname_trim == "needle-recall" {
+    if serve_mode {
+        // Tokenized per request in the resident loop.
+    } else if has_static_text {
+        prompt = static_prompt;
+    } else if pname_trim == "needle" || pname_trim == "needle-recall" {
         let target = args.prompt_len;
         if target <= 0 {
             target = 3072;
@@ -7456,16 +8344,23 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         }
     }
     let prompt_len = std::list::len(prompt);
-    let need_positions = prompt_len + max_tokens + 8;
-    if args.ctx > 0 && args.ctx < need_positions {
-        return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
-    }
     let positions = 32;
-    if args.ctx > 0 {
+    if serve_mode {
+        if args.ctx < 16 {
+            return Error("--serve-unix requires --ctx >= 16");
+        }
         positions = args.ctx;
     } else {
-        while positions < need_positions {
-            positions = positions + 16;
+        let need_positions = prompt_len + max_tokens + 8;
+        if args.ctx > 0 && args.ctx < need_positions {
+            return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
+        }
+        if args.ctx > 0 {
+            positions = args.ctx;
+        } else {
+            while positions < need_positions {
+                positions = positions + 16;
+            }
         }
     }
     let capacity = positions;
@@ -7548,13 +8443,8 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         split_device = -1;
         split_layer = 0;
     }
-    let batched_prefill = false;
-    if prompt_len > 16 {
-        batched_prefill = true;
-    }
+    let batched_prefill = serve_mode || prompt_len > 16;
     let prefill_chunk = 16;
-    let prefill_total = prompt_len - 1;
-    let prefill_rem = prefill_total % prefill_chunk;
     let spv_dir = spv_dir_path();
 
     print(std::text::concat("main_device: ", std::text::from_int(device)));
@@ -7637,10 +8527,6 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         if batched_prefill {
             let dneed = scan_needs(draft_g);
             draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, dneed.q8, dneed.q4, dneed.q6, true)?;
-            prewarm_prefill(draft_state, draft_batch, prefill_chunk)?;
-            if prefill_rem > 0 {
-                prewarm_prefill(draft_state, draft_batch, prefill_rem)?;
-            }
         }
     }
     let main_bmax = 0;
@@ -7659,29 +8545,28 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         }
         if batched_prefill {
             if is_moe != 0 {
-                prewarm_moe_prefill(st, batch, prefill_chunk)?;
-                if prefill_rem > 0 {
-                    prewarm_moe_prefill(st, batch, prefill_rem)?;
-                }
                 let need1 = scan_needs(g);
                 moe_batch1 = create_batch(s1.st, spv_dir, prefill_chunk, capacity, need1.q8, need1.q4, need1.q6, false)?;
-                prewarm_moe_prefill(s1.st, moe_batch1, prefill_chunk)?;
-                if prefill_rem > 0 {
-                    prewarm_moe_prefill(s1.st, moe_batch1, prefill_rem)?;
-                }
                 print(std::text::concat("moe_batch_prefill_cmds: ", std::text::from_int(main_bmax)));
-            } else {
-                prewarm_prefill(st, batch, prefill_chunk)?;
-                if prefill_rem > 0 {
-                    prewarm_prefill(st, batch, prefill_rem)?;
+            }
+            let ps = 1;
+            while ps <= prefill_chunk {
+                if is_moe != 0 {
+                    prewarm_moe_prefill(st, batch, ps)?;
+                    prewarm_moe_prefill(s1.st, moe_batch1, ps)?;
+                } else {
+                    prewarm_prefill(st, batch, ps)?;
                 }
+                if has_draft {
+                    prewarm_prefill(draft_state, draft_batch, ps)?;
+                }
+                ps = ps + 1;
             }
         }
     }
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
-    print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
     if is_moe != 0 {
         print(std::text::concat("split_device: ", std::text::from_int(split_device)));
         print(std::text::concat("split_layer: ", std::text::from_int(split_layer)));
@@ -7710,7 +8595,172 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         print(std::text::concat("split_dev0_kv_bytes: ", std::text::from_int(kv0)));
         print(std::text::concat("split_dev1_kv_bytes: ", std::text::from_int(kv1)));
     }
-    let print_prompt = !args.no_print_prompt && prompt_len <= 64;
+    let empty_ts: List<Text> = [];
+    let empty_is: List<Integer> = [];
+    let tok_ctx = record Tokenizer {
+        rank: "",
+        vocab: "",
+        b2u: empty_ts,
+        special_names: empty_ts,
+        special_ids: empty_is
+    };
+    if serve_mode {
+        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets)?;
+    }
+    let load_ms_total = std::math::round(std::math::to_real(t_load_end - t_start) / 1000000.0) / 1000.0;
+    let listener = "";
+    let sleeper = "";
+    if serve_mode {
+        match std::process::trap_signal(2) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+        match std::process::trap_signal(15) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+        listener = std::socket::unix_listen(args.serve_unix)?;
+        sleeper = std::eventloop::create()?;
+        print("hl-runner serving on unix:" + args.serve_unix);
+    }
+    let default_max_tokens = args.max_tokens;
+    let requests_active = true;
+    let first_request = true;
+    while requests_active {
+        let req_prompt: List<Integer> = [];
+        let req_max_tokens = default_max_tokens;
+        let client_id = "";
+        let single_shot = false;
+        if serve_mode {
+            let stop = false;
+            match std::process::check_signal(2) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
+            }
+            match std::process::check_signal(15) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
+            }
+            if stop {
+                requests_active = false;
+                continue;
+            }
+            let accepted = false;
+            while !accepted && requests_active {
+                match std::socket::unix_accept(listener) {
+                    case Ok(c): {
+                        client_id = c;
+                        accepted = true;
+                    }
+                    case Error(e): {
+                        if e == "no client came" {
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(2) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(15) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                        } else {
+                            return Error(e);
+                        }
+                    }
+                }
+            }
+            if !requests_active {
+                continue;
+            }
+            let buf = "";
+            let req_line = "";
+            let got_line = false;
+            let read_loops = 0;
+            let deadline_ns = std::datetime::monotonic_ns() + 300000000000;
+            while !got_line && read_loops < 100000000 {
+                match std::socket::unix_read(client_id, 65536) {
+                    case Ok(chunk): {
+                        buf = buf + chunk;
+                        match std::text::index_of(buf, "\n") {
+                            case Ok(idx): {
+                                req_line = std::text::slice(buf, 0, idx);
+                                got_line = true;
+                            }
+                            case Error(_): { }
+                        }
+                    }
+                    case Error(e): {
+                        if e == "the stream carries no byte" {
+                            if std::datetime::monotonic_ns() > deadline_ns {
+                                read_loops = 100000000;
+                            }
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                        } else {
+                            read_loops = 100000000;
+                        }
+                    }
+                }
+                read_loops = read_loops + 1;
+            }
+            if !got_line {
+                match std::socket::unix_close(client_id) {
+                    case Ok(_): { }
+                    case Error(_): { }
+                }
+                continue;
+            }
+            if !std::json::is_valid(req_line) {
+                runner_send_error(client_id, "request is not valid JSON")?;
+                continue;
+            }
+            let ptext = "";
+            match std::json::get(req_line, "prompt") {
+                case Ok(v): { ptext = v; }
+                case Error(_): {
+                    runner_send_error(client_id, "prompt is required")?;
+                    continue;
+                }
+            }
+            match std::json::get_number(req_line, "max_tokens") {
+                case Ok(v): {
+                    if v < 1.0 || v > 4096.0 || v != std::math::floor(v) {
+                        runner_send_error(client_id, "max_tokens must be an integer in 1..=4096")?;
+                        continue;
+                    }
+                    req_max_tokens = std::math::to_int(v);
+                }
+                case Error(_): { }
+            }
+            if std::text::length(ptext) == 0 {
+                runner_send_error(client_id, "prompt must not be empty")?;
+                continue;
+            }
+            match tc_encode(tok_ctx, ptext) {
+                case Ok(ids): { req_prompt = ids; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
+            }
+            prompt = req_prompt;
+            prompt_len = std::list::len(prompt);
+            max_tokens = req_max_tokens;
+            if prompt_len < 1 || max_tokens < 1 || prompt_len + max_tokens + 8 > capacity {
+                runner_send_error(client_id, "prompt + max_tokens exceeds the resident context")?;
+                continue;
+            }
+        } else {
+            single_shot = true;
+            max_tokens = default_max_tokens;
+        }
+        print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+        let print_prompt = !args.no_print_prompt && prompt_len <= 64;
     if print_prompt {
         let prompt_text = "";
         let pi = 0;
@@ -7777,6 +8827,7 @@ fn run() -> Result<Text, Text> with sys, fs, time {
 
     let generated: List<Integer> = [];
     let gen_text = "";
+    let pieces: List<Text> = [];
     let drafted_total = 0;
     let accepted_total = 0;
     let bursts = 0;
@@ -7803,6 +8854,7 @@ fn run() -> Result<Text, Text> with sys, fs, time {
                 std::list::push(generated, tok);
                 let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
                 gen_text = std::text::concat(gen_text, piece);
+                std::list::push(pieces, piece);
                 step = step + 1;
                 if step < max_tokens {
                     let next_index = -1;
@@ -7989,6 +9041,7 @@ fn run() -> Result<Text, Text> with sys, fs, time {
                     std::list::push(all_tokens, tok);
                     let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
                     gen_text = std::text::concat(gen_text, piece);
+                    std::list::push(pieces, piece);
                 }
                 ei = ei + 1;
             }
@@ -8000,6 +9053,7 @@ fn run() -> Result<Text, Text> with sys, fs, time {
                     std::list::push(all_tokens, next_token);
                     let piece = gguf::token_text_decoded(st.mm, g.token_offsets, next_token)?;
                     gen_text = std::text::concat(gen_text, piece);
+                    std::list::push(pieces, piece);
                 }
             }
             main_fed_now = old_len + accepted;
@@ -8047,10 +9101,12 @@ fn run() -> Result<Text, Text> with sys, fs, time {
     }
     let t_decode_end = std::datetime::monotonic_ns();
 
-    let load_s = std::math::to_real(t_load_end - t_start) / 1000000000.0;
     let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
     let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
-    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
+    let load_ms = load_ms_total;
+    if serve_mode && !first_request {
+        load_ms = 0.0;
+    }
     let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
     let prefill_tok_s = 0.0;
     if prefill_s > 0.0 {
@@ -8133,6 +9189,65 @@ fn run() -> Result<Text, Text> with sys, fs, time {
         print(std::text::concat("spec_overlap_ms: ", std::text::from_real(overlap_ms)));
     }
 
+        if serve_mode {
+            let ev_i = 0;
+            while ev_i < std::list::len(pieces) {
+                let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(pieces[ev_i]) + "\"}\n";
+                match std::socket::unix_write(client_id, line) {
+                    case Ok(_): { }
+                    case Error(_): { }
+                }
+                ev_i = ev_i + 1;
+            }
+            let req_load_ms = 0.0;
+            if first_request {
+                req_load_ms = load_ms_total;
+            }
+            let finish = "stop";
+            if gen_count >= max_tokens {
+                finish = "length";
+            }
+            let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)
+                + "\",\"prompt_tokens\":" + std::text::from_int(prompt_len)
+                + ",\"completion_tokens\":" + std::text::from_int(gen_count)
+                + ",\"load_ms\":" + std::text::from_real(req_load_ms)
+                + ",\"prefill_ms\":" + std::text::from_real(prefill_ms)
+                + ",\"prefill_tok_per_s\":" + std::text::from_real(prefill_tok_s)
+                + ",\"decode_ms\":" + std::text::from_real(decode_ms)
+                + ",\"tok_per_s\":" + std::text::from_real(tok_per_s)
+                + ",\"finish\":\"" + finish + "\"}\n";
+            match std::socket::unix_write(client_id, done_line) {
+                case Ok(_): { }
+                case Error(e): { print("hl-runner write error: " + e); }
+            }
+            match std::socket::unix_close(client_id) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+            first_request = false;
+            continue;
+        }
+        break;
+    }
+    if serve_mode {
+        if listener != "" {
+            match std::socket::unix_close(listener) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        if sleeper != "" {
+            match std::eventloop::close(sleeper) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        match std::filesystem::remove_file(args.serve_unix) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+    }
+
     if main_bmax > 0 {
         free_batch(batch)?;
     }
@@ -8158,7 +9273,7 @@ fn run() -> Result<Text, Text> with sys, fs, time {
     return Ok("done");
 }
 
-fn main() with sys, fs, time {
+fn main() with sys, fs, time, net {
     match run() {
         case Ok(_done): { }
         case Error(reason): {

@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-1.34%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-1.20%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, and **`f16` KV + *StreamingLLM* (`O(1)` VRAM)** — all compiled to a **single 1,408,768 B (`1.34 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, and **`f16` KV + *StreamingLLM* (`O(1)` VRAM)** — all compiled to a **single 1,254,816 B (`1.20 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`1,408,768 B` (`1.34 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`1,254,816 B` (`1.20 MiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | `1,627,672 B` (`1.55 MiB`) |
@@ -75,7 +75,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~1.34 MiB)
+# Compile native binary (~1.20 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -113,7 +113,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `78 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `71 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

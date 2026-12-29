@@ -20,7 +20,9 @@ struct ServerConfig {
     device: Integer,
     draft_path: Text,
     draft_k: Integer,
-    draft_device: Integer
+    draft_device: Integer,
+    split_device: Integer,
+    split_layer: Integer
 }
 
 struct GenOptions {
@@ -148,6 +150,10 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let draft_path = "";
     let draft_k = 4;
     let draft_device = -1;
+    let split_device = -1;
+    let split_layer = -1;
+    let split_device_set = false;
+    let split_layer_set = false;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -220,6 +226,20 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { draft_device = v; }
                 case Error(e): { return Error("bad --draft-device: " + e); }
             }
+        } else if a == "--split-device" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --split-device"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { split_device = v; split_device_set = true; }
+                case Error(e): { return Error("bad --split-device: " + e); }
+            }
+        } else if a == "--split-layer" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --split-layer"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { split_layer = v; split_layer_set = true; }
+                case Error(e): { return Error("bad --split-layer: " + e); }
+            }
         } else {
             return Error("unknown argument: " + a);
         }
@@ -249,6 +269,27 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     if draft_device < 0 {
         draft_device = device;
     }
+    if split_device_set && split_device < 0 {
+        return Error("--split-device must be >= 0");
+    }
+    if split_device < -1 {
+        return Error("--split-device must be >= 0");
+    }
+    if split_layer_set && split_layer < 1 {
+        return Error("--split-layer must be >= 1");
+    }
+    if split_layer_set && !split_device_set {
+        return Error("--split-layer requires --split-device");
+    }
+    if split_layer >= 1 && split_device < 0 {
+        return Error("--split-layer requires --split-device");
+    }
+    if split_device >= 0 && split_device == device {
+        return Error("--split-device must differ from --device");
+    }
+    if split_device >= 0 && draft_path != "" {
+        return Error("--split-device cannot be combined with --draft (current runner does not support qwen3moe split with draft)");
+    }
     if draft_path != "" && !std::filesystem::exists(draft_path) {
         return Error("draft model file not found: " + draft_path);
     }
@@ -275,7 +316,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         device: device,
         draft_path: draft_path,
         draft_k: draft_k,
-        draft_device: draft_device
+        draft_device: draft_device,
+        split_device: split_device,
+        split_layer: split_layer
     });
 }
 
@@ -638,6 +681,14 @@ fn runner_start(cfg: ServerConfig) -> Result<RunnerSession, Text> with sys, fs, 
         "--device",
         std::text::from_int(cfg.device)
     ];
+    if cfg.split_device >= 0 {
+        std::list::push(args, "--split-device");
+        std::list::push(args, std::text::from_int(cfg.split_device));
+        if cfg.split_layer >= 1 {
+            std::list::push(args, "--split-layer");
+            std::list::push(args, std::text::from_int(cfg.split_layer));
+        }
+    }
     if cfg.draft_path != "" {
         std::list::push(args, "--draft");
         std::list::push(args, cfg.draft_path);
@@ -1130,7 +1181,34 @@ fn chat_ui_html() -> Text {
         + ".avatar svg{width:18px;height:18px}\n"
         + ".msg{max-width:100%;min-width:0;word-wrap:break-word;overflow-wrap:anywhere}\n"
         + ".row.user .msg{background:var(--surface2);border:1px solid var(--border);border-radius:18px;padding:10px 16px;max-width:78%;white-space:pre-wrap}\n"
-        + ".row.assistant .msg{flex:1;padding:2px 0;white-space:pre-wrap;line-height:1.65}\n"
+        + ".row.assistant .msg{flex:1;padding:2px 0;line-height:1.65;min-width:0}\n"
+        + ".msg p{margin:0 0 10px}.msg p:last-child{margin-bottom:0}\n"
+        + ".msg h1,.msg h2,.msg h3{margin:14px 0 8px;line-height:1.3;color:var(--text)}\n"
+        + ".msg h1{font-size:20px}.msg h2{font-size:17px}.msg h3{font-size:15px}\n"
+        + ".msg ul,.msg ol{margin:0 0 10px;padding-left:22px}.msg li{margin:2px 0}\n"
+        + ".msg blockquote{margin:0 0 10px;padding:6px 12px;border-left:3px solid var(--gold);background:rgba(255,183,3,.06);border-radius:0 8px 8px 0;color:var(--muted)}\n"
+        + ".msg code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.9em;background:rgba(255,255,255,.07);border:1px solid var(--border);border-radius:5px;padding:1px 5px;color:#ffd166}\n"
+        + ".msg pre code{background:none;border:0;padding:0;color:inherit}\n"
+        + ".think{margin:0 0 12px;border:1px solid var(--border);border-radius:12px;background:linear-gradient(180deg,rgba(255,183,3,.05),rgba(17,21,32,.6));overflow:hidden}\n"
+        + ".think summary{cursor:pointer;list-style:none;padding:8px 12px;font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:8px;user-select:none}\n"
+        + ".think summary::-webkit-details-marker{display:none}\n"
+        + ".think summary:hover{color:var(--gold)}\n"
+        + ".think .think-ic{display:inline-block;transition:transform .15s;color:var(--gold)}\n"
+        + ".think[open] .think-ic{transform:rotate(90deg)}\n"
+        + ".think-body{padding:4px 12px 10px;border-top:1px solid var(--border);color:var(--muted);font-size:13px;line-height:1.55;white-space:pre-wrap;max-height:280px;overflow-y:auto}\n"
+        + ".think-open{border-color:rgba(245,158,11,.4)}.think-open summary{color:var(--warn)}\n"
+        + ".codeblock{margin:10px 0;border:1px solid var(--border);border-radius:12px;overflow:hidden;background:#0b0e14;max-width:100%}\n"
+        + ".cb-head{display:flex;align-items:center;gap:8px;padding:6px 10px;background:#111520;border-bottom:1px solid var(--border);font-size:11.5px}\n"
+        + ".cb-lang{color:var(--cyan);font-weight:600;letter-spacing:.03em;text-transform:lowercase}\n"
+        + ".cb-actions{margin-left:auto;display:flex;gap:6px}\n"
+        + ".cb-btn{background:var(--surface2);color:var(--muted);border:1px solid var(--border);border-radius:7px;padding:3px 8px;font:inherit;font-size:11px;cursor:pointer;transition:.15s}\n"
+        + ".cb-btn:hover{color:var(--text);border-color:rgba(255,183,3,.45)}\n"
+        + ".cb-pre{margin:0;padding:12px;overflow-x:auto;background:#0b0e14}\n"
+        + ".cb-pre code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;background:none;border:0;padding:0;color:#f3efe6;white-space:pre}\n"
+        + ".tok-k{color:#FFB703}.tok-t{color:#00F5D4}.tok-a{color:#9ccfd8}.tok-s{color:#7ee787}.tok-c{color:#6e7b8f;font-style:italic}.tok-n{color:#d2a8ff}\n"
+        + ".fast{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;user-select:none;white-space:nowrap;padding:4px 8px;border:1px solid var(--border);border-radius:10px;background:var(--bg)}\n"
+        + ".fast input{accent-color:var(--gold);margin:0;width:13px;height:13px}\n"
+        + ".fast.on{color:var(--gold);border-color:rgba(255,183,3,.45)}\n"
         + ".actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;align-items:center}\n"
         + ".actions button{background:var(--surface);color:var(--muted);border:1px solid var(--border);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer;transition:.15s}\n"
         + ".actions button:hover{color:var(--text);border-color:rgba(255,183,3,.45)}\n"
@@ -1198,7 +1276,7 @@ fn chat_ui_html() -> Text {
         + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g>"
         + "<circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h2>Ask Helios Infernus</h2><p>Zero C, zero CUDA, zero Python. Local Vulkan inference running in pure Helios.</p></div></div></main>\n"
         + "<footer><div class='composer'><textarea id='prompt' rows='1' placeholder='Message Helios Infernus… (Enter to send, Shift+Enter for newline)'></textarea>"
-        + "<div class='ctl'><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
+        + "<div class='ctl'><label class='fast' title='Append /no_think to skip verbose chain-of-thought'><input id='fastnog' type='checkbox'>Fast (no think)</label><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
         + "</div></div>\n"
         + "<script>\n"
         + "const LS_KEY='helios.chat.threads.v1';\n"
@@ -1211,6 +1289,7 @@ fn chat_ui_html() -> Text {
         + "const toggleBtn=document.getElementById('sidebarToggle');\n"
         + "const threadsEl=document.getElementById('threads');\n"
         + "const maxtok=document.getElementById('maxtok');\n"
+        + "const fastEl=document.getElementById('fastnog');\n"
         + "const bTtft=document.getElementById('badge-ttft');\n"
         + "const bTps=document.getElementById('badge-tps');\n"
         + "const bTok=document.getElementById('badge-tok');\n"
@@ -1227,7 +1306,138 @@ fn chat_ui_html() -> Text {
         + "function fixUtf8(s){if(!/[ÃÂâ]/.test(s))return s;try{const bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>255)return s;bytes[i]=c;}return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch(e){return s;}}\n"
         + "function autoSize(){promptEl.style.height='auto';promptEl.style.height=Math.min(promptEl.scrollHeight,200)+'px';}\n"
         + "function titleFrom(txt){const s=txt.replace(/\\s+/g,' ').trim();return s.length>42?s.slice(0,42)+'…':s;}\n"
-        + "function addMsg(role,text){const em=document.getElementById('empty');if(em)em.remove();const row=document.createElement('div');row.className='row '+role;if(role==='assistant'){const av=document.createElement('div');av.className='avatar';av.innerHTML=sunSvg;row.appendChild(av);}const msg=document.createElement('div');msg.className='msg';const body=document.createElement('div');body.textContent=text;msg.appendChild(body);row.appendChild(msg);chat.appendChild(row);scroller.scrollTop=scroller.scrollHeight;return {body,msg};}\n"
+        + "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\\x22/g,'&quot;').replace(/\\x27/g,'&#39;');}\n"
+        + "function langNorm(l){const s=String(l||'').trim().toLowerCase();if(s==='js'||s==='javascript'||s==='ts'||s==='typescript'||s==='jsx'||s==='tsx')return 'js';if(s==='py'||s==='python')return 'python';if(s==='rs'||s==='rust')return 'rust';if(s==='sh'||s==='bash'||s==='shell'||s==='zsh')return 'bash';if(s==='htm'||s==='html'||s==='xml'||s==='svg')return 'html';if(s==='css'||s==='scss')return 'css';if(s==='json'||s==='jsonc')return 'json';return s;}\n"
+        + "function rulesFor(L){\n"
+        + "if(L==='html')return [\n"
+        + "{cls:'tok-c',re:/<!--[\\s\\S]*?(?:-->|$)/y},\n"
+        + "{cls:'tok-k',re:/<!DOCTYPE[^>]*>/iy},\n"
+        + "{cls:'tok-t',re:/<\\/?[A-Za-z][A-Za-z0-9:-]*/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\x22]*\\x22|'[^']*'/y},\n"
+        + "{cls:'tok-a',re:/[A-Za-z_:][A-Za-z0-9_:.-]*(?=\\s*=)/y},\n"
+        + "{cls:'tok-n',re:/&[A-Za-z#0-9]+;/y}\n"
+        + "];\n"
+        + "if(L==='css')return [\n"
+        + "{cls:'tok-c',re:/\\/\\*[\\s\\S]*?(?:\\*\\/|$)/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\x22]*\\x22|'[^']*'/y},\n"
+        + "{cls:'tok-k',re:/@[A-Za-z-]+/y},\n"
+        + "{cls:'tok-n',re:/#[0-9a-fA-F]{3,8}\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z-]+(?=\\s*\\()/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z-]+(?=\\s*:)/y},\n"
+        + "{cls:'tok-a',re:/\\.[A-Za-z_-][\\w-]*|#[A-Za-z_-][\\w-]*/y},\n"
+        + "{cls:'tok-k',re:/:[A-Za-z-]+/y},\n"
+        + "{cls:'tok-n',re:/-?\\d+(?:\\.\\d+)?(?:px|em|rem|%|s|ms|vh|vw|deg|fr|pt|ch|ex)?/y}\n"
+        + "];\n"
+        + "if(L==='js')return [\n"
+        + "{cls:'tok-c',re:/\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$)/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\n\\x22]*\\x22|'[^\\n']*'|`[^`]*`/y},\n"
+        + "{cls:'tok-k',re:/\\b(?:const|let|var|function|return|if|else|for|while|do|switch|case|break|continue|new|class|extends|import|export|from|default|async|await|try|catch|finally|throw|typeof|instanceof|in|of|delete|void|yield|static|get|set|interface|type|enum|implements|public|private|protected|readonly|as|namespace|declare|keyof|unknown|never|any|boolean|number|string|symbol|this|super|null|undefined|true|false)\\b/y},\n"
+        + "{cls:'tok-n',re:/\\b(?:0x[0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:e[+-]?\\d+)?)\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z_$][\\w$]*(?=\\s*\\()/y}\n"
+        + "];\n"
+        + "if(L==='python')return [\n"
+        + "{cls:'tok-c',re:/#[^\\n]*/y},\n"
+        + "{cls:'tok-s',re:/\\x22\\x22\\x22[^]*?\\x22\\x22\\x22|'''[^]*?'''|\\x22[^\\n\\x22]*\\x22|'[^\\n']*'/y},\n"
+        + "{cls:'tok-k',re:/\\b(?:def|class|return|if|elif|else|for|while|in|not|and|or|import|from|as|with|try|except|finally|raise|pass|break|continue|lambda|yield|async|await|global|nonlocal|None|True|False|is|assert|del|match|case)\\b/y},\n"
+        + "{cls:'tok-a',re:/@[A-Za-z_][\\w.]*/y},\n"
+        + "{cls:'tok-n',re:/\\b\\d+(?:\\.\\d+)?\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z_]\\w*(?=\\s*\\()/y}\n"
+        + "];\n"
+        + "if(L==='rust')return [\n"
+        + "{cls:'tok-c',re:/\\/\\/[^\\n]*|\\/\\*[\\s\\S]*?(?:\\*\\/|$)/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\n\\x22]*\\x22|'[^'\\n]'/y},\n"
+        + "{cls:'tok-k',re:/\\b(?:fn|let|mut|pub|struct|enum|impl|trait|for|in|while|loop|if|else|match|return|break|continue|use|mod|crate|super|self|Self|as|where|type|const|static|unsafe|async|await|move|ref|dyn|extern|true|false|Some|None|Ok|Err|Vec|String|Option|Result|Box)\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z_]\\w*!/y},\n"
+        + "{cls:'tok-a',re:/'[A-Za-z_]\\w*/y},\n"
+        + "{cls:'tok-n',re:/\\b\\d[\\d_]*(?:\\.\\d+)?(?:[iu](?:8|16|32|64|128|size))?\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z_]\\w*(?=\\s*\\()/y}\n"
+        + "];\n"
+        + "if(L==='json')return [\n"
+        + "{cls:'tok-t',re:/\\x22[^\\x22]*\\x22(?=\\s*:)/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\x22]*\\x22/y},\n"
+        + "{cls:'tok-n',re:/-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?/y},\n"
+        + "{cls:'tok-k',re:/\\b(?:true|false|null)\\b/y}\n"
+        + "];\n"
+        + "if(L==='bash')return [\n"
+        + "{cls:'tok-c',re:/#[^\\n]*/y},\n"
+        + "{cls:'tok-s',re:/\\x22[^\\x22]*\\x22|'[^']*'/y},\n"
+        + "{cls:'tok-a',re:/\\$\\{[^}]*\\}|\\$[A-Za-z_]\\w*|\\$[0-9@#*?!-]/y},\n"
+        + "{cls:'tok-k',re:/\\b(?:if|then|else|elif|fi|for|in|do|done|while|until|case|esac|function|return|export|local|readonly|declare|echo|cd|exit|set|unset|source|test|true|false)\\b/y},\n"
+        + "{cls:'tok-n',re:/\\b\\d+\\b/y},\n"
+        + "{cls:'tok-t',re:/[A-Za-z_][\\w.-]*(?=\\s*\\()/y}\n"
+        + "];\n"
+        + "return [];\n"
+        + "}\n"
+        + "function highlight(code,l){\n"
+        + "const rules=rulesFor(langNorm(l));\n"
+        + "let out='',plain='',i=0,n=code.length;\n"
+        + "while(i<n){\n"
+        + "let hit=null;\n"
+        + "for(let k=0;k<rules.length;k++){const r=rules[k];r.re.lastIndex=i;const m=r.re.exec(code);if(m&&m[0].length>0){hit={m:m[0],cls:r.cls};break;}}\n"
+        + "if(hit){if(plain){out+=esc(plain);plain='';}out+=`<span class='${hit.cls}'>${esc(hit.m)}</span>`;i+=hit.m.length;}\n"
+        + "else{plain+=code[i];i++;}\n"
+        + "}\n"
+        + "if(plain)out+=esc(plain);\n"
+        + "return out;\n"
+        + "}\n"
+        + "function codeBlockHtml(lang,code){\n"
+        + "const L=langNorm(lang);const label=L||'text';\n"
+        + "let acts=`<button class='cb-btn' data-act='copy'>Copy</button>`;\n"
+        + "if(L==='html')acts+=`<button class='cb-btn' data-act='preview'>Preview HTML</button><button class='cb-btn' data-act='tab'>Open tab</button>`;\n"
+        + "return `<div class='codeblock' data-lang='${esc(label)}'><div class='cb-head'><span class='cb-lang'>${esc(label)}</span><span class='cb-actions'>${acts}</span></div><pre class='cb-pre'><code>${highlight(code,L)}</code></pre></div>`;\n"
+        + "}\n"
+        + "function inlineFmt(s){\n"
+        + "const parts=String(s).split(/(`[^`]+`)/g);let out='';\n"
+        + "for(let i=0;i<parts.length;i++){\n"
+        + "const p=parts[i];\n"
+        + "if(p.length>=2&&p.charAt(0)==='`'&&p.charAt(p.length-1)==='`'){out+=`<code>${esc(p.slice(1,-1))}</code>`;}\n"
+        + "else{let e=esc(p);e=e.replace(/\\*\\*([^*]+)\\*\\*/g,'<strong>$1</strong>');e=e.replace(/\\*([^*\\n]+)\\*/g,'<em>$1</em>');out+=e;}\n"
+        + "}\n"
+        + "return out;\n"
+        + "}\n"
+        + "function renderMd(src){\n"
+        + "const lines=String(src).replace(/\\r\\n?/g,'\\n').split('\\n');\n"
+        + "let out='',i=0,n=lines.length,para=[];\n"
+        + "function flushPara(){if(para.length){out+=`<p>${inlineFmt(para.join('\\n')).replace(/\\n/g,'<br>')}</p>`;para=[];}}\n"
+        + "while(i<n){\n"
+        + "const line=lines[i];\n"
+        + "const fm=/^\\s*```\\s*([A-Za-z0-9_+#.-]*)\\s*$/.exec(line);\n"
+        + "if(fm){flushPara();const lang=fm[1]||'';let code=[];i++;while(i<n&&!/^\\s*```\\s*$/.test(lines[i])){code.push(lines[i]);i++;}if(i<n)i++;out+=codeBlockHtml(lang,code.join('\\n'));continue;}\n"
+        + "const st=/<!doctype\\s+html|<html(?=[\\s>])/i.exec(line);\n"
+        + "if(st){const before=line.slice(0,st.index);if(before.trim())para.push(before);flushPara();let doc=[line.slice(st.index)];let done=/<\\/html>/i.test(line.slice(st.index));i++;while(!done&&i<n){doc.push(lines[i]);if(/<\\/html>/i.test(lines[i]))done=true;i++;}let raw=doc.join('\\n');let tail='';const em=/<\\/html>/i.exec(raw);if(em){tail=raw.slice(em.index+em[0].length);raw=raw.slice(0,em.index+em[0].length);}out+=codeBlockHtml('html',raw);if(tail.trim())para.push(tail.trim());continue;}\n"
+        + "if(/^\\s*$/.test(line)){flushPara();i++;continue;}\n"
+        + "const hm=/^(#{1,6})\\s+(.*)$/.exec(line);\n"
+        + "if(hm){flushPara();const lvl=Math.min(hm[1].length,3);out+=`<h${lvl}>${inlineFmt(hm[2])}</h${lvl}>`;i++;continue;}\n"
+        + "if(/^\\s*>\\s?/.test(line)){flushPara();let q=[];while(i<n&&/^\\s*>\\s?/.test(lines[i])){q.push(lines[i].replace(/^\\s*>\\s?/,''));i++;}out+=`<blockquote>${q.map(x=>inlineFmt(x)).join('<br>')}</blockquote>`;continue;}\n"
+        + "if(/^\\s*[-*+]\\s+/.test(line)){flushPara();let items=[];while(i<n&&/^\\s*[-*+]\\s+/.test(lines[i])){items.push(lines[i].replace(/^\\s*[-*+]\\s+/,''));i++;}out+=`<ul>${items.map(x=>`<li>${inlineFmt(x)}</li>`).join('')}</ul>`;continue;}\n"
+        + "if(/^\\s*\\d+[.)]\\s+/.test(line)){flushPara();let items=[];while(i<n&&/^\\s*\\d+[.)]\\s+/.test(lines[i])){items.push(lines[i].replace(/^\\s*\\d+[.)]\\s+/,''));i++;}out+=`<ol>${items.map(x=>`<li>${inlineFmt(x)}</li>`).join('')}</ol>`;continue;}\n"
+        + "para.push(line);i++;\n"
+        + "}\n"
+        + "flushPara();\n"
+        + "return out;\n"
+        + "}\n"
+        + "function wordCount(t){const m=String(t).trim().match(/\\S+/g);return m?m.length:0;}\n"
+        + "function thinkHtml(body,closed){\n"
+        + "const w=wordCount(body);const ws=w===1?'':'s';\n"
+        + "if(closed)return `<details class='think'><summary><span class='think-ic'>▸</span>Thought · ${w} word${ws}</summary><div class='think-body'>${esc(body.trim())}</div></details>`;\n"
+        + "return `<details class='think think-open' open><summary><span class='think-ic'>▸</span>Thinking (incomplete — increase max tokens) · ${w} word${ws}</summary><div class='think-body'>${esc(body.trim())}</div></details>`;\n"
+        + "}\n"
+        + "function renderAssistant(text){\n"
+        + "const s=text==null?'':String(text);let out='',idx=0;\n"
+        + "while(idx<s.length){\n"
+        + "const start=s.indexOf('<think>',idx);\n"
+        + "if(start<0){out+=renderMd(s.slice(idx));break;}\n"
+        + "if(start>idx)out+=renderMd(s.slice(idx,start));\n"
+        + "const bs=start+7;const end=s.indexOf('</think>',bs);\n"
+        + "if(end<0){out+=thinkHtml(s.slice(bs),false);idx=s.length;break;}\n"
+        + "out+=thinkHtml(s.slice(bs,end),true);idx=end+8;\n"
+        + "}\n"
+        + "return out;\n"
+        + "}\n"
+        + "let pendingPaint=null,paintTimer=0;\n"
+        + "function schedulePaint(el,text){pendingPaint={el:el,text:text};if(paintTimer)return;paintTimer=setTimeout(()=>{paintTimer=0;const p=pendingPaint;pendingPaint=null;if(p&&p.el&&p.el.isConnected){p.el.innerHTML=renderAssistant(p.text);scroller.scrollTop=scroller.scrollHeight;}},80);}\n"
+        + "function flushPaint(){if(paintTimer){clearTimeout(paintTimer);paintTimer=0;}const p=pendingPaint;pendingPaint=null;if(p&&p.el&&p.el.isConnected){p.el.innerHTML=renderAssistant(p.text);scroller.scrollTop=scroller.scrollHeight;}}\n"
+        + "function addMsg(role,text){const em=document.getElementById('empty');if(em)em.remove();const row=document.createElement('div');row.className='row '+role;if(role==='assistant'){const av=document.createElement('div');av.className='avatar';av.innerHTML=sunSvg;row.appendChild(av);}const msg=document.createElement('div');msg.className='msg';const body=document.createElement('div');body.className='md';if(role==='assistant'){body.innerHTML=renderAssistant(text);}else{body.textContent=text;}msg.appendChild(body);row.appendChild(msg);chat.appendChild(row);scroller.scrollTop=scroller.scrollHeight;return {body,msg};}\n"
         + "function renderSidebar(){threadsEl.innerHTML='';if(state.threads.length===0){const e=document.createElement('div');e.className='side-empty';e.textContent='No chats yet';threadsEl.appendChild(e);return;}state.threads.forEach(t=>{const item=document.createElement('div');item.className='thread'+(t.id===state.active?' active':'');item.onclick=()=>selectThread(t.id);const title=document.createElement('span');title.className='t-title';title.textContent=t.title||'New chat';const del=document.createElement('button');del.className='del';del.title='Delete chat';del.textContent='✕';del.onclick=(e)=>{e.stopPropagation();deleteThread(t.id);};item.appendChild(title);item.appendChild(del);threadsEl.appendChild(item);});}\n"
         + "function renderThread(){chat.innerHTML='';const t=currentThread();if(!t||!t.messages.length){chat.innerHTML=emptyHTML;return;}t.messages.forEach(m=>{if(m.role!=='user'&&m.role!=='assistant')return;const r=addMsg(m.role,m.content||'');if(m.role==='assistant'&&m.finish==='length'){const tr=document.createElement('span');tr.className='trunc';tr.textContent='Truncated (increase max tokens)';tr.style.marginLeft='8px';r.msg.appendChild(tr);}});}\n"
         + "function selectThread(id){if(busy)return;state.active=id;saveState();renderSidebar();renderThread();resetBadges();promptEl.focus();}\n"
@@ -1239,9 +1449,19 @@ fn chat_ui_html() -> Text {
         + "prevB.onclick=()=>{if(iframe.style.display==='none'){iframe.style.display='block';iframe.srcdoc=extractHtml(full);prevB.textContent='Hide preview';}else{iframe.style.display='none';prevB.textContent='Preview HTML';}};\n"
         + "tabB.onclick=()=>{const h=extractHtml(full);if(!h)return;const u=URL.createObjectURL(new Blob([h],{type:'text/html'}));window.open(u,'_blank');};\n"
         + "const history=t.messages.filter(m=>(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.length>0).slice(-60).map(m=>({role:m.role,content:m.content}));\n"
+        + "if(fastEl&&fastEl.checked){for(let hi=history.length-1;hi>=0;hi--){if(history[hi].role==='user'){history[hi].content+=' /no_think';break;}}}\n"
         + "try{const body=JSON.stringify({messages:history,max_tokens:parseInt(maxtok.value,10)||1024,stream:true});const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
-        + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch){if(ch.finish_reason)finish=ch.finish_reason;if(ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;bTtft.textContent='TTFT '+first.toFixed(0)+' ms';}raw+=ch.delta.content;full=fixUtf8(raw);out.textContent=full;scroller.scrollTop=scroller.scrollHeight;}if(ch.delta.tool_calls){raw+=JSON.stringify(ch.delta.tool_calls,null,2);full=raw;out.textContent=full;}}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number')bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';if(typeof obj.timings.tok_per_s==='number')bTps.textContent=obj.timings.tok_per_s.toFixed(1)+' tok/s';if(typeof obj.timings.spec_gamma==='number'){bGamma.textContent='γ '+obj.timings.spec_gamma.toFixed(3);bGamma.style.display='inline-block';}}if(obj.usage){bTok.textContent=String(obj.usage.completion_tokens)+' tokens';}}}\n"
-        + "if(extractHtml(full)){prevB.style.display='inline-block';tabB.style.display='inline-block';}if(finish==='length')truncEl.style.display='inline-block';if(full){t.messages.push({role:'assistant',content:full,finish:finish});saveState();renderSidebar();}}catch(err){out.textContent=(out.textContent&&out.textContent!=='Thinking…'?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{busy=false;sendBtn.disabled=false;promptEl.focus();}}\n"
+        + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch){if(ch.finish_reason)finish=ch.finish_reason;if(ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;bTtft.textContent='TTFT '+first.toFixed(0)+' ms';}raw+=ch.delta.content;full=fixUtf8(raw);schedulePaint(out,full);}if(ch.delta.tool_calls){raw+=JSON.stringify(ch.delta.tool_calls,null,2);full=raw;out.innerHTML=codeBlockHtml('json',full);}}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number')bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';if(typeof obj.timings.tok_per_s==='number')bTps.textContent=obj.timings.tok_per_s.toFixed(1)+' tok/s';if(typeof obj.timings.spec_gamma==='number'){bGamma.textContent='γ '+obj.timings.spec_gamma.toFixed(3);bGamma.style.display='inline-block';}}if(obj.usage){bTok.textContent=String(obj.usage.completion_tokens)+' tokens';}}}\n"
+        + "flushPaint();if(extractHtml(full)){prevB.style.display='inline-block';tabB.style.display='inline-block';}if(finish==='length')truncEl.style.display='inline-block';if(full){t.messages.push({role:'assistant',content:full,finish:finish});saveState();renderSidebar();}}catch(err){flushPaint();out.textContent=(out.textContent&&out.textContent!=='Thinking…'?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{busy=false;sendBtn.disabled=false;promptEl.focus();}}\n"
+        + "if(fastEl)fastEl.addEventListener('change',()=>{const l=fastEl.closest('.fast');if(l)l.classList.toggle('on',fastEl.checked);});\n"
+        + "chat.addEventListener('click',e=>{\n"
+        + "const btn=e.target&&e.target.closest?e.target.closest('.cb-btn'):null;if(!btn)return;\n"
+        + "const block=btn.closest('.codeblock');if(!block)return;\n"
+        + "const codeEl=block.querySelector('pre code');if(!codeEl)return;const act=btn.getAttribute('data-act');const src=codeEl.textContent||'';\n"
+        + "if(act==='copy'){const mark=()=>{const old=btn.textContent;btn.textContent='Copied!';setTimeout(()=>{if(btn.textContent==='Copied!')btn.textContent=old;},1200);};if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(src).then(mark,()=>{});}else{try{const ta=document.createElement('textarea');ta.value=src;ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();mark();}catch(_){}}}\n"
+        + "else if(act==='preview'){let fr=block.nextElementSibling;if(!fr||!fr.classList||!fr.classList.contains('preview')){fr=document.createElement('iframe');fr.className='preview';fr.setAttribute('sandbox','allow-scripts');fr.style.display='none';block.insertAdjacentElement('afterend',fr);}if(fr.style.display==='none'){fr.style.display='block';fr.srcdoc=src;btn.textContent='Hide preview';}else{fr.style.display='none';btn.textContent='Preview HTML';}}\n"
+        + "else if(act==='tab'){const u=URL.createObjectURL(new Blob([src],{type:'text/html'}));window.open(u,'_blank');}\n"
+        + "});\n"
         + "newBtn.onclick=newChat;\n"
         + "toggleBtn.onclick=()=>app.classList.toggle('collapsed');\n"
         + "sendBtn.onclick=send;\n"
@@ -1274,6 +1494,29 @@ fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, bod
     }
     if method == "GET" && path == "/v1/models" {
         return record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created) };
+    }
+    if method == "GET" && path == "/stats" {
+        let draft_active = false;
+        if cfg.draft_path != "" {
+            draft_active = true;
+        }
+        let draft_active_text = "false";
+        if draft_active {
+            draft_active_text = "true";
+        }
+        let stats = "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true"
+            + ",\"model\":\"" + json_escape(model_id)
+            + "\",\"device\":" + std::text::from_int(cfg.device)
+            + ",\"split_device\":" + std::text::from_int(cfg.split_device)
+            + ",\"split_layer\":" + std::text::from_int(cfg.split_layer)
+            + ",\"kv_dtype\":\"" + json_escape(cfg.kv_dtype)
+            + "\",\"ctx\":" + std::text::from_int(cfg.ctx)
+            + ",\"max_tokens_cap\":" + std::text::from_int(cfg.max_tokens_cap)
+            + ",\"draft_active\":" + draft_active_text
+            + ",\"draft_k\":" + std::text::from_int(cfg.draft_k)
+            + ",\"draft_device\":" + std::text::from_int(cfg.draft_device)
+            + "}";
+        return record HttpResponse { status: 200, content_type: "application/json", body: stats };
     }
     if method == "POST" && path == "/v1/chat/completions" {
         return handle_chat(cfg, runner, body, model_id, created, now_ms, req_id);
@@ -1311,6 +1554,8 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     print("hl-server ctx: " + std::text::from_int(cfg.ctx));
     print("hl-server max-tokens cap: " + std::text::from_int(cfg.max_tokens_cap));
     print("hl-server device: " + std::text::from_int(cfg.device));
+    print("hl-server split-device: " + std::text::from_int(cfg.split_device));
+    print("hl-server split-layer: " + std::text::from_int(cfg.split_layer));
     if cfg.draft_path != "" {
         print("hl-server draft: " + cfg.draft_path);
         print("hl-server draft-k: " + std::text::from_int(cfg.draft_k));

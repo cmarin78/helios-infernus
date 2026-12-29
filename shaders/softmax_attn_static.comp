@@ -32,10 +32,11 @@
 #version 450
 
 layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint KV_F16 = 0u;
 
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
-layout(std430, binding = 1) readonly buffer Keys { float keys[]; };
-layout(std430, binding = 2) readonly buffer Values { float values[]; };
+layout(std430, binding = 1) readonly buffer Keys { uint keys[]; };
+layout(std430, binding = 2) readonly buffer Values { uint values[]; };
 layout(std430, binding = 3) readonly buffer Pages { uint pages[]; };
 layout(std430, binding = 4) buffer Scores { float scores[]; };
 layout(std430, binding = 5) writeonly buffer Out { float outv[]; };
@@ -61,6 +62,21 @@ shared float red[128u];
 shared float sm[MAX_GROUP];
 shared float sl[MAX_GROUP];
 shared float salpha[MAX_GROUP];
+
+uint active_logical(uint u, uint sink_count, uint win_start) {
+    if (u < sink_count) {
+        return u;
+    }
+    return win_start + (u - sink_count);
+}
+
+float load_value_idx(uint base_units, uint idx, bool upper) {
+    if (KV_F16 != 0u) {
+        vec2 v = unpackHalf2x16(values[base_units + idx]);
+        return upper ? v.y : v.x;
+    }
+    return uintBitsToFloat(values[base_units + idx]);
+}
 
 void main() {
     uint kv = gl_WorkGroupID.x;
@@ -159,17 +175,33 @@ void main() {
 
     uint split = gl_WorkGroupID.y;
     uint pos = params[1];
+    uint sinks = params[2];
+    uint window = params[3];
+    uint sink_count = 0u;
+    uint win_start = 0u;
+    uint active_count = pos + 1u;
+    if (sinks > 0u && window > 0u) {
+        sink_count = sinks < pos + 1u ? sinks : pos + 1u;
+        uint ws = (pos + 1u > window) ? (pos + 1u - window) : 0u;
+        if (ws < sinks) {
+            ws = sinks;
+        }
+        win_start = ws;
+        uint wc = (pos >= win_start) ? (pos - win_start + 1u) : 0u;
+        active_count = sink_count + wc;
+    }
+    uint active_end = active_count - 1u;
     uint t_start = 0u;
-    uint t_end = pos;
+    uint t_end = active_end;
     if (mode == 1u) {
-        uint chunk = (pos + n_splits) / n_splits;
+        uint chunk = (active_end + n_splits) / n_splits;
         t_start = split * chunk;
         uint e = t_start + chunk - 1u;
-        if (e < pos) {
+        if (e < active_end) {
             t_end = e;
         }
     }
-    bool has_work = t_start <= pos;
+    bool has_work = t_start <= active_end;
     if (!has_work) {
         t_end = t_start;
     }
@@ -177,6 +209,12 @@ void main() {
     uint hps = 128u / head_dim;
     uint d_lane = lid % head_dim;
     uint sub = lid / head_dim;
+    uint v_half_dim = head_dim >> 1u;
+    uint v_idx = kv_off + d_lane;
+    if (KV_F16 != 0u) {
+        v_idx = kv * v_half_dim + (d_lane < v_half_dim ? d_lane : d_lane - v_half_dim);
+    }
+    bool v_upper = d_lane >= v_half_dim;
 
     if (lid < MAX_GROUP) {
         sm[lid] = uintBitsToFloat(0xff800000u);
@@ -207,16 +245,30 @@ void main() {
 
         // Phase A: one K row load feeds all group head dot products.
         if (lid < len) {
-            uint t = tile_base + lid;
+            uint t = active_logical(tile_base + lid, sink_count, win_start);
             uint page = pages[t];
-            uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
             vec4 d0 = vec4(0.0);
             vec4 d1 = vec4(0.0);
-            for (uint j = 0u; j < head_dim; ++j) {
-                float kval = keys[kbase + j];
-                uint qb = j * 2u;
-                d0 += q_sh[qb] * kval;
-                d1 += q_sh[qb + 1u] * kval;
+            if (KV_F16 != 0u) {
+                uint half_dim = head_dim >> 1u;
+                uint kbase = (p.layer * p.capacity + page) * (p.kv_dim >> 1u) + kv * half_dim;
+                for (uint j = 0u; j < half_dim; ++j) {
+                    vec2 kvp = unpackHalf2x16(keys[kbase + j]);
+                    uint qb0 = j * 2u;
+                    d0 += q_sh[qb0] * kvp.x;
+                    d1 += q_sh[qb0 + 1u] * kvp.x;
+                    uint qb1 = (j + half_dim) * 2u;
+                    d0 += q_sh[qb1] * kvp.y;
+                    d1 += q_sh[qb1 + 1u] * kvp.y;
+                }
+            } else {
+                uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
+                for (uint j = 0u; j < head_dim; ++j) {
+                    float kval = uintBitsToFloat(keys[kbase + j]);
+                    uint qb = j * 2u;
+                    d0 += q_sh[qb] * kval;
+                    d1 += q_sh[qb + 1u] * kval;
+                }
             }
             tile_scores[0u * TILE + lid] = d0.x * p.scale;
             tile_scores[1u * TILE + lid] = d0.y * p.scale;
@@ -293,10 +345,10 @@ void main() {
             acc0 *= vec4(salpha[0], salpha[1], salpha[2], salpha[3]);
             acc1 *= vec4(salpha[4], salpha[5], salpha[6], salpha[7]);
             for (uint u = 0u; u < len; ++u) {
-                uint t = tile_base + u;
+                uint t = active_logical(tile_base + u, sink_count, win_start);
                 uint page = pages[t];
-                uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + d_lane;
-                float vv = values[vbase];
+                uint vbase = (p.layer * p.capacity + page) * (KV_F16 != 0u ? (p.kv_dim >> 1u) : p.kv_dim);
+                float vv = load_value_idx(vbase, v_idx, v_upper);
                 vec4 w0 = vec4(tile_scores[0u * TILE + u], tile_scores[1u * TILE + u],
                                tile_scores[2u * TILE + u], tile_scores[3u * TILE + u]);
                 vec4 w1 = vec4(tile_scores[4u * TILE + u], tile_scores[5u * TILE + u],
@@ -308,10 +360,10 @@ void main() {
             uint gbase = sub;
             acc0 *= vec4(salpha[gbase], salpha[gbase + 2u], salpha[gbase + 4u], salpha[gbase + 6u]);
             for (uint u = 0u; u < len; ++u) {
-                uint t = tile_base + u;
+                uint t = active_logical(tile_base + u, sink_count, win_start);
                 uint page = pages[t];
-                uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + d_lane;
-                float vv = values[vbase];
+                uint vbase = (p.layer * p.capacity + page) * (KV_F16 != 0u ? (p.kv_dim >> 1u) : p.kv_dim);
+                float vv = load_value_idx(vbase, v_idx, v_upper);
                 vec4 w0 = vec4(tile_scores[gbase * TILE + u], tile_scores[(gbase + 2u) * TILE + u],
                                tile_scores[(gbase + 4u) * TILE + u], tile_scores[(gbase + 6u) * TILE + u]);
                 acc0 += w0 * vv;

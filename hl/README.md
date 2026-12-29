@@ -1,3 +1,143 @@
+# Pure Helios (`.hl`) Phase 9 — `f16` KV (`packHalf2x16`) + *StreamingLLM*
+
+Pure Helios Qwen2.5 inference runner with **core GLSL `f16` KV cache**
+(`packHalf2x16` / `unpackHalf2x16` over `uint[]`, no `VK_KHR_16bit_storage`)
+and ***StreamingLLM*** **attention sinks + sliding window** on Helios
+`v4.15.0` (RTX 4060 Ti + RX 6700 XT).
+
+## Outcome
+
+- **`f16` KV cache (`--kv-dtype f32|f16`, default `f32`):**
+  - `q4_k_qkv`, `q8_0_qkv`, `softmax_attn_static`, and the embedded
+    batched `rope`/`attn` kernels use `KV_F16` specialization constants
+    (`constant_id` after each shader's existing constants) so `f32`
+    pipelines are unchanged and byte-identical.
+  - KV storage is pair-major: each RoPE pair `(head*half_dim+i,
+    head*half_dim+i+half_dim)` packs into one `uint` (`low = row_a`,
+    `high = row_b`). Both halves are written by the same invocation, so
+    there is no read-modify-write race; attention loads each 32-bit word
+    once per pair and unpacks both halves.
+  - `kv_keys`/`kv_values` allocations are halved for `f16`; `kv_staging`
+    stays `f32`. The `f32` path bitcasts through `uint` unchanged.
+  - Telemetry now prints `kv_dtype: f32|f16`, `kv_sinks`, `kv_window`,
+    and `kv_bytes_alloc`.
+- ***StreamingLLM* (`--kv-sinks <S> --kv-window <W>`, default `0/0`):**
+  - When both are `> 0`, physical KV capacity is `S + W`, `pages[]` maps
+    logical position `t` to physical slot `t` for `t < S` and
+    `S + (t-S) % W` otherwise, and writers map `pos` through the same
+    rule. Attention kernels iterate only the active set
+    `sinks 0..S-1` plus the last `W` positions (`O(S+W)`), while the
+    RoPE table and `pages[]` remain sized to logical positions.
+  - Validation is fail-closed: `--kv-dtype` only accepts `f32|f16`;
+    negative sinks/window and partial `S>0, W=0` or `S+W<16` return a
+    controlled `Error` (no panic).
+- **`f32` regression parity:** all four Phase 8 rows are byte-identical
+  in `generated_ids` and `generated_text` (`0.5B` default `16`, `0.5B @
+  8192`, `7B P2` dual `k=6`, `14B P1` dual `k=6`).
+- **Coherence (`f32` vs `f16`, 64 tok, short context):** `64/64` exact
+  IDs/text on `0.5B P2`, `7B P1`, `7B P2`, `14B P1`, `14B P2`; `0.5B P1`
+  matches `36/64` (first divergence at token index `36`: `279` vs `30083`)
+  with both texts semantically coherent.
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/q4_k_qkv.comp -o shaders/q4_k_qkv.spv
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/q8_0_qkv.comp -o shaders/q8_0_qkv.spv
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv
+spirv-val --target-env vulkan1.0 shaders/q4_k_qkv.spv
+spirv-val --target-env vulkan1.0 shaders/q8_0_qkv.spv
+spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+stat -c %s target/hl-runner
+
+# f16 long-context sweep row
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt P1 --prompt-len 8192 --max-tokens 64 --no-print-prompt \
+  --kv-dtype f16
+
+# StreamingLLM (physical KV capacity = 4 + 1024 = 1028)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt P1 --prompt-len 8192 --max-tokens 64 --no-print-prompt \
+  --kv-dtype f16 --kv-sinks 4 --kv-window 1024
+```
+
+## `f16` KV sweep vs Phase 8 `f32` (RTX 4060 Ti, `P1`, 64 tok)
+
+`--kv-dtype f16 --prompt P1 --prompt-len <N> --max-tokens 64
+--no-print-prompt`; all rows `rc=0`. `kv_mib` is the `f16` K+V allocation
+(half of the corresponding `f32` allocation).
+
+| Model | `prompt_len` | `kv_mib` (f16) | Phase 8 f32 prefill / decode | f16 prefill / decode | f16 decode delta |
+|---|---:|---:|---:|---:|---:|
+| `0.5B Q8_0` | 512 | 6.94 | 230 ms / 355.56 tok/s | 230 ms / 376.47 tok/s | +5.9% |
+| `0.5B Q8_0` | 2048 | 24.94 | 1180 ms / 336.84 tok/s | 1150 ms / 336.84 tok/s | 0% |
+| `0.5B Q8_0` | 4096 | 48.94 | 3160 ms / 304.76 tok/s | 3090 ms / 320.00 tok/s | +5.0% |
+| `0.5B Q8_0` | 8192 | 96.94 | 9520 ms / 256.00 tok/s | 9240 ms / 278.26 tok/s | +8.7% |
+| `7B Q4_K_M` | 512 | 32.38 | 1380 ms / 56.14 tok/s | 1370 ms / 56.64 tok/s | +0.9% |
+| `7B Q4_K_M` | 2048 | 116.38 | 5960 ms / 53.33 tok/s | 5950 ms / 54.70 tok/s | +2.6% |
+| `7B Q4_K_M` | 4096 | 228.38 | 13480 ms / 50.00 tok/s | 12690 ms / 52.46 tok/s | +4.9% |
+| `7B Q4_K_M` | 8192 | 452.38 | 32100 ms / 44.76 tok/s | 29600 ms / 48.85 tok/s | +9.2% |
+| `14B Q4_K_M` | 512 | 111.00 | 2790 ms / 28.96 tok/s | 2730 ms / 29.36 tok/s | +1.4% |
+| `14B Q4_K_M` | 2048 | 399.00 | 12480 ms / 26.56 tok/s | 11900 ms / 27.71 tok/s | +4.3% |
+| `14B Q4_K_M` | 4096 | 783.00 | 29120 ms / 24.06 tok/s | 26820 ms / 25.81 tok/s | +7.3% |
+| `14B Q4_K_M` | 8192 | 1551.00 | 74870 ms / 20.25 tok/s | 65790 ms / 22.70 tok/s | +12.1% |
+| `14B Q4_K_M` | 16384 | 3087.00 | *(f32 would need ~6174 MiB)* | 179190 ms / 18.44 tok/s | — |
+
+`14B @ 16384` completes in `f16` with `3087 MiB` KV (plus `~8.4 GiB`
+weights), comfortably inside the 16 GB RTX 4060 Ti.
+
+## Coherence check (`f32` vs `f16`, 64 tok, `P1`/`P2`)
+
+| Model | Prompt | Token match | IDs/text | Literal `generated_text` (f32 / f16) |
+|---|---|---:|---|---|
+| `0.5B Q8_0` | P1 | 36/64 | first diff idx 36 (`279` vs `30083`) | f32: ` Paris. It is the largest city in Europe and the second largest in the world. It is located in the center of the French Alps, in the south of France. It is the capital of France and the largest city in Europe. It is located in the center of the French Alps, in the south of France.` · f16: ` Paris. It is the largest city in Europe and the second largest in the world. It is located in the center of the French Alps, in the south of France. It is situated on the banks of the Seine River. It is the capital of France and the largest city in Europe. It is located in the` |
+| `0.5B Q8_0` | P2 | 64/64 | exact | ` \n    if n == 0 { \n        return 0; \n    } \n    if n == 1 { \n        return 1; \n    } \n    let mut a = 0; \n    let mut b = 1; \n    let mut c = 0; \n    for` |
+| `7B Q4_K_M` | P1 | 64/64 | exact | ` Paris. It is located in the northern central part of the country, on the banks of the Seine River. Paris is the largest city in France and one of the largest cities in Europe. It is also one of the most visited cities in the world, with millions of tourists visiting each year.\nParis is known for` |
+| `7B Q4_K_M` | P2 | 64/64 | exact | ` // nçķªçĽ®ãģ®ãĥķãĤ£ãĥľãĥĬãĥĥãĥģæķ°ãĤĴè¿ĶãģĻ\n    if n == 0 {\n        0\n    } else if n == 1 {\n        1\n    } else {\n        fibonacci(n - 1) + fibonacci(n - 2)\n    }\n}\n\nfn main() {\n    let` |
+| `14B Q4_K_M` | P1 | 64/64 | exact | ` Paris. The capital of Spain is Madrid. The capital of Italy is Rome. The capital of Germany is Berlin. The capital of Greece is Athens. The capital of Portugal is Lisbon. The capital of the Netherlands is Amsterdam. The capital of Belgium is Brussels. The capital of Austria is Vienna. The capital of Switzerland is` |
+| `14B Q4_K_M` | P2 | 64/64 | exact | ` match n { 0 => 0, 1 => 1, _ => fibonacci(n - 1) + fibonacci(n - 2) } }\nfn main() { println!("Fibonacci(10) = {}", fibonacci(10)); } è¿Ļæ®µä»£çłģæľīä»Ģä¹ĪéĹ®é¢ĺï¼Ł\nè¿Ļæ®µä»£çłģå®ļä¹īäºĨä¸Ģä¸ª` |
+
+## *StreamingLLM* check (`--kv-dtype f16 --kv-sinks 4 --kv-window 1024`, `8192`, 64 tok)
+
+| Model | `ctx_capacity` | `kv_mib` | `prefill_ms` | `decode_ms` | `tok/s` | Short-context `tok/s` (same model, `f16`) | Coherent sample |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `7B Q4_K_M` | 1028 | 56.22 | 23370 | 1140 | 56.14 | 56.64 | ` of France is Paris. \n\nWhat is the capital of France? The capital of France is Paris. \n\nThis statement directly answers the question based on the information provided in the instruction.` |
+| `14B Q4_K_M` | 1028 | 192.75 | 47430 | 2230 | 28.70 | 29.36 | ` of France isThe capital of France isThe capital of France isThe capital of France is...` (same greedy repetitive P1 pattern as non-streaming `14B @ 8192`) |
+
+Physical KV stays fixed at `1028` slots (`56.22 MiB` / `192.75 MiB`)
+instead of `452.38 MiB` / `1551.00 MiB` (`f16`) or `904.75 MiB` /
+`3102.00 MiB` (`f32`), and decode stays within ~1% of short-context
+speed.
+
+## Adversarial checks (fail-closed, no panic)
+
+- `--kv-dtype bf16` → `hl-runner error:` `--kv-dtype must be f32 or f16: bf16`, `rc=1`.
+- `--kv-dtype f16 --kv-sinks 4 --kv-window 0` → `hl-runner error:` `--kv-sinks and --kv-window must both be > 0 when either is > 0`, `rc=1`.
+
+## Verification evidence (Phase 9)
+
+- `spirv-val --target-env vulkan1.0` PASS on `q4_k_qkv.spv`,
+  `q8_0_qkv.spv`, `softmax_attn_static.spv`, and both regenerated
+  embedded batch kernels (`rope`/`attn` decoded from `hl/runner.hl`).
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (78 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1408768 B` (`1.34 MiB`).
+- All timing/coherence/streaming rows above were measured with the
+  final `target/hl-runner`; `hl/.helios` removed before final
+  `git status`.
+- Only allowlisted files changed: `hl/runner.hl`, `hl/README.md`,
+  `shaders/q4_k_qkv.comp`, `shaders/q4_k_qkv.spv`,
+  `shaders/q8_0_qkv.comp`, `shaders/q8_0_qkv.spv`,
+  `shaders/softmax_attn_static.comp`, `shaders/softmax_attn_static.spv`.
+
+---
+
 # Pure Helios (`.hl`) Phase 8 — GQA-Grouped Attention (`[n_head_kv, 1, 1]`)
 
 Pure Helios Qwen2.5 inference runner with **GQA-grouped online-softmax

@@ -1,30 +1,34 @@
-// Single-pass online-softmax (Flash-Decode) causal grouped-query attention
-// for one query token, reading its logical position from binding 6 so a
-// pre-recorded command buffer can be replayed across tokens without
-// re-recording.
+// GQA-grouped online-softmax causal attention for one query token, reading
+// its logical position from binding 6 so a pre-recorded command buffer can be
+// replayed across tokens without re-recording.
 //
 // Bindings (unchanged ABI):
-//   0 q, 1 keys, 2 values, 3 pages, 4 scores (kept for binding compatibility,
-//   unused as scratch), 5 out,
-//   6 params (u32[2]: [0] = current KV page id, [1] = logical position).
-// Push constants: n_head, n_head_kv, head_dim, kv_dim, layer, capacity, pos
-// (unused, kept for push-layout compatibility), scale.
+//   0 q, 1 keys, 2 values, 3 pages, 4 scores (split-K partial scratch),
+//   5 out, 6 params (u32[2]: [0] = current KV page id, [1] = logical position).
+// Push constants (unchanged 32-byte layout):
+//   n_head, n_head_kv, head_dim, kv_dim, layer, capacity, pos, scale.
+// Offset 24 (formerly the unused `pos` push slot) is now the packed dispatch
+// descriptor: low 16 bits = mode (0 = direct, 1 = split partial,
+// 2 = split reduce), high 16 bits = number of splits.
 //
-// One workgroup of 128 invocations per query head.
-//   Phase A (score tile): 128 lanes compute one scaled dot product each for
-//   the 128 positions of the current tile into shared `tile_scores[]`.
-//   Phase B (online state): the 128 lanes form 16 t-lanes x 8 d-lanes. Each
-//   (t_lane, d_lane) walks its 8 positions of the tile and updates its
-//   running online-softmax `(m_i, l_i, acc[])` over its d-slice of the head
-//   (8 values for head_dim=64, 16 for head_dim=128). No lane ever walks
-//   `0..pos` serially.
-//   Final reduction: tree reduction in shared memory over the 16 t-lanes for
-//   `m` and `l`, then a balanced reduction of the partial outputs per
-//   head dimension.
-//
-// The embedded `softmax_attn_static.spv` is the compiled SPIR-V equivalent of
-// this shader (compiled with `glslangValidator -V --target-env vulkan1.0` and
-// verified with `spirv-val --target-env vulkan1.0`).
+// One workgroup of 128 invocations per KV head (and split). Every K[t] and
+// V[t] row is read ONCE and reused across all `group = n_head / n_head_kv`
+// query heads of that KV head:
+//   - q is staged transposed in shared memory as two vec4s per head-dim
+//     element (`q_sh[j*2]` = heads 0..3, `q_sh[j*2+1]` = heads 4..7);
+//   - Phase A: lane `lid` computes the scaled dot products for all group
+//     heads of tile position `t = tile_base + lid` from a single K row load
+//     (two vec4 FMAs per head-dim element);
+//   - Phase W: 16 lanes per head (up to 8 heads) compute the tile max and
+//     running online-softmax state `(m, l)`, writing exp weights back into
+//     shared `tile_scores`;
+//   - Phase V: each lane owns a fixed head-dim component `d_lane` and a
+//     strided subset of the group heads (vec4 accumulators: 1 lane per d and
+//     8 heads for head_dim=128; 2 lanes per d and 4 heads each for
+//     head_dim=64), loading each V row element once.
+// Split-K keeps all SMs busy when n_head_kv is small (2 on 0.5B, 4 on 7B):
+// pass 1 writes per-(kv head, split, head) partial `(m, l, acc[d])` into the
+// `scores` buffer; pass 2 merges the splits in deterministic split order.
 #version 450
 
 layout(local_size_x = 128) in;
@@ -49,159 +53,367 @@ layout(push_constant) uniform ParamsPush {
 } p;
 
 const uint TILE = 128u;
-const uint T_LANES = 16u;
-const uint D_LANES = 8u;
-const uint MAX_D_SLICE = 16u; // head_dim <= 128
+const uint MAX_GROUP = 8u;
 
-shared float tile_scores[TILE];
-shared float red_m[T_LANES];
-shared float red_l[T_LANES];
-shared float red_acc[T_LANES * 128u];
+shared vec4 q_sh[2u * 128u];
+shared float tile_scores[MAX_GROUP * TILE];
+shared float red[128u];
+shared float sm[MAX_GROUP];
+shared float sl[MAX_GROUP];
+shared float salpha[MAX_GROUP];
 
 void main() {
-    uint head = gl_WorkGroupID.x;
+    uint kv = gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
-    uint pos = params[1];
     uint head_dim = p.head_dim;
     uint group = p.n_head / p.n_head_kv;
-    uint kv_off = (head / group) * head_dim;
-    uint q_base = head * head_dim;
-    uint score_base = head * p.capacity;
+    uint kv_off = kv * head_dim;
+    uint packed = p.pos;
+    uint mode = packed & 0xffffu;
+    uint n_splits = packed >> 16u;
 
-    // Keep binding 4 alive in the pipeline layout without using it as scratch.
-    if (lid == 0u) {
-        scores[score_base] = 0.0;
+    if (mode == 2u) {
+        // -------- pass 2: deterministic split reduction --------
+        // tile_scores[0..255] = partial m -> alpha, [256..511] = partial l
+        uint block_stride = 2u * group + group * head_dim;
+        uint total_ml = n_splits * group;
+        if (lid < MAX_GROUP) {
+            sm[lid] = uintBitsToFloat(0xff800000u);
+            sl[lid] = 0.0;
+        }
+        for (uint idx = lid; idx < total_ml; idx += 128u) {
+            uint s = idx / group;
+            uint g = idx % group;
+            uint base = (kv * n_splits + s) * block_stride;
+            tile_scores[idx] = scores[base + g];
+            tile_scores[256u + idx] = scores[base + group + g];
+        }
+        barrier();
+
+        uint head_idx = lid / 16u;
+        uint t_sub = lid % 16u;
+        float lmax = uintBitsToFloat(0xff800000u);
+        if (head_idx < group) {
+            for (uint s = t_sub; s < n_splits; s += 16u) {
+                lmax = max(lmax, tile_scores[s * group + head_idx]);
+            }
+        }
+        red[lid] = lmax;
+        barrier();
+        for (uint off = 8u; off > 0u; off >>= 1u) {
+            if (t_sub < off) {
+                uint a = head_idx * 16u + t_sub;
+                red[a] = max(red[a], red[a + off]);
+            }
+            barrier();
+        }
+        if (t_sub == 0u && head_idx < group) {
+            sm[head_idx] = red[head_idx * 16u];
+        }
+        barrier();
+
+        float lsum = 0.0;
+        if (head_idx < group) {
+            float M = sm[head_idx];
+            for (uint s = t_sub; s < n_splits; s += 16u) {
+                uint mi = s * group + head_idx;
+                float ms = tile_scores[mi];
+                float a = 0.0;
+                if (ms != uintBitsToFloat(0xff800000u)) {
+                    a = exp(ms - M);
+                }
+                tile_scores[mi] = a;
+                lsum += tile_scores[256u + mi] * a;
+            }
+        }
+        red[lid] = lsum;
+        barrier();
+        for (uint off = 8u; off > 0u; off >>= 1u) {
+            if (t_sub < off) {
+                uint a = head_idx * 16u + t_sub;
+                red[a] = red[a] + red[a + off];
+            }
+            barrier();
+        }
+        if (t_sub == 0u && head_idx < group) {
+            sl[head_idx] = 1.0 / red[head_idx * 16u];
+        }
+        barrier();
+
+        uint hps = 128u / head_dim;
+        uint d_lane = lid % head_dim;
+        uint sub = lid / head_dim;
+        for (uint slot = 0u; slot < MAX_GROUP; ++slot) {
+            uint g = sub + slot * hps;
+            if (g < group) {
+                float total = 0.0;
+                for (uint s = 0u; s < n_splits; ++s) {
+                    uint base = (kv * n_splits + s) * block_stride;
+                    total += scores[base + 2u * group + g * head_dim + d_lane] * tile_scores[s * group + g];
+                }
+                outv[(kv * group + g) * head_dim + d_lane] = total * sl[g];
+            }
+        }
+        return;
     }
 
-    uint t_lane = lid / D_LANES;
-    uint d_lane = lid % D_LANES;
-    uint d_slice = (head_dim + D_LANES - 1u) / D_LANES;
-
-    float m_i = uintBitsToFloat(0xff800000u);
-    float l_i = 0.0;
-    float acc[MAX_D_SLICE];
-    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
-        acc[k] = 0.0;
+    uint split = gl_WorkGroupID.y;
+    uint pos = params[1];
+    uint t_start = 0u;
+    uint t_end = pos;
+    if (mode == 1u) {
+        uint chunk = (pos + n_splits) / n_splits;
+        t_start = split * chunk;
+        uint e = t_start + chunk - 1u;
+        if (e < pos) {
+            t_end = e;
+        }
+    }
+    bool has_work = t_start <= pos;
+    if (!has_work) {
+        t_end = t_start;
     }
 
-    uint tile_base = 0u;
-    while (tile_base <= pos) {
-        // Phase A: one score per position of the tile, parallel over t.
-        uint t = tile_base + lid;
-        if (t <= pos) {
+    uint hps = 128u / head_dim;
+    uint d_lane = lid % head_dim;
+    uint sub = lid / head_dim;
+
+    if (lid < MAX_GROUP) {
+        sm[lid] = uintBitsToFloat(0xff800000u);
+        sl[lid] = 0.0;
+        salpha[lid] = 0.0;
+    }
+    uint q_total = head_dim * MAX_GROUP;
+    for (uint idx = lid; idx < q_total; idx += 128u) {
+        uint j = idx / MAX_GROUP;
+        uint g = idx % MAX_GROUP;
+        float v = 0.0;
+        if (g < group) {
+            v = q[(kv * group + g) * head_dim + j];
+        }
+        q_sh[j * 2u + (g >> 2u)][g & 3u] = v;
+    }
+    barrier();
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    uint tile_base = t_start;
+    while (has_work && tile_base <= t_end) {
+        uint len = t_end - tile_base + 1u;
+        if (len > TILE) {
+            len = TILE;
+        }
+
+        // Phase A: one K row load feeds all group head dot products.
+        if (lid < len) {
+            uint t = tile_base + lid;
             uint page = pages[t];
             uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
-            float dot = 0.0;
+            vec4 d0 = vec4(0.0);
+            vec4 d1 = vec4(0.0);
             for (uint j = 0u; j < head_dim; ++j) {
-                dot += q[q_base + j] * keys[kbase + j];
+                float kval = keys[kbase + j];
+                uint qb = j * 2u;
+                d0 += q_sh[qb] * kval;
+                d1 += q_sh[qb + 1u] * kval;
             }
-            tile_scores[lid] = dot * p.scale;
+            tile_scores[0u * TILE + lid] = d0.x * p.scale;
+            tile_scores[1u * TILE + lid] = d0.y * p.scale;
+            tile_scores[2u * TILE + lid] = d0.z * p.scale;
+            tile_scores[3u * TILE + lid] = d0.w * p.scale;
+            tile_scores[4u * TILE + lid] = d1.x * p.scale;
+            tile_scores[5u * TILE + lid] = d1.y * p.scale;
+            tile_scores[6u * TILE + lid] = d1.z * p.scale;
+            tile_scores[7u * TILE + lid] = d1.w * p.scale;
         }
         barrier();
 
-        // Phase B: online softmax update over this lane's 8 tile positions.
-        for (uint u = 0u; u < TILE / T_LANES; ++u) {
-            uint tt = tile_base + t_lane + u * T_LANES;
-            if (tt <= pos) {
-                float s = tile_scores[tt - tile_base];
-                float new_m = max(m_i, s);
-                float alpha = 0.0;
-                if (l_i > 0.0) {
-                    alpha = exp(m_i - new_m);
+        // Phase W: 16 lanes per head compute the tile max and online update.
+        uint head_idx = lid / 16u;
+        uint t_sub = lid % 16u;
+        float lmax = uintBitsToFloat(0xff800000u);
+        if (head_idx < group) {
+            for (uint u = 0u; u < 8u; ++u) {
+                uint tp = t_sub + u * 16u;
+                if (tp < len) {
+                    lmax = max(lmax, tile_scores[head_idx * TILE + tp]);
                 }
-                float beta = exp(s - new_m);
-                m_i = new_m;
-                l_i = l_i * alpha + beta;
-                uint page = pages[tt];
+            }
+        }
+        red[lid] = lmax;
+        barrier();
+        for (uint off = 8u; off > 0u; off >>= 1u) {
+            if (t_sub < off) {
+                uint a = head_idx * 16u + t_sub;
+                red[a] = max(red[a], red[a + off]);
+            }
+            barrier();
+        }
+        if (t_sub == 0u && head_idx < group) {
+            float old_m = sm[head_idx];
+            float new_m = max(old_m, red[head_idx * 16u]);
+            float alpha = 0.0;
+            if (sl[head_idx] > 0.0) {
+                alpha = exp(old_m - new_m);
+            }
+            sm[head_idx] = new_m;
+            salpha[head_idx] = alpha;
+        }
+        barrier();
+
+        float lsum = 0.0;
+        if (head_idx < group) {
+            float hm = sm[head_idx];
+            for (uint u = 0u; u < 8u; ++u) {
+                uint tp = t_sub + u * 16u;
+                if (tp < len) {
+                    uint idx = head_idx * TILE + tp;
+                    float w = exp(tile_scores[idx] - hm);
+                    tile_scores[idx] = w;
+                    lsum += w;
+                }
+            }
+        }
+        red[lid] = lsum;
+        barrier();
+        for (uint off = 8u; off > 0u; off >>= 1u) {
+            if (t_sub < off) {
+                uint a = head_idx * 16u + t_sub;
+                red[a] = red[a] + red[a + off];
+            }
+            barrier();
+        }
+        if (t_sub == 0u && head_idx < group) {
+            sl[head_idx] = sl[head_idx] * salpha[head_idx] + red[head_idx * 16u];
+        }
+
+        // Phase V: one V row element per lane feeds every owned head.
+        if (hps == 1u) {
+            acc0 *= vec4(salpha[0], salpha[1], salpha[2], salpha[3]);
+            acc1 *= vec4(salpha[4], salpha[5], salpha[6], salpha[7]);
+            for (uint u = 0u; u < len; ++u) {
+                uint t = tile_base + u;
+                uint page = pages[t];
                 uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + d_lane;
-                for (uint k = 0u; k < MAX_D_SLICE; ++k) {
-                    if (k < d_slice) {
-                        acc[k] = acc[k] * alpha + beta * values[vbase + k * D_LANES];
-                    }
-                }
+                float vv = values[vbase];
+                vec4 w0 = vec4(tile_scores[0u * TILE + u], tile_scores[1u * TILE + u],
+                               tile_scores[2u * TILE + u], tile_scores[3u * TILE + u]);
+                vec4 w1 = vec4(tile_scores[4u * TILE + u], tile_scores[5u * TILE + u],
+                               tile_scores[6u * TILE + u], tile_scores[7u * TILE + u]);
+                acc0 += w0 * vv;
+                acc1 += w1 * vv;
+            }
+        } else {
+            uint gbase = sub;
+            acc0 *= vec4(salpha[gbase], salpha[gbase + 2u], salpha[gbase + 4u], salpha[gbase + 6u]);
+            for (uint u = 0u; u < len; ++u) {
+                uint t = tile_base + u;
+                uint page = pages[t];
+                uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + d_lane;
+                float vv = values[vbase];
+                vec4 w0 = vec4(tile_scores[gbase * TILE + u], tile_scores[(gbase + 2u) * TILE + u],
+                               tile_scores[(gbase + 4u) * TILE + u], tile_scores[(gbase + 6u) * TILE + u]);
+                acc0 += w0 * vv;
             }
         }
         barrier();
-        tile_base = tile_base + TILE;
-    }
-
-    // Publish per-t-lane state and partial output (d_lane 0 owns the scalars;
-    // every lane owns the partial accumulation of its d-slice).
-    if (d_lane == 0u) {
-        red_m[t_lane] = m_i;
-        red_l[t_lane] = l_i;
-    }
-    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
-        if (k < d_slice) {
-            uint d = d_lane + k * D_LANES;
-            if (d < head_dim) {
-                red_acc[t_lane * 128u + d] = acc[k];
-            }
-        }
+        tile_base += TILE;
     }
     barrier();
 
-    // Tree max across the 16 t-lanes.
-    for (uint off = 8u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            red_m[lid] = max(red_m[lid], red_m[lid + off]);
-        }
-        barrier();
-    }
-    float M = red_m[0];
-
-    // Rescale each t-lane's partial state to the global max.
-    float alpha_g = 0.0;
-    if (l_i > 0.0) {
-        alpha_g = exp(m_i - M);
-    }
-    l_i = l_i * alpha_g;
-    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
-        if (k < d_slice) {
-            uint d = d_lane + k * D_LANES;
-            if (d < head_dim) {
-                acc[k] = acc[k] * alpha_g;
-                red_acc[t_lane * 128u + d] = acc[k];
+    if (mode == 0u) {
+        uint base_head = kv * group;
+        if (hps == 1u) {
+            if (0u < group) {
+                outv[(base_head + 0u) * head_dim + d_lane] = acc0.x / sl[0];
+            }
+            if (1u < group) {
+                outv[(base_head + 1u) * head_dim + d_lane] = acc0.y / sl[1];
+            }
+            if (2u < group) {
+                outv[(base_head + 2u) * head_dim + d_lane] = acc0.z / sl[2];
+            }
+            if (3u < group) {
+                outv[(base_head + 3u) * head_dim + d_lane] = acc0.w / sl[3];
+            }
+            if (4u < group) {
+                outv[(base_head + 4u) * head_dim + d_lane] = acc1.x / sl[4];
+            }
+            if (5u < group) {
+                outv[(base_head + 5u) * head_dim + d_lane] = acc1.y / sl[5];
+            }
+            if (6u < group) {
+                outv[(base_head + 6u) * head_dim + d_lane] = acc1.z / sl[6];
+            }
+            if (7u < group) {
+                outv[(base_head + 7u) * head_dim + d_lane] = acc1.w / sl[7];
+            }
+        } else {
+            uint g0 = sub;
+            if (g0 < group) {
+                outv[(base_head + g0) * head_dim + d_lane] = acc0.x / sl[g0];
+            }
+            if (g0 + 2u < group) {
+                outv[(base_head + g0 + 2u) * head_dim + d_lane] = acc0.y / sl[g0 + 2u];
+            }
+            if (g0 + 4u < group) {
+                outv[(base_head + g0 + 4u) * head_dim + d_lane] = acc0.z / sl[g0 + 4u];
+            }
+            if (g0 + 6u < group) {
+                outv[(base_head + g0 + 6u) * head_dim + d_lane] = acc0.w / sl[g0 + 6u];
             }
         }
-    }
-    if (d_lane == 0u) {
-        red_l[t_lane] = l_i;
-    }
-    barrier();
-
-    // Tree sum for the softmax denominator.
-    for (uint off = 8u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            red_l[lid] = red_l[lid] + red_l[lid + off];
+        if (lid == 0u) {
+            scores[kv] = 0.0;
         }
-        barrier();
-    }
-    float inv_sum = 1.0 / red_l[0];
-
-    // Balanced reduction of the partial outputs across the 16 t-lanes.
-    if (lid < head_dim) {
-        float a0 = red_acc[0u * 128u + lid];
-        float a1 = red_acc[1u * 128u + lid];
-        float a2 = red_acc[2u * 128u + lid];
-        float a3 = red_acc[3u * 128u + lid];
-        float a4 = red_acc[4u * 128u + lid];
-        float a5 = red_acc[5u * 128u + lid];
-        float a6 = red_acc[6u * 128u + lid];
-        float a7 = red_acc[7u * 128u + lid];
-        float a8 = red_acc[8u * 128u + lid];
-        float a9 = red_acc[9u * 128u + lid];
-        float a10 = red_acc[10u * 128u + lid];
-        float a11 = red_acc[11u * 128u + lid];
-        float a12 = red_acc[12u * 128u + lid];
-        float a13 = red_acc[13u * 128u + lid];
-        float a14 = red_acc[14u * 128u + lid];
-        float a15 = red_acc[15u * 128u + lid];
-        float s0 = (a0 + a1) + (a2 + a3);
-        float s1 = (a4 + a5) + (a6 + a7);
-        float s2 = (a8 + a9) + (a10 + a11);
-        float s3 = (a12 + a13) + (a14 + a15);
-        float total = (s0 + s1) + (s2 + s3);
-        outv[q_base + lid] = total * inv_sum;
+    } else {
+        uint block_stride = 2u * group + group * head_dim;
+        uint base = (kv * n_splits + split) * block_stride;
+        if (lid < group) {
+            scores[base + lid] = sm[lid];
+            scores[base + group + lid] = sl[lid];
+        }
+        uint pacc = base + 2u * group;
+        if (hps == 1u) {
+            if (0u < group) {
+                scores[pacc + 0u * head_dim + d_lane] = acc0.x;
+            }
+            if (1u < group) {
+                scores[pacc + 1u * head_dim + d_lane] = acc0.y;
+            }
+            if (2u < group) {
+                scores[pacc + 2u * head_dim + d_lane] = acc0.z;
+            }
+            if (3u < group) {
+                scores[pacc + 3u * head_dim + d_lane] = acc0.w;
+            }
+            if (4u < group) {
+                scores[pacc + 4u * head_dim + d_lane] = acc1.x;
+            }
+            if (5u < group) {
+                scores[pacc + 5u * head_dim + d_lane] = acc1.y;
+            }
+            if (6u < group) {
+                scores[pacc + 6u * head_dim + d_lane] = acc1.z;
+            }
+            if (7u < group) {
+                scores[pacc + 7u * head_dim + d_lane] = acc1.w;
+            }
+        } else {
+            uint g0 = sub;
+            if (g0 < group) {
+                scores[pacc + g0 * head_dim + d_lane] = acc0.x;
+            }
+            if (g0 + 2u < group) {
+                scores[pacc + (g0 + 2u) * head_dim + d_lane] = acc0.y;
+            }
+            if (g0 + 4u < group) {
+                scores[pacc + (g0 + 4u) * head_dim + d_lane] = acc0.z;
+            }
+            if (g0 + 6u < group) {
+                scores[pacc + (g0 + 6u) * head_dim + d_lane] = acc0.w;
+            }
+        }
     }
 }

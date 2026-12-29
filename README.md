@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-2.15%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-2.18%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 2,253,512 B (`2.15 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**. Supports **4 architectures**: `qwen2`, `qwen3moe`, `qwen35` (hybrid Gated DeltaNet), and `gemma4` (SWA + MQA).
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 2,283,176 B (`2.18 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**. Supports **4 architectures** (`qwen2`, `qwen3moe`, `qwen35` hybrid Gated DeltaNet, `gemma4` SWA + MQA) plus a **pure-Helios OpenAI-compatible HTTP server** (`hl/server.hl` built on `std::http` + `std::json`).
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `Qwen3.5-9B` (`qwen35` hybrid) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | `Qwen3-30B-A3B` MoE (dual-GPU) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`395.1–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`47.4 tok/s`** *(`33.1` @ `8k`, `25.5` @ `16k`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** (`auto`) / **`78.44 tok/s`** (`DPM high`, `17.28 GiB`) | **`2,253,512 B` (`2.15 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`395.1–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`47.4 tok/s`** *(`33.1` @ `8k`, `25.5` @ `16k`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** (`auto`) / **`78.44 tok/s`** (`DPM high`, `17.28 GiB`) | **`2,283,176 B` (`2.18 MiB`)** |
 | **`gemma-4-12b-it` (`gemma4`, `.hl`)** | — | — | — | **`33.6–33.8 tok/s`** *(`18.1` @ `8k`, `449.3 MiB` KV, `-71%` vs `14B`)* | — | — | — | *(same binary)* |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | — | `30.03 tok/s` | — | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | — | *(rejects bare `.gguf`)* | — | — | `8,800 MiB` (`8.8 GB`) |
@@ -72,6 +72,10 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16`
 
 > **Instrumentation finding (Phase 12 — confirmed live with `DPM high`):** With RX 6700 XT locked to `power_dpm_force_performance_level=high`, `dev1` dropped from **`12.083 → 6.475 ms/tok`** (`dev0 = 6.159 ms/tok`, `xfer = 0.166 ms/tok`), lifting solo **`Qwen3-30B-A3B`** straight to **`78.44 tok/s`** (`decode_ms = 815.9 ms`, `load_ms = 26.8 s`) — **`2.61×` faster than `llama.cpp` CUDA runs dense `14B` (`30.03 tok/s`)**! Under default `auto` DPM, the `~6 ms` RTX idle gap drops `sclk` to `500 MHz` (`50.4–59.3 tok/s`).
 
+> **Phase 15A batched prefill (`batch <= 16`):** `Qwen3.5-9B` (`qwen35`) jumped **`4.83×`** at `4k` (`97.1 → 20.1 s`), **`4.00×`** at `8k` (`213.1 → 53.2 s`), and **`5.14×`** on `NEEDLE 3072` (`71.4 → 13.9 s`, `222.1 tok/s`); `gemma-4-12b-it` (`gemma4`) jumped **`2.98×`** at `4k` (`164.3 → 55.1 s`), **`2.61×`** at `8k` (`372.9 → 142.6 s`), and **`3.13×`** on `NEEDLE 3072` (`118.4 → 37.8 s`). Both keep **100% verbatim `"velvet glacier"` recall** and zero decode regression.
+
+> **Phase 15B OpenAI HTTP server:** [`hl/server.hl`](hl/README_SERVER.md) exposes `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `/v1/completions`, and `/completion` using native `std::http` + `std::json` (`loopback` default, fail-closed `400`/`404` JSON errors).
+
 ---
 
 ## Requirements
@@ -89,7 +93,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~2.15 MiB)
+# Compile native binary (~2.18 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -127,7 +131,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `130 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `145 functions, 0 diagnostics` under `with sys, fs`, and `hl/server.hl` passes with `25 functions, 0 diagnostics`.
 
 ---
 

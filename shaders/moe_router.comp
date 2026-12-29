@@ -1,88 +1,171 @@
-// MoE router: router logits dot + softmax + top-k + renorm.
+// MoE router: fused FFN RMSNorm + router logits dot + softmax + top-k + renorm.
+//
+// One workgroup of 512 threads processes one token (grid.x = token index; the
+// single-token path uses grid [1,1,1] on token 0).
 //
 // Bindings:
-//   0 x        (f32[n_embd] viewed as vec4, already ffn_norm-ed)
+//   0 x        (f32[batch * n_embd] viewed as vec4, raw residual stream)
 //   1 router   (f32[n_experts * n_embd] viewed as vec4, row-major per expert)
-//   2 out_idx  (u32[top_k], selected expert ids, descending probability)
-//   3 out_w    (f32[top_k], renormalized routing weights)
+//   2 out_idx  (u32[batch * top_k], selected expert ids, descending probability)
+//   3 out_w    (f32[batch * top_k], renormalized routing weights)
+//   4 gamma    (f32[n_embd] viewed as vec4, ffn_norm.weight)
+//   5 norm_out (f32[batch * n_embd] viewed as vec4, RMSNorm result)
 //
-// Push constants: n_embd, n_experts, top_k, pad.
+// Push constants: n_embd, n_experts, top_k, pad, eps, pad, pad, pad (32 B).
 //
-// One workgroup of 256 threads computes one logit per thread (n_experts <= 256),
-// softmaxes in f32, then selects the `top_k` largest probabilities and
-// renormalizes them to sum to 1.
+// The first phase computes the RMSNorm into `norm_out` (and shared memory),
+// the second computes one logit per expert with four (or two) threads per
+// expert, and the last phase runs the f32 softmax in deterministic ascending
+// order while selecting the top-k with a parallel shared-memory reduction.
 #version 450
 
-layout(local_size_x = 256) in;
+layout(local_size_x = 512) in;
 
 layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
 layout(std430, binding = 1) readonly buffer Router { vec4 w4[]; };
 layout(std430, binding = 2) writeonly buffer OutIdx { uint idx[]; };
 layout(std430, binding = 3) writeonly buffer OutW { float wts[]; };
+layout(std430, binding = 4) readonly buffer Gamma { vec4 g4[]; };
+layout(std430, binding = 5) writeonly buffer NormOut { vec4 norm4[]; };
 
 layout(push_constant) uniform Params {
     uint n_embd;
     uint n_experts;
     uint top_k;
     uint pad;
+    float eps;
+    uint pad2;
+    uint pad3;
+    uint pad4;
 } p;
 
+shared vec4 norm_s[512];
+shared float partial[512];
 shared float logits[256];
 shared float probs[256];
-shared uint taken[256];
-shared float sel_value[16];
+shared float red_val[256];
+shared uint red_idx[256];
 shared uint sel_idx[16];
+shared float sel_value[16];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.x;
     uint n4 = p.n_embd >> 2u;
-    if (lid < p.n_experts) {
-        uint row = lid * n4;
-        float acc = 0.0;
-        for (uint i = 0u; i < n4; ++i) {
-            acc += dot(w4[row + i], x4[i]);
-        }
-        logits[lid] = acc;
+    uint xoff = token * n4;
+
+    // 1. RMSNorm over the token, storing both shared and norm_out.
+    float sq = 0.0;
+    for (uint i = lid; i < n4; i += 512u) {
+        vec4 v = x4[xoff + i];
+        sq += dot(v, v);
     }
-    taken[lid] = 0u;
+    partial[lid] = sq;
     barrier();
+    for (uint off = 256u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(partial[0] / float(p.n_embd) + p.eps);
+    for (uint i = lid; i < n4; i += 512u) {
+        vec4 nv = x4[xoff + i] * inv * g4[i];
+        norm_s[i] = nv;
+        norm4[xoff + i] = nv;
+    }
+    barrier();
+
+    // 2. Router logits: 4 threads per expert when n_experts <= 128, else 2.
+    bool wide = p.n_experts <= 128u;
+    uint tpe = wide ? 4u : 2u;
+    uint e = wide ? (lid >> 2u) : (lid >> 1u);
+    uint sub = wide ? (lid & 3u) : (lid & 1u);
+    float acc = 0.0;
+    if (e < p.n_experts) {
+        uint row = e * n4;
+        for (uint i = sub; i < n4; i += tpe) {
+            acc += dot(w4[row + i], norm_s[i]);
+        }
+    }
+    partial[lid] = acc;
+    barrier();
+    if (sub == 0u && e < p.n_experts) {
+        float s = partial[lid];
+        if (wide) {
+            s += partial[lid + 1u];
+            s += partial[lid + 2u];
+            s += partial[lid + 3u];
+        } else {
+            s += partial[lid + 1u];
+        }
+        logits[e] = s;
+    }
+    barrier();
+
+    // 3. Softmax in ascending expert order (deterministic, matches serial).
     if (lid == 0u) {
         float maxv = logits[0];
-        for (uint e = 1u; e < p.n_experts; ++e) {
-            float v = logits[e];
+        for (uint i = 1u; i < p.n_experts; ++i) {
+            float v = logits[i];
             if (v > maxv) {
                 maxv = v;
             }
         }
         float sum_all = 0.0;
-        for (uint e = 0u; e < p.n_experts; ++e) {
-            float ex = exp(logits[e] - maxv);
-            probs[e] = ex;
+        for (uint i = 0u; i < p.n_experts; ++i) {
+            float ex = exp(logits[i] - maxv);
+            probs[i] = ex;
             sum_all += ex;
         }
-        float sum_sel = 0.0;
-        for (uint k = 0u; k < p.top_k; ++k) {
-            uint best = 0u;
-            float bestv = -1.0;
-            bool have = false;
-            for (uint e = 0u; e < p.n_experts; ++e) {
-                if (taken[e] == 0u) {
-                    float v = probs[e];
-                    if (!have || v > bestv) {
-                        have = true;
-                        bestv = v;
-                        best = e;
-                    }
+    }
+    barrier();
+
+    // 4. Parallel top-k over the shared probabilities; ties keep lower index.
+    float my_val = -1.0;
+    if (lid < p.n_experts) {
+        my_val = probs[lid];
+    }
+    for (uint k = 0u; k < p.top_k; ++k) {
+        if (lid < 256u) {
+            red_val[lid] = my_val;
+            red_idx[lid] = (lid < p.n_experts) ? lid : 0xffffffffu;
+        }
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                float v1 = red_val[lid];
+                float v2 = red_val[lid + off];
+                uint i1 = red_idx[lid];
+                uint i2 = red_idx[lid + off];
+                if (v2 > v1 || (v2 == v1 && i2 < i1)) {
+                    red_val[lid] = v2;
+                    red_idx[lid] = i2;
                 }
             }
-            taken[best] = 1u;
-            sel_idx[k] = best;
-            sel_value[k] = bestv;
-            sum_sel += bestv;
+            barrier();
         }
+        uint winner = red_idx[0];
+        float winval = red_val[0];
+        if (lid == 0u) {
+            sel_idx[k] = winner;
+            sel_value[k] = winval;
+        }
+        if (lid == winner) {
+            my_val = -1.0;
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float sum_sel = 0.0;
         for (uint k = 0u; k < p.top_k; ++k) {
-            idx[k] = sel_idx[k];
-            wts[k] = sel_value[k] / sum_sel;
+            sum_sel += sel_value[k];
+        }
+        uint base = token * p.top_k;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            idx[base + k] = sel_idx[k];
+            wts[base + k] = sel_value[k] / sum_sel;
         }
     }
 }

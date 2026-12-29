@@ -1,3 +1,150 @@
+# Pure Helios (`.hl`) Phase 14 — `gemma-4-12b-it` (`gemma4` SWA + MQA Full Attention)
+
+Pure Helios (`.hl`) now runs **`gemma4`** (`gemma-4-12b-it-Q4_K_M.gguf`, `6.63 GiB`,
+`48` layers = `40` sliding-window attention layers + `8` full-attention MQA layers,
+`262,144` vocab, tied output head) on a single **RTX 4060 Ti 16 GB**, completing a
+4-family local LLM engine (`qwen2`, `qwen3moe`, `qwen35`, `gemma4`) in the same
+`~2.15 MiB` zero-C/CUDA/ROCm binary. Native Gemma4 SWA ring buffers + MQA KV use
+`449.25 MiB` at `8192` context (`f16`), `-71.0%` vs dense `14B` (`1551.0 MiB`).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | Parses `gemma4` metadata including the per-layer `attention.head_count_kv` and `attention.sliding_window_pattern` arrays, `attention.sliding_window`, `key_length[_swa]`, `value_length[_swa]`, `rope.dimension_count[_swa]`, `rope.freq_base[_swa]`, `attention.layer_norm_rms_epsilon`, `final_logit_softcapping`, `tokenizer.ggml.bos/eos_token_id`, and validates `shared_kv_layers=0` / per-layer embedding dim `0`. Adds `gemma4_is_swa`, `gemma4_head_dim`, `gemma4_head_count_kv` helpers and `▁` decoding in `decode_token`. `qwen2`/`qwen3moe`/`qwen35` parsing is unchanged. |
+| `hl/runner.hl` | Adds the `gemma4` single-GPU path: Q4_K/Q6_K-only uploads, mixed SWA/full layer loader, combined SWA ring (`min(capacity,1024)`) + full MQA KV allocator, recorded forward with Q/K RMSNorm + NeoX RoPE (SWA `theta=10k` full `theta=1M` proportional first 64 pairs), unit-RMS V norm (K-as-V raw K projection on full layers), attention scale `1.0`, GeGLU FFN, `post_attention_norm` / `post_ffw_norm` residual updates, `layer_output_scale`, `sqrt(n_embd)` embedding scaling, tied `token_embd` output head (2D matvec grid for `262,144` vocab), `bos=2`/`eos=106`, and Gemma4 pre-tokenized P1/P2/NEEDLE prompts. |
+| `shaders/geglu.{comp,spv}` | New GeGLU activation (`gelu_tanh(gate) * up`). |
+| `shaders/gemma4_qk_norm.{comp,spv}` | New `MODE=0` Q/K RMSNorm + NeoX RoPE + parameterless V RMSNorm + KV store (`f32`/packed `f16`), and `MODE=1` post-norm + residual add + scalar layer scale. |
+| `shaders/gemma4_attn.{comp,spv}` | New per-query-head causal attention with sliding-window ring (`window=0` full) and GQA/MQA (`n_head_kv=1` full, `head_dim=256/512`), `f16`/`f32` KV. |
+
+## Metadata verified from the GGUF (`gemma-4-12b-it-Q4_K_M.gguf`)
+
+- `general.architecture = "gemma4"`, `block_count = 48`, `embedding_length = 3840`,
+  `feed_forward_length = 15360`, `head_count = 16`, `context_length = 262144`,
+  `vocab = 262144`, `bos = 2`, `eos = 106`, `final_logit_softcapping = 30.0`,
+  `layer_norm_rms_epsilon = 1e-6`, `sliding_window = 1024`, `shared_kv_layers = 0`.
+- Quant types: ONLY `F32` `338`, `Q4_K` `285`, `Q6_K` `44` (no new quant kernels).
+- `40` SWA layers: `head_count_kv = 8`, `head_dim = 256`, `kv_dim = 2048`,
+  `rope_dim = 256`, `rope_freq_base_swa = 10000`, `attn_v` present (`Q4_K`/`Q6_K`).
+- `8` full MQA layers (`blk.5,11,17,23,29,35,41,47`): `head_count_kv = 1`,
+  `head_dim = 512`, `kv_dim = 512`, `rope_dim = 512`, `rope_freq_base = 1e6`,
+  no `attn_v.weight` (K-as-V tied projection), `rope_freqs.weight [256]` with
+  `64` active proportional pairs (`1.0` then `1e30`).
+- Per-layer extras: `attn_q_norm`/`attn_k_norm` (`head_dim`), `post_attention_norm`,
+  `ffn_norm`, `post_ffw_norm`, `layer_output_scale.weight [1]`.
+- Tied head: no `output.weight`; reuses `token_embd.weight` `Q4_K [3840, 262144]`.
+- Tokenizer: `tokenizer.ggml.model = "gemma4"` BPE with `▁` word spacing.
+  Pre-tokenized prompts include BOS `2`:
+  - P1 `"The capital of France is"`: `2, 818, 5279, 529, 7001, 563`
+  - P2 `"fn fibonacci(n: u64) -> u64 {"`: `2, 15059, 10779, 78113, 236769, 236749, 236787, 559, 236825, 236812, 236768, 3921, 559, 236825, 236812, 642`
+  - NEEDLE fact `"The secret password is velvet glacier."` and cloze query
+    `"The secret password is"` (`velvet glacier` = `49757, 80394`).
+
+## Commands
+
+```sh
+M=/home/cmarin78/Documents/Projects/pi/models/gemma-4-12b-it-Q4_K_M.gguf
+# P1 / P2 (64 tokens max, temp=0, default f32 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --max-tokens 64
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P2 --max-tokens 64
+# Long-context sweep (f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --prompt-len 4096 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --prompt-len 8192 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+# NEEDLE recall (3072-token haystack, f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt NEEDLE --prompt-len 3072 \
+  --max-tokens 32 --kv-dtype f16 --no-print-prompt
+```
+
+## Verification evidence (Phase 14)
+
+- `spirv-val --target-env vulkan1.0`: PASS on `shaders/geglu.spv`,
+  `shaders/gemma4_attn.spv`, `shaders/gemma4_qk_norm.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (130 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `2,253,512 B` (`2.15 MiB`).
+
+### Regression parity (final binary, greedy, byte-identical `generated_ids`)
+
+| Model / Prompt | Mode | `tok/s` | IDs |
+|---|---|---:|---|
+| `0.5B Q8_0` P1 | default 16 tok | `395.07` (HEAD same-machine `380.11`) | byte-identical 16 IDs (`12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879`) |
+| `7B Q4_K_M` P2 | dual `k=6`, 64 tok | `157.27` (HEAD same-machine `160.66`) | byte-identical 64 IDs (`gamma 0.7222`, starts `442, 308, 86117, 131620, ...`) |
+| `Qwen3-30B-A3B` P1 | dual-GPU `DPM auto`, 64 tok | `56.50` (HEAD same-machine `49.04`) | byte-identical 64 IDs (`split_layer: 30`, `split_auto_vram_guard: 1`) |
+| `Qwen3.5-9B` P1 | 64 tok | `47.39` (HEAD same-machine `47.48`) | byte-identical 64 IDs (starts `11751, 13, 198, 760, 6511, ...`) |
+
+### `gemma-4-12b-it` live E2E (single RTX 4060 Ti, greedy, `temp=0`)
+
+| Run | KV | `kv_mib` | ctx / prompt | generated | `load_ms` | `prefill_ms` / tok/s | `decode_ms` | `tok/s` |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| `P1` (64 max, f32, ctx 80) | f32 | `52.50` | `80` / `6` | `13` (EOS `106`) | `9253.057` | `408.585` / `14.68` | `386.124` | `33.67` |
+| `P2` (64, f32, ctx 96) | f32 | `63.00` | `96` / `16` | `64` | `7542.976` | `683.412` / `23.41` | `1893.832` | `33.79` |
+| `4096` (64, f16, ctx 4176) | f16 | `385.25` | `4176` / `4096` | `64` | `9673.688` | `164286.726` / `24.93` | `2899.362` | `22.07` |
+| `8192` (64, f16, ctx 8272) | f16 | `449.25` | `8272` / `8192` | `64` | `10096.698` | `372905.328` / `21.97` | `3536.696` | `18.10` |
+| `NEEDLE 3072` (32, f16, ctx 3120) | f16 | `368.75` | `3120` / `3068` | `32` | `9708.955` | `118353.669` / `25.92` | `1348.158` | `23.74` |
+
+KV split: `320.0 MiB` fixed for the `40` SWA layers (`40 * 1024 * 2048 * 2 B * 2`)
++ full MQA for the `8` layers (`8 * ctx * 512 * 2 B * 2`): `48.75 / 65.25 /
+129.25 MiB` at the `NEEDLE 3072` / `4096` / `8192` allocations.
+
+Literal `generated_text`:
+
+- `P1` (64 max; stopped at EOS `106` after 13 tokens):
+  ```
+   a<|channel>thought
+  <channel|>The capital of France is **Paris**.
+  ```
+- `P2` (64 tokens):
+  ```
+  <|channel><|channel>
+  <|channel>thought
+  <channel|>I cannot hear any audio because you haven't provided a file or a link yet.
+
+  Please **upload an audio file** (MP3, WAV, etc.) or **provide a link** to the audio you would like me to transcribe, and I will be happy to help
+  ```
+- `4096` (f16, 64 tokens):
+  ```
+  The capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france
+  ```
+- `8192` (f16, 64 tokens):
+  ```
+   capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france isThe capital of france is
+  ```
+- `NEEDLE 3072` (f16, 32 tokens):
+  ```
+   velvet glacier. The secret password is velvet glacier. The secret password is velvet glacier. The password is velvet glacier. The secret password is velvet glacier. The secret
+  ```
+  (`velvet glacier` = generated IDs `49757, 80394`, verbatim recall).
+
+Reference validation: on the exact P1/P2 token IDs and NEEDLE haystack, the local
+`llama.cpp` gemma4 build produces the same greedy P1 13-token sequence and P2 first
+20 tokens. Gemma4's raw IT prompt has a near-tie between newline and `<turn|>` at
+the end of the question; the NEEDLE query is therefore a cloze prefix
+`"The secret password is"`, which the same model answers with `49757, 80394`
+(`velvet glacier`) instead of stopping.
+
+### Honest comparison vs `Qwen3.5-9B` and dense `14B` at `8192` (`f16` KV, 64 tok)
+
+| Model at `8192` | KV (`MiB`) | + extra state (`MiB`) | Total (`MiB`) | `prefill_ms` / tok/s | `decode_ms` | `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Gemma4-12B` (`gemma4`, SWA+MQA) | `449.25` | — | `449.25` | `372905.328` / `21.97` | `3536.696` | `18.10` |
+| `Qwen3.5-9B` (`qwen35`) | `258.5` | `50.25` | `308.75` | `213054.050` / `38.45` | `1932.946` | `33.11` |
+| `Qwen2.5-14B Q4_K_M` (dense) | `1551.0` | — | `1551.0` | `65777.812` / `124.54` | `2818.043` | `22.71` |
+
+- Gemma4 native SWA+MQA KV is **`-71.0%`** vs dense `14B` at `8192`
+  (`449.25` vs `1551.0 MiB`, `-1101.75 MiB`) and **`+45.5%`** vs Qwen3.5-9B's
+  total state/KV (`308.75 MiB`), because all `40` SWA layers keep a `1024`-token
+  ring (`320 MiB` fixed) while only the `8` full MQA layers grow with context
+  (`129.25 MiB` at `8192`).
+- `Qwen3.5-9B` remains faster at `8192` (`33.11` vs `18.10 tok/s`) with smaller
+  total state; dense `14B` has batched prefill (`124.54` vs `21.97 tok/s`) and
+  `22.71 tok/s` decode, while Gemma4's token-by-token prefill and per-query-head
+  full-MQA attention dominate its long-context cost.
+
+---
+
 # Pure Helios (`.hl`) Phase 13 — `Qwen3.5-9B` (`qwen35` Hybrid Gated DeltaNet)
 
 Pure Helios (`.hl`) now runs **`qwen35`** (`Qwen3.5-9B-Q4_K_M.gguf`, `5.29 GiB`,

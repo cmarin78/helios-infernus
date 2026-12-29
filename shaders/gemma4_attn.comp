@@ -1,0 +1,138 @@
+// Gemma4 attention core: per-query-head causal attention with sliding-window
+// or full-context KV and GQA/MQA KV head sharing.
+//
+// Specialization constant id 0: KV_F16 (0 = f32 words, 1 = packed f16 pairs).
+//
+// Bindings:
+//   0 q       (f32[q_dim])
+//   1 keys    (u32 words)
+//   2 values  (u32 words)
+//   3 params  (u32[4]: [0] = current position)
+//   4 out     (f32[q_dim])
+//   5 scores  (f32[n_head * capacity])
+//
+// Push constants: n_head, n_head_kv, head_dim, kv_dim, layer_word_base,
+//                 kv_page_stride, window (0 = full), capacity.
+//
+// Grid: n_head workgroups of 128 invocations. Layer word base points at the
+// layer's region in the combined KV buffers; page = logical_pos % stride.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint KV_F16 = 0u;
+
+layout(std430, binding = 0) readonly buffer Q { float q[]; };
+layout(std430, binding = 1) readonly buffer Keys { uint keys[]; };
+layout(std430, binding = 2) readonly buffer Values { uint values[]; };
+layout(std430, binding = 3) readonly buffer TokenParams { uint params[]; };
+layout(std430, binding = 4) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 5) buffer Scores { float scores[]; };
+
+layout(push_constant) uniform Push {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint kv_dim;
+    uint base;
+    uint stride;
+    uint window;
+    uint capacity;
+} p;
+
+shared float red[128];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    if (h >= p.n_head) {
+        return;
+    }
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = p.head_dim;
+    uint half_dim = hd >> 1u;
+    uint group = p.n_head / p.n_head_kv;
+    uint kv = h / group;
+    uint pos = params[0];
+    uint start = 0u;
+    uint count = pos + 1u;
+    if (p.window != 0u && pos >= p.window) {
+        start = pos - p.window + 1u;
+        count = p.window;
+    }
+    uint scores_base = h * p.capacity;
+    uint qbase = h * hd;
+
+    // Phase 1: scaled dot products. Gemma4 uses attention scaling = 1.0.
+    for (uint t = lid; t < count; t += 128u) {
+        uint page = (start + t) % p.stride;
+        float dotv = 0.0;
+        if (KV_F16 != 0u) {
+            uint kbase = p.base + page * (p.kv_dim >> 1u) + kv * half_dim;
+            for (uint i = 0u; i < half_dim; ++i) {
+                vec2 kk = unpackHalf2x16(keys[kbase + i]);
+                dotv += q[qbase + i] * kk.x + q[qbase + i + half_dim] * kk.y;
+            }
+        } else {
+            uint kbase = p.base + page * p.kv_dim + kv * hd;
+            for (uint i = 0u; i < hd; ++i) {
+                dotv += q[qbase + i] * uintBitsToFloat(keys[kbase + i]);
+            }
+        }
+        scores[scores_base + t] = dotv;
+    }
+    barrier();
+
+    // Phase 2: softmax over the active window.
+    float lmax = -3.0e38;
+    for (uint t = lid; t < count; t += 128u) {
+        lmax = max(lmax, scores[scores_base + t]);
+    }
+    red[lid] = lmax;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] = max(red[lid], red[lid + off]);
+        }
+        barrier();
+    }
+    float m = red[0];
+    barrier();
+
+    float lsum = 0.0;
+    for (uint t = lid; t < count; t += 128u) {
+        float w = exp(scores[scores_base + t] - m);
+        scores[scores_base + t] = w;
+        lsum += w;
+    }
+    red[lid] = lsum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float inv_l = 1.0 / red[0];
+    barrier();
+
+    // Phase 3: weighted V sum; each thread owns NeoX pairs (pid, pid+half).
+    for (uint pid = lid; pid < half_dim; pid += 128u) {
+        float acc_a = 0.0;
+        float acc_b = 0.0;
+        for (uint t = 0u; t < count; ++t) {
+            float w = scores[scores_base + t];
+            uint page = (start + t) % p.stride;
+            if (KV_F16 != 0u) {
+                uint vbase = p.base + page * (p.kv_dim >> 1u) + kv * half_dim + pid;
+                vec2 vv = unpackHalf2x16(values[vbase]);
+                acc_a += w * vv.x;
+                acc_b += w * vv.y;
+            } else {
+                uint vbase = p.base + page * p.kv_dim + kv * hd + pid;
+                acc_a += w * uintBitsToFloat(values[vbase]);
+                acc_b += w * uintBitsToFloat(values[vbase + half_dim]);
+            }
+        }
+        outv[qbase + pid] = acc_a * inv_l;
+        outv[qbase + pid + half_dim] = acc_b * inv_l;
+    }
+}

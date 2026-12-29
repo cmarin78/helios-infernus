@@ -1,0 +1,192 @@
+// Gemma4 attention prep (MODE=0) and post-norm residual update (MODE=1).
+//
+// Specialization constants:
+//   id 0 MODE   : 0 = Q/K RMSNorm + NeoX RoPE + unit-RMS V norm + KV store,
+//                 1 = out = (residual + rmsnorm(src, gamma)) * scale.
+//   id 1 KV_F16 : 0 = f32 KV words, 1 = packed f16 word pairs.
+//
+// Bindings:
+//   0 q          (f32[q_dim] for MODE=0; src f32[n] for MODE=1)
+//   1 k          (f32[kv_dim])
+//   2 v          (f32[kv_dim], raw V projection or raw K for K-as-V layers)
+//   3 q_norm     (f32[head_dim])
+//   4 k_norm     (f32[head_dim])
+//   5 cos        (f32[head_dim / 2])
+//   6 sin        (f32[head_dim / 2])
+//   7 keys       (u32 words)
+//   8 values     (u32 words)
+//   9 params     (u32[4]: [0] = position)
+//  10 residual   (f32[n], read/write; MODE=1 output)
+//  11 gamma      (f32[n], MODE=1 post norm gamma)
+//
+// Push constants (32 B):
+//   MODE=0: n_head, n_head_kv, head_dim, kv_dim, layer_word_base,
+//           kv_page_stride, pad, eps_bits
+//   MODE=1: n_embd, 0, 0, 0, 0, 0, scale_bits, eps_bits
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint KV_F16 = 0u;
+
+layout(std430, binding = 0) buffer Q { float q[]; };
+layout(std430, binding = 1) buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer QNorm { float gq[]; };
+layout(std430, binding = 4) readonly buffer KNorm { float gk[]; };
+layout(std430, binding = 5) readonly buffer Cos { float cosv[]; };
+layout(std430, binding = 6) readonly buffer Sin { float sinv[]; };
+layout(std430, binding = 7) buffer Keys { uint keys[]; };
+layout(std430, binding = 8) buffer Values { uint values[]; };
+layout(std430, binding = 9) readonly buffer TokenParams { uint params[]; };
+layout(std430, binding = 10) buffer Residual { float residual[]; };
+layout(std430, binding = 11) readonly buffer Gamma { float gamma[]; };
+
+layout(push_constant) uniform Push {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+    uint e;
+    uint f;
+    uint g;
+    uint h;
+} p;
+
+shared float tmp[512];
+shared float red[128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (MODE == 0u) {
+        uint gid = gl_WorkGroupID.x;
+        uint n_head = p.a;
+        uint n_head_kv = p.b;
+        uint hd = p.c;
+        uint kv_dim = p.d;
+        uint base = p.e;
+        uint stride = p.f;
+        float eps = uintBitsToFloat(p.h);
+        uint total = n_head + n_head_kv;
+        if (gid >= total) {
+            return;
+        }
+        bool is_q = gid < n_head;
+        uint head = is_q ? gid : gid - n_head;
+        uint half_dim = hd >> 1u;
+        uint pos = params[0];
+        uint page = pos % stride;
+        uint qbase = head * hd;
+        uint kvbase = head * hd;
+
+        float ss = 0.0;
+        for (uint i = lid; i < hd; i += 128u) {
+            float val = is_q ? q[qbase + i] : k[kvbase + i];
+            tmp[i] = val;
+            ss += val * val;
+        }
+        red[lid] = ss;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                red[lid] += red[lid + off];
+            }
+            barrier();
+        }
+        float inv = 1.0 / sqrt(red[0] / float(hd) + eps);
+        for (uint i = lid; i < hd; i += 128u) {
+            float gamma = is_q ? gq[i] : gk[i];
+            tmp[i] = tmp[i] * inv * gamma;
+        }
+        barrier();
+
+        if (is_q) {
+            for (uint i = lid; i < half_dim; i += 128u) {
+                float a = tmp[i];
+                float b = tmp[i + half_dim];
+                float cv = cosv[i];
+                float sv = sinv[i];
+                q[qbase + i] = a * cv - b * sv;
+                q[qbase + i + half_dim] = b * cv + a * sv;
+            }
+            return;
+        }
+
+        if (KV_F16 != 0u) {
+            uint row16 = base + page * (kv_dim >> 1u) + head * half_dim;
+            for (uint i = lid; i < half_dim; i += 128u) {
+                float a = tmp[i];
+                float b = tmp[i + half_dim];
+                float cv = cosv[i];
+                float sv = sinv[i];
+                keys[row16 + i] = packHalf2x16(vec2(a * cv - b * sv, b * cv + a * sv));
+            }
+        } else {
+            uint row32 = base + page * kv_dim + head * hd;
+            for (uint i = lid; i < half_dim; i += 128u) {
+                float a = tmp[i];
+                float b = tmp[i + half_dim];
+                float cv = cosv[i];
+                float sv = sinv[i];
+                keys[row32 + i] = floatBitsToUint(a * cv - b * sv);
+                keys[row32 + i + half_dim] = floatBitsToUint(b * cv + a * sv);
+            }
+        }
+
+        // V: parameterless RMSNorm over the raw V projection (or raw K for
+        // K-as-V full-attention layers).
+        float vss = 0.0;
+        for (uint i = lid; i < hd; i += 128u) {
+            float vv = v[kvbase + i];
+            tmp[i] = vv;
+            vss += vv * vv;
+        }
+        red[lid] = vss;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                red[lid] += red[lid + off];
+            }
+            barrier();
+        }
+        float vinv = 1.0 / sqrt(red[0] / float(hd) + eps);
+        if (KV_F16 != 0u) {
+            uint row16 = base + page * (kv_dim >> 1u) + head * half_dim;
+            for (uint i = lid; i < half_dim; i += 128u) {
+                float a = tmp[i] * vinv;
+                float b = tmp[i + half_dim] * vinv;
+                values[row16 + i] = packHalf2x16(vec2(a, b));
+            }
+        } else {
+            uint row32 = base + page * kv_dim + head * hd;
+            for (uint i = lid; i < half_dim; i += 128u) {
+                values[row32 + i] = floatBitsToUint(tmp[i] * vinv);
+                values[row32 + i + half_dim] = floatBitsToUint(tmp[i + half_dim] * vinv);
+            }
+        }
+        return;
+    }
+
+    // MODE=1: out = (residual + rmsnorm(src, gamma)) * scale.
+    uint n = p.a;
+    float eps = uintBitsToFloat(p.h);
+    float scale = uintBitsToFloat(p.g);
+    float sum = 0.0;
+    for (uint i = lid; i < n; i += 128u) {
+        float val = q[i];
+        sum += val * val;
+    }
+    red[lid] = sum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(red[0] / float(n) + eps);
+    for (uint i = lid; i < n; i += 128u) {
+        float normed = q[i] * inv * gamma[i];
+        residual[i] = (residual[i] + normed) * scale;
+    }
+}

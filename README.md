@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | `Qwen3-30B-A3B` MoE (dual-GPU) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`397.5–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** *(solo, peak `69.0`, `17.28 GiB`)* | **`1,575,784 B` (`1.50 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`397.5–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** (`auto`) / **`78.44 tok/s`** (`DPM high`, `17.28 GiB`) | **`1,575,784 B` (`1.50 MiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | — | `1,627,672 B` (`1.55 MiB`) |
@@ -67,7 +67,7 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16`
 | `4096` tok (`P1`) | `26,847 ms` / `152.6 tok/s` | **`5.76×`** | **`36.3 tok/s`** | `1.54×` decode vs Phase 10 |
 | **`NEEDLE` `3083` tok** | `19,575 ms` / `157.5 tok/s` | — | **`42.0 tok/s`** | **Verbatim recall: `"velvet glacier"`** |
 
-> **Instrumentation finding (Phase 12):** MoE kernels on RX 6700 XT match or beat RTX 4060 Ti (`output.weight` `0.721 ms` vs `0.953 ms`; back-to-back RX forward `6.06 ms`). The `3–5 ms/tok` `dev1` penalty (`10.7–12.1 ms/tok` vs `6.3 ms` on `dev0`, `0.18 ms` `xfer`) is Linux/RADV **`power_dpm_force_performance_level=auto`** dropping `sclk` to `500 MHz` during the `~6 ms` RTX idle gap (`--profile-head` isolates `head = 1.43 ms/tok`, `layers = 10.65 ms/tok`). With favorable DPM clocks, solo `Qwen3-30B-A3B` reaches **`68.95 tok/s`**.
+> **Instrumentation finding (Phase 12 — confirmed live with `DPM high`):** With RX 6700 XT locked to `power_dpm_force_performance_level=high`, `dev1` dropped from **`12.083 → 6.475 ms/tok`** (`dev0 = 6.159 ms/tok`, `xfer = 0.166 ms/tok`), lifting solo **`Qwen3-30B-A3B`** straight to **`78.44 tok/s`** (`decode_ms = 815.9 ms`, `load_ms = 26.8 s`) — **`2.61×` faster than `llama.cpp` CUDA runs dense `14B` (`30.03 tok/s`)**! Under default `auto` DPM, the `~6 ms` RTX idle gap drops `sclk` to `500 MHz` (`50.4–59.3 tok/s`).
 
 ---
 

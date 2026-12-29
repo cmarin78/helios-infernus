@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-1.30%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-1.34%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, and **GQA-grouped Split-K attention** — all compiled to a **single 1,361,224 B (`1.30 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, and **`f16` KV + *StreamingLLM* (`O(1)` VRAM)** — all compiled to a **single 1,408,768 B (`1.34 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`86.49–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`1,361,224 B` (`1.30 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`1,408,768 B` (`1.34 MiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | `1,627,672 B` (`1.55 MiB`) |
@@ -46,17 +46,17 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
   - `7B`: `" Paris. It is located in the northern central part of the country, on the"`
   - `14B`: `" Paris. The capital of Spain is Madrid. The capital of Italy is Rome."`
 
-### Long-Context Sweep (RTX 4060 Ti, `f32` KV, `max_tokens = 64`, `temp = 0`, Phase 8 GQA Split-K)
+### Long-Context Sweep (RTX 4060 Ti, `max_tokens = 64`, `temp = 0`, Phase 8 GQA Split-K + Phase 9 `f16` KV & *StreamingLLM*)
 
-Measured with `--prompt P1 --prompt-len <N> --no-print-prompt` using GQA-grouped Split-K attention (`[n_head_kv, n_splits, 1]`, reading each `K`/`V` row **once** across all `7×` or `5×` query heads):
+Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16` KV (`packHalf2x16`, core `vulkan1.0`, zero extensions) matches `f32` **64/64 exact** on `0.5B P2`, `7B P1/P2`, and `14B P1/P2` (`36/64` coherent continuation on `0.5B P1`).
 
-| Model | `512` tok (prefill / decode) | `2048` tok (prefill / decode) | `4096` tok (prefill / decode) | `8192` tok (prefill / decode) | `8192` Speedup vs Phase 6 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `0.5B Q8_0` | `2226.1 / 355.6 tok/s` | `1735.6 / 336.8 tok/s` | `1296.2 / 304.8 tok/s` | **`860.5 / 256.0 tok/s`** | **`6.28×` decode** |
-| `7B Q4_K_M` | `371.0 / 56.1 tok/s` | `343.6 / 53.3 tok/s` | `303.9 / 50.0 tok/s` | **`255.2 / 44.8 tok/s`** | **`2.29×` decode** |
-| `14B Q4_K_M` | `183.5 / 29.0 tok/s` | `164.1 / 26.6 tok/s` | `140.7 / 24.1 tok/s` | **`109.4 / 20.3 tok/s`** | **`2.09×` decode** |
+| Model | `512` tok (`f16`) | `2048` tok (`f16`) | `4096` tok (`f16`) | `8192` tok (`f16`, KV VRAM) | `16384` tok (`f16`) | *StreamingLLM* `4+1024` @ `8k` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0.5B Q8_0` | `376.5 tok/s` | `336.8 tok/s` | `320.0 tok/s` | **`278.3 tok/s`** (`96.9 MiB`) | — | — |
+| `7B Q4_K_M` | `56.6 tok/s` | `54.7 tok/s` | `52.5 tok/s` | **`48.9 tok/s`** (`452.4 MiB`) | — | **`56.1 tok/s`** (`56.2 MiB`) |
+| `14B Q4_K_M` | `29.4 tok/s` | `27.7 tok/s` | `25.8 tok/s` | **`22.7 tok/s`** (`1,551.0 MiB`) | **`18.4 tok/s`** (`3,087 MiB`) | **`28.7 tok/s`** (`192.8 MiB`) |
 
-> **Next lever (`16k–32k`+ infinite context):** `14B @ 8k` now sits near its reduced `f32` traffic roof (`~3.1 GiB` KV + `~8.4 GiB` weights at `~200 GB/s`). Phase 9 targets **`f16` KV + *StreamingLLM* (`attention sinks` + sliding window)** to bound VRAM to `O(1)` and keep `tok/s` flat across arbitrarily long conversations.
+> **Total long-context speedup vs Phase 6:** `0.5B @ 8k`: `40.8 →` **`278.3 tok/s` (`6.83×`)** · `7B @ 8k`: `19.6 →` **`48.9 tok/s` (`2.50×`)** · `14B @ 8k`: `9.7 →` **`22.7 tok/s` (`2.34×`)**. With *StreamingLLM* (`--kv-sinks 4 --kv-window 1024`), KV VRAM drops **`16×`** and decode stays within **`~1–2%`** of short-context speed!
 
 ---
 
@@ -75,7 +75,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~1.30 MiB)
+# Compile native binary (~1.34 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)

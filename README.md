@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-1.38%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-1.48%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 1,446,896 B (`1.38 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 1,551,408 B (`1.48 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,7 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | `Qwen3-30B-A3B` MoE (dual-GPU) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`400.00 tok/s`** | `56.14–57.66 tok/s` | **`100.0–160.00 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`46.04 tok/s`** *(solo, `17.28 GiB`)* | **`1,446,896 B` (`1.38 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`380.4–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`45.3–48.8 tok/s`** *(solo, `17.28 GiB`)* | **`1,551,408 B` (`1.48 MiB`)** |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | `30.03 tok/s` | — | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | *(rejects bare `.gguf`)* | — | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | — | `1,627,672 B` (`1.55 MiB`) |
@@ -58,6 +58,17 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16`
 
 > **Total long-context speedup vs Phase 6:** `0.5B @ 8k`: `40.8 →` **`278.3 tok/s` (`6.83×`)** · `7B @ 8k`: `19.6 →` **`48.9 tok/s` (`2.50×`)** · `14B @ 8k`: `9.7 →` **`22.7 tok/s` (`2.34×`)**. With *StreamingLLM* (`--kv-sinks 4 --kv-window 1024`), KV VRAM drops **`16×`** and decode stays within **`~1–2%`** of short-context speed!
 
+### `Qwen3-30B-A3B` MoE (Dual-GPU `RTX 4060 Ti + RX 6700 XT`, Phase 11 Batched Prefill & Recall)
+
+| Run (`--kv-dtype f16`, `L=30` auto) | Prefill (`ms` / `tok/s`) | Prefill Speedup vs Phase 10 | Decode (`tok/s`) | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `512` tok (`P1`) | `2,876 ms` / `178.1 tok/s` | **`6.39×`** | **`47.1 tok/s`** | `1.95×` decode vs Phase 10 |
+| `2048` tok (`P1`) | `11,677 ms` / `175.4 tok/s` | **`7.25×`** | **`41.6 tok/s`** | `1.83×` decode vs Phase 10 |
+| `4096` tok (`P1`) | `26,847 ms` / `152.6 tok/s` | **`5.76×`** | **`36.3 tok/s`** | `1.54×` decode vs Phase 10 |
+| **`NEEDLE` `3083` tok** | `19,575 ms` / `157.5 tok/s` | — | **`42.0 tok/s`** | **Verbatim recall: `"velvet glacier"`** |
+
+> **Instrumentation finding:** `dev0` (30 layers, RTX 4060 Ti) runs at **`~6.3–7.3 ms/tok`**; `dev1` (18 layers + head, RX 6700 XT) runs at **`~14.3–17.0 ms/tok`** (with `xfer` only **`0.11 ms/tok`**) — `dev1` is ~70% of MoE decode wall time!
+
 ---
 
 ## Requirements
@@ -75,7 +86,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~1.38 MiB)
+# Compile native binary (~1.48 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -113,7 +124,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `78 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `87 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

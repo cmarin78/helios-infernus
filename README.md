@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-1.83%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-2.15%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 1,915,936 B (`1.83 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**.
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 2,253,512 B (`2.15 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**. Supports **4 architectures**: `qwen2`, `qwen3moe`, `qwen35` (hybrid Gated DeltaNet), and `gemma4` (SWA + MQA).
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -26,7 +26,8 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)**, `temp = 0.0`, byte-identical
 
 | Engine | `0.5B Q8_0` | `7B Q4_K_M` solo | `7B Q4_K_M` spec (`0.5B` draft) | `Qwen3.5-9B` (`qwen35` hybrid) | `14B Q4_K_M` solo | `14B Q4_K_M` spec (`0.5B` draft) | `Qwen3-30B-A3B` MoE (dual-GPU) | Binary / Runtime Closure |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`helios-infernus` (Pure Helios `.hl`)** | **`378.1–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`47.4 tok/s`** *(`33.1` @ `8k`, `25.5` @ `16k`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** (`auto`) / **`78.44 tok/s`** (`DPM high`, `17.28 GiB`) | **`1,915,936 B` (`1.83 MiB`)** |
+| **`helios-infernus` (Pure Helios `.hl`)** | **`395.1–400.0 tok/s`** | `56.14–57.66 tok/s` | **`100.0–161.3 tok/s`** *(dual-GPU P2 `k=6`)* | **`47.4 tok/s`** *(`33.1` @ `8k`, `25.5` @ `16k`)* | **`29.77–32.00 tok/s`** | **`85.33–87.67 tok/s`** *(dual-GPU P1 `k=6`)* | **`50.4–59.3 tok/s`** (`auto`) / **`78.44 tok/s`** (`DPM high`, `17.28 GiB`) | **`2,253,512 B` (`2.15 MiB`)** |
+| **`gemma-4-12b-it` (`gemma4`, `.hl`)** | — | — | — | **`33.6–33.8 tok/s`** *(`18.1` @ `8k`, `449.3 MiB` KV, `-71%` vs `14B`)* | — | — | — | *(same binary)* |
 | `llama.cpp` CUDA (`b12284`) | `67.58` (CPU) | — | — | — | `30.03 tok/s` | — | — | `1,058.18 MiB` |
 | `vLLM 0.36.0` (`torch 2.14+cu130`) | *(timed out > 240s startup)* | — | — | — | *(rejects bare `.gguf`)* | — | — | `8,800 MiB` (`8.8 GB`) |
 | Archived `v0.1-rust` (`LLVM`) | `389.27 tok/s` | `60.66 tok/s` | `110.95 tok/s` (multi-GPU) | — | `31.43 tok/s` | `73.49 tok/s` (multi-GPU) | — | `1,627,672 B` (`1.55 MiB`) |
@@ -55,6 +56,7 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16`
 | `0.5B Q8_0` | `376.5 tok/s` | `336.8 tok/s` | `320.0 tok/s` | **`278.3 tok/s`** (`96.9 MiB`) | — | — |
 | `7B Q4_K_M` | `56.6 tok/s` | `54.7 tok/s` | `52.5 tok/s` | **`48.9 tok/s`** (`452.4 MiB`) | — | **`56.1 tok/s`** (`56.2 MiB`) |
 | `Qwen3.5-9B` (`qwen35` hybrid) | — | — | `39.0 tok/s` | **`33.1 tok/s`** (`258.5 MiB` KV + `48 MiB` SSM) | **`25.5 tok/s`** (`514.5 MiB` KV) | — |
+| `gemma-4-12b-it` (`gemma4` SWA+MQA) | — | — | `22.1 tok/s` | **`18.1 tok/s`** (`449.3 MiB` KV) | — | — |
 | `14B Q4_K_M` | `29.4 tok/s` | `27.7 tok/s` | `25.8 tok/s` | **`22.7 tok/s`** (`1,551.0 MiB`) | **`18.4 tok/s`** (`3,087 MiB`) | **`28.7 tok/s`** (`192.8 MiB`) |
 
 > **Total long-context speedup vs Phase 6:** `0.5B @ 8k`: `40.8 →` **`278.3 tok/s` (`6.83×`)** · `7B @ 8k`: `19.6 →` **`48.9 tok/s` (`2.50×`)** · `14B @ 8k`: `9.7 →` **`22.7 tok/s` (`2.34×`)**. With *StreamingLLM* (`--kv-sinks 4 --kv-window 1024`), KV VRAM drops **`16×`** and decode stays within **`~1–2%`** of short-context speed!
@@ -87,7 +89,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~1.83 MiB)
+# Compile native binary (~2.15 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -125,7 +127,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `110 functions, 0 diagnostics` under `with sys, fs`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `130 functions, 0 diagnostics` under `with sys, fs`.
 
 ---
 

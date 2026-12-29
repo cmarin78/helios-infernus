@@ -1,3 +1,83 @@
+# Pure Helios (`.hl`) Phase 15A — Batched Prefill for `qwen35` & `gemma4`
+
+Chunked batched prefill (`batch <= 16`) now covers both hybrid/native
+architectures: `qwen35` (`Qwen3.5-9B`) and `gemma4` (`gemma-4-12b-it`). Prompt
+tokens `[0, prompt_len - 2]` run in `16`-token chunks; the final token keeps the
+existing single-token forward so `output.weight` + argmax run only once. Long
+prefixes drop from token-by-token matvec to batched Q4_K/Q6_K (plus Q5_K for
+`qwen35` DeltaNet) matrix-matrix projections, cutting `4096` prefill `4.8x` on
+`Qwen3.5-9B` and `3.0x` on `gemma-4-12b-it`.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Adds `Q35Batch`/`G4Batch` resources and per-size specialized `q4_k_matmul`/`q6_k_matmul` pipelines (`TOK=1..16`), chunked prefill commands pre-warmed only for the chunk sizes actually used, and `cmd_dispatch_offsets` windows for the existing per-token `gemma4_qk_norm`/`gemma4_attn`/`qwen35_attn_gate`/`deltanet_step` shaders. Commands are recorded in 8-layer groups so each command buffer stays under Helios' 1024-descriptor-set cache; chunks are submitted group by group. `gemma4` batches `Q/K/V/O`, `rmsnorm`, `gate/up`, existing `geglu`, and `down` with `Q4_K`/`Q6_K`; norms/attention stay per token with aligned offsets and per-token position/params buffers. `qwen35` batches FFN, full-attention `Q/K/V/O`, and DeltaNet projections (`Q5_K` qkv/ssm_out via `deltanet_chunk`, `Q4_K` attn_gate, `Q8_0` alpha/beta), runs chunked conv1d and sequential `deltanet_step` recurrent updates per token. Single-token decode and `prompt_len <= 16` paths are unchanged. |
+| `shaders/deltanet_chunk.comp` | New two-mode kernel: `MODE=0` chunked depthwise `conv1d(4)` + SiLU updating the conv history once per chunk; `MODE=1` batched `Q5_K` matmul (`TOK=1..16`, 4 rows/warp, 32 rows/workgroup) for the raw 176-byte GGUF Q5_K blocks (`attn_qkv`, `ssm_out`). |
+| `shaders/deltanet_chunk.spv` | Compiled `glslangValidator -V --target-env vulkan1.0`, validated by `spirv-val --target-env vulkan1.0`. |
+
+## Commands
+
+```sh
+M35=/home/cmarin78/Documents/Projects/pi/models/Qwen3.5-9B-Q4_K_M.gguf
+MG4=/home/cmarin78/Documents/Projects/pi/models/gemma-4-12b-it-Q4_K_M.gguf
+# Long-context batched prefill (f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M35 --prompt P1 --prompt-len 4096 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MG4 --prompt P1 --prompt-len 4096 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+# Needle recall
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M35 --prompt NEEDLE --prompt-len 3072 \
+  --max-tokens 32 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MG4 --prompt NEEDLE --prompt-len 3072 \
+  --max-tokens 32 --kv-dtype f16 --no-print-prompt
+```
+
+## Verification evidence (Phase 15A)
+
+- `spirv-val --target-env vulkan1.0 shaders/deltanet_chunk.spv`: PASS.
+- `HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl`:
+  `ok: hl/runner.hl (145 functions, 0 diagnostics)`.
+- `HELIOS_GPU_BACKEND=vulkan helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `2,283,176 B` (`2.18 MiB`).
+
+### Regression parity (final binary, greedy, byte-identical `generated_ids`)
+
+| Model / Prompt | Mode | IDs |
+|---|---|---:|
+| `0.5B Q8_0` P1 | default 16 tok | exact 16 IDs: `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879` |
+| `Qwen3.5-9B` P1 | 64 tok | byte-identical 64 IDs (starts `11751, 13, 198, 760, 6511, 314, 9338, 369, ...`) |
+| `gemma-4-12b-it` P1 | 64 tok | byte-identical 13 IDs: `496, 100, 45518, 107, 101, 818, 5279, 529, 7001, 563, 5213, 50429, 84750` |
+
+The batched path also matched the token-by-token baseline byte-for-byte on a
+20-token `P1` prefix (`Qwen3.5-9B`: `760, 6511, 314, 9338, 369, 760, 6511, 314`;
+`gemma-4-12b-it`: `563, 818, 5279, 529, 7001, 563, 818, 5279`).
+
+### `Qwen3.5-9B` (`qwen35`, f16 KV, 64 tok / NEEDLE 32 tok)
+
+| Run | Antes `prefill_ms` / tok/s | Después `prefill_ms` / tok/s | Speedup | Antes `decode_ms` / tok/s | Después `decode_ms` / tok/s |
+|---|---:|---:|---:|---:|---:|
+| `4096` | `97078.034` / `42.19` | `20093.263` / `203.85` | `4.83x` | `1639.514` / `39.04` | `1640.658` / `39.01` |
+| `8192` | `213054.050` / `38.45` | `53229.587` / `153.90` | `4.00x` | `1932.946` / `33.11` | `1931.438` / `33.14` |
+| `NEEDLE 3072` | `71381.420` / `43.19` | `14299.396` / `215.60` | `4.99x` | `99.352` / `40.26` | `100.141` / `39.94` |
+
+`NEEDLE 3072` still emits the verbatim recall `generated_ids: 271, 861, 16612, 90533`
+(`velvet glacier`) and stops at EOS.
+
+### `gemma-4-12b-it` (`gemma4`, f16 KV, 64 tok / NEEDLE 32 tok)
+
+| Run | Antes `prefill_ms` / tok/s | Después `prefill_ms` / tok/s | Speedup | Antes `decode_ms` / tok/s | Después `decode_ms` / tok/s |
+|---|---:|---:|---:|---:|---:|
+| `4096` | `164286.726` / `24.93` | `55109.076` / `74.33` | `2.98x` | `2899.362` / `22.07` | `2899.741` / `22.07` |
+| `8192` | `372905.328` / `21.97` | `142595.595` / `57.45` | `2.61x` | `3536.696` / `18.10` | `3533.350` / `18.11` |
+| `NEEDLE 3072` | `118353.669` / `25.92` | `37835.059` / `81.09` | `3.13x` | `1348.158` / `23.74` | `1346.937` / `23.76` |
+
+`NEEDLE 3072` still starts with `generated_ids: 49757, 80394, 236761, ...`
+(`velvet glacier`) for all 32 tokens. Decode timings are unchanged because the
+single-token forward path was not modified.
+
+---
+
 # Pure Helios (`.hl`) Phase 14 — `gemma-4-12b-it` (`gemma4` SWA + MQA Full Attention)
 
 Pure Helios (`.hl`) now runs **`gemma4`** (`gemma-4-12b-it-Q4_K_M.gguf`, `6.63 GiB`,

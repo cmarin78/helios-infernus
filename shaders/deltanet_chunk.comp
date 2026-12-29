@@ -1,0 +1,418 @@
+// Chunked Gated DeltaNet prefill helper:
+//   MODE=0: causal depthwise conv1d(k=4) + SiLU over a whole token chunk,
+//           one invocation per channel, updating the per-layer history once.
+//   MODE=1: batched Q5_K matmul (raw 176-byte GGUF blocks, 44 u32 words per
+//           256-element block) for the DeltaNet qkv/ssm_out projections,
+//           batch <= 16 (TOK specialization), 4 rows per warp / 32 rows per
+//           workgroup, reusing every weight block across all TOK tokens.
+//
+// Specialization constants:
+//   id 0 MODE : 0 = chunk conv, 1 = Q5_K batched matmul.
+//   id 1 TOK  : active tokens per warp for MODE=1 (1..16).
+//
+// Bindings (shared module layout; only the active mode's bindings are read):
+//   MODE=1: 0 weights (u32), 1 x (vec4), 2 y (f32), 3 bias (f32), 4 residual.
+//   MODE=0: 5 proj (f32, in/out), 6 conv_w (f32[conv_dim*4]),
+//           7 conv_state (f32[slot][tap][channel]).
+//
+// Push constants (32 B):
+//   MODE=0: slot, conv_dim, batch, token_stride, 0, 0, 0, 0
+//   MODE=1: rows, cols, flags, batch, x_stride, y_stride, x_offset, pad
+#version 450
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint TOK = 1u;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+layout(std430, binding = 5) buffer Proj { float proj[]; };
+layout(std430, binding = 6) readonly buffer ConvW { float conv_w[]; };
+layout(std430, binding = 7) buffer ConvState { float conv_state[]; };
+
+layout(push_constant) uniform Params {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+    uint e;
+    uint f;
+    uint g;
+    uint h;
+} p;
+
+shared float partial[2048];
+
+float silu_fn(float x) {
+    return x / (1.0 + exp(-x));
+}
+
+uint raw_byte(uint m1, uint m2, uint m3, uint idx) {
+    uint word = idx < 4u ? m1 : (idx < 8u ? m2 : m3);
+    return (word >> ((idx & 3u) * 8u)) & 0xffu;
+}
+
+void scale_min_raw(
+    uint j,
+    uint m1,
+    uint m2,
+    uint m3,
+    out uint sc,
+    out uint mn
+) {
+    if (j < 4u) {
+        sc = raw_byte(m1, m2, m3, j) & 63u;
+        mn = raw_byte(m1, m2, m3, j + 4u) & 63u;
+    } else {
+        sc = (raw_byte(m1, m2, m3, j + 4u) & 15u)
+           | ((raw_byte(m1, m2, m3, j - 4u) >> 6u) << 4u);
+        mn = (raw_byte(m1, m2, m3, j + 4u) >> 4u)
+           | ((raw_byte(m1, m2, m3, j) >> 6u) << 4u);
+    }
+}
+
+void q5_block_weights(uint base, uint g, uint w, out vec4 wlo, out vec4 whi) {
+    uint m0 = words[base];
+    vec2 hv = unpackHalf2x16(m0);
+    float d = hv.x;
+    float dmin = hv.y;
+    uint m1 = words[base + 1u];
+    uint m2 = words[base + 2u];
+    uint m3 = words[base + 3u];
+    uint s0;
+    uint s1;
+    uint mn0;
+    uint mn1;
+    scale_min_raw(2u * g, m1, m2, m3, s0, mn0);
+    scale_min_raw(2u * g + 1u, m1, m2, m3, s1, mn1);
+    float sc0 = d * float(s0);
+    float sc1 = d * float(s1);
+    float mi0 = dmin * float(mn0);
+    float mi1 = dmin * float(mn1);
+    uint ql_w = words[base + 12u + g * 8u + w];
+    uint qh_w = words[base + 4u + w];
+    uint bit_lo = 2u * g;
+    uint bit_hi = bit_lo + 1u;
+    uint b0 = ql_w & 0xffu;
+    uint b1 = (ql_w >> 8u) & 0xffu;
+    uint b2 = (ql_w >> 16u) & 0xffu;
+    uint b3 = (ql_w >> 24u) & 0xffu;
+    uint h0 = qh_w & 0xffu;
+    uint h1 = (qh_w >> 8u) & 0xffu;
+    uint h2 = (qh_w >> 16u) & 0xffu;
+    uint h3 = (qh_w >> 24u) & 0xffu;
+    vec4 qlo = vec4(
+        float((b0 & 15u) | (((h0 >> bit_lo) & 1u) << 4u)),
+        float((b1 & 15u) | (((h1 >> bit_lo) & 1u) << 4u)),
+        float((b2 & 15u) | (((h2 >> bit_lo) & 1u) << 4u)),
+        float((b3 & 15u) | (((h3 >> bit_lo) & 1u) << 4u))
+    );
+    vec4 qhi = vec4(
+        float((b0 >> 4u) | (((h0 >> bit_hi) & 1u) << 4u)),
+        float((b1 >> 4u) | (((h1 >> bit_hi) & 1u) << 4u)),
+        float((b2 >> 4u) | (((h2 >> bit_hi) & 1u) << 4u)),
+        float((b3 >> 4u) | (((h3 >> bit_hi) & 1u) << 4u))
+    );
+    wlo = qlo * sc0 - vec4(mi0);
+    whi = qhi * sc1 - vec4(mi1);
+}
+
+void reduce_pass(
+    uint warp,
+    uint lane,
+    uint row,
+    uint token_base,
+    float v0,
+    float v1,
+    float v2,
+    float v3,
+    float v4,
+    float v5,
+    float v6,
+    float v7
+) {
+    partial[warp * 256u + lane * 8u + 0u] = v0;
+    partial[warp * 256u + lane * 8u + 1u] = v1;
+    partial[warp * 256u + lane * 8u + 2u] = v2;
+    partial[warp * 256u + lane * 8u + 3u] = v3;
+    partial[warp * 256u + lane * 8u + 4u] = v4;
+    partial[warp * 256u + lane * 8u + 5u] = v5;
+    partial[warp * 256u + lane * 8u + 6u] = v6;
+    partial[warp * 256u + lane * 8u + 7u] = v7;
+    barrier();
+    if (lane < 8u) {
+        uint tok = token_base + lane;
+        if (tok < p.d && row < p.a) {
+            float val = 0.0;
+            for (uint k = 0u; k < 32u; ++k) {
+                val += partial[warp * 256u + k * 8u + lane];
+            }
+            if ((p.c & 1u) != 0u) {
+                val += bias[row];
+            }
+            if ((p.c & 2u) != 0u) {
+                val += residual[(tok + p.g) * p.f + row];
+            }
+            y[tok * p.f + row] = val;
+        }
+    }
+    barrier();
+}
+
+void main() {
+    if (MODE == 0u) {
+        uint c = gl_GlobalInvocationID.x;
+        uint conv_dim = p.b;
+        if (c >= conv_dim) {
+            return;
+        }
+        uint slot = p.a;
+        uint batch = p.c;
+        uint stride = p.d;
+        uint base = slot * 3u * conv_dim + c;
+        float h0 = conv_state[base];
+        float h1 = conv_state[base + conv_dim];
+        float h2 = conv_state[base + 2u * conv_dim];
+        float w0 = conv_w[c * 4u + 0u];
+        float w1 = conv_w[c * 4u + 1u];
+        float w2 = conv_w[c * 4u + 2u];
+        float w3 = conv_w[c * 4u + 3u];
+        for (uint t = 0u; t < batch; ++t) {
+            uint idx = t * stride + c;
+            float x = proj[idx];
+            float yv = h0 * w0 + h1 * w1 + h2 * w2 + x * w3;
+            h0 = h1;
+            h1 = h2;
+            h2 = x;
+            proj[idx] = silu_fn(yv);
+        }
+        conv_state[base] = h0;
+        conv_state[base + conv_dim] = h1;
+        conv_state[base + 2u * conv_dim] = h2;
+        return;
+    }
+
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint rows = p.a;
+    uint cols = p.b;
+    uint x_stride = p.e;
+    uint y_stride = p.f;
+    uint x_offset = p.g;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row_base = wg * 32u + warp * 4u;
+    uint x4s = x_stride >> 2u;
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    vec4 a2 = vec4(0.0);
+    vec4 a3 = vec4(0.0);
+    vec4 a4 = vec4(0.0);
+    vec4 a5 = vec4(0.0);
+    vec4 a6 = vec4(0.0);
+    vec4 a7 = vec4(0.0);
+    vec4 a8 = vec4(0.0);
+    vec4 a9 = vec4(0.0);
+    vec4 a10 = vec4(0.0);
+    vec4 a11 = vec4(0.0);
+    vec4 a12 = vec4(0.0);
+    vec4 a13 = vec4(0.0);
+    vec4 a14 = vec4(0.0);
+    vec4 a15 = vec4(0.0);
+    if (row_base < rows) {
+        uint blocks = cols >> 8u;
+        uint row_block0 = row_base * blocks;
+        uint row_block1 = (row_base + 1u) * blocks;
+        uint row_block2 = (row_base + 2u) * blocks;
+        uint row_block3 = (row_base + 3u) * blocks;
+        uint g = lane >> 3u;
+        uint w = lane & 7u;
+        bool keep1 = row_base + 1u < rows;
+        bool keep2 = row_base + 2u < rows;
+        bool keep3 = row_base + 3u < rows;
+        for (uint b = 0u; b < blocks; ++b) {
+            vec4 wlo0 = vec4(0.0);
+            vec4 whi0 = vec4(0.0);
+            q5_block_weights((row_block0 + b) * 44u, g, w, wlo0, whi0);
+            vec4 wlo1 = vec4(0.0);
+            vec4 whi1 = vec4(0.0);
+            if (keep1) {
+                q5_block_weights((row_block1 + b) * 44u, g, w, wlo1, whi1);
+            }
+            vec4 wlo2 = vec4(0.0);
+            vec4 whi2 = vec4(0.0);
+            if (keep2) {
+                q5_block_weights((row_block2 + b) * 44u, g, w, wlo2, whi2);
+            }
+            vec4 wlo3 = vec4(0.0);
+            vec4 whi3 = vec4(0.0);
+            if (keep3) {
+                q5_block_weights((row_block3 + b) * 44u, g, w, wlo3, whi3);
+            }
+            uint xb = b * 64u + g * 16u + w;
+            if (TOK >= 1u) {
+                uint xoff = (x_offset + 0u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a0.x += dot(wlo0, xl) + dot(whi0, xh);
+                a0.y += dot(wlo1, xl) + dot(whi1, xh);
+                a0.z += dot(wlo2, xl) + dot(whi2, xh);
+                a0.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 2u) {
+                uint xoff = (x_offset + 1u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a1.x += dot(wlo0, xl) + dot(whi0, xh);
+                a1.y += dot(wlo1, xl) + dot(whi1, xh);
+                a1.z += dot(wlo2, xl) + dot(whi2, xh);
+                a1.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 3u) {
+                uint xoff = (x_offset + 2u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a2.x += dot(wlo0, xl) + dot(whi0, xh);
+                a2.y += dot(wlo1, xl) + dot(whi1, xh);
+                a2.z += dot(wlo2, xl) + dot(whi2, xh);
+                a2.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 4u) {
+                uint xoff = (x_offset + 3u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a3.x += dot(wlo0, xl) + dot(whi0, xh);
+                a3.y += dot(wlo1, xl) + dot(whi1, xh);
+                a3.z += dot(wlo2, xl) + dot(whi2, xh);
+                a3.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 5u) {
+                uint xoff = (x_offset + 4u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a4.x += dot(wlo0, xl) + dot(whi0, xh);
+                a4.y += dot(wlo1, xl) + dot(whi1, xh);
+                a4.z += dot(wlo2, xl) + dot(whi2, xh);
+                a4.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 6u) {
+                uint xoff = (x_offset + 5u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a5.x += dot(wlo0, xl) + dot(whi0, xh);
+                a5.y += dot(wlo1, xl) + dot(whi1, xh);
+                a5.z += dot(wlo2, xl) + dot(whi2, xh);
+                a5.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 7u) {
+                uint xoff = (x_offset + 6u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a6.x += dot(wlo0, xl) + dot(whi0, xh);
+                a6.y += dot(wlo1, xl) + dot(whi1, xh);
+                a6.z += dot(wlo2, xl) + dot(whi2, xh);
+                a6.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 8u) {
+                uint xoff = (x_offset + 7u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a7.x += dot(wlo0, xl) + dot(whi0, xh);
+                a7.y += dot(wlo1, xl) + dot(whi1, xh);
+                a7.z += dot(wlo2, xl) + dot(whi2, xh);
+                a7.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 9u) {
+                uint xoff = (x_offset + 8u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a8.x += dot(wlo0, xl) + dot(whi0, xh);
+                a8.y += dot(wlo1, xl) + dot(whi1, xh);
+                a8.z += dot(wlo2, xl) + dot(whi2, xh);
+                a8.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 10u) {
+                uint xoff = (x_offset + 9u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a9.x += dot(wlo0, xl) + dot(whi0, xh);
+                a9.y += dot(wlo1, xl) + dot(whi1, xh);
+                a9.z += dot(wlo2, xl) + dot(whi2, xh);
+                a9.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 11u) {
+                uint xoff = (x_offset + 10u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a10.x += dot(wlo0, xl) + dot(whi0, xh);
+                a10.y += dot(wlo1, xl) + dot(whi1, xh);
+                a10.z += dot(wlo2, xl) + dot(whi2, xh);
+                a10.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 12u) {
+                uint xoff = (x_offset + 11u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a11.x += dot(wlo0, xl) + dot(whi0, xh);
+                a11.y += dot(wlo1, xl) + dot(whi1, xh);
+                a11.z += dot(wlo2, xl) + dot(whi2, xh);
+                a11.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 13u) {
+                uint xoff = (x_offset + 12u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a12.x += dot(wlo0, xl) + dot(whi0, xh);
+                a12.y += dot(wlo1, xl) + dot(whi1, xh);
+                a12.z += dot(wlo2, xl) + dot(whi2, xh);
+                a12.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 14u) {
+                uint xoff = (x_offset + 13u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a13.x += dot(wlo0, xl) + dot(whi0, xh);
+                a13.y += dot(wlo1, xl) + dot(whi1, xh);
+                a13.z += dot(wlo2, xl) + dot(whi2, xh);
+                a13.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 15u) {
+                uint xoff = (x_offset + 14u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a14.x += dot(wlo0, xl) + dot(whi0, xh);
+                a14.y += dot(wlo1, xl) + dot(whi1, xh);
+                a14.z += dot(wlo2, xl) + dot(whi2, xh);
+                a14.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+            if (TOK >= 16u) {
+                uint xoff = (x_offset + 15u) * x4s + xb;
+                vec4 xl = x4[xoff];
+                vec4 xh = x4[xoff + 8u];
+                a15.x += dot(wlo0, xl) + dot(whi0, xh);
+                a15.y += dot(wlo1, xl) + dot(whi1, xh);
+                a15.z += dot(wlo2, xl) + dot(whi2, xh);
+                a15.w += dot(wlo3, xl) + dot(whi3, xh);
+            }
+        }
+    }
+    reduce_pass(warp, lane, row_base, 0u, a0.x, a1.x, a2.x, a3.x, a4.x, a5.x, a6.x, a7.x);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base, 8u, a8.x, a9.x, a10.x, a11.x, a12.x, a13.x, a14.x, a15.x);
+    }
+    reduce_pass(warp, lane, row_base + 1u, 0u, a0.y, a1.y, a2.y, a3.y, a4.y, a5.y, a6.y, a7.y);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base + 1u, 8u, a8.y, a9.y, a10.y, a11.y, a12.y, a13.y, a14.y, a15.y);
+    }
+    reduce_pass(warp, lane, row_base + 2u, 0u, a0.z, a1.z, a2.z, a3.z, a4.z, a5.z, a6.z, a7.z);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base + 2u, 8u, a8.z, a9.z, a10.z, a11.z, a12.z, a13.z, a14.z, a15.z);
+    }
+    reduce_pass(warp, lane, row_base + 3u, 0u, a0.w, a1.w, a2.w, a3.w, a4.w, a5.w, a6.w, a7.w);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base + 3u, 8u, a8.w, a9.w, a10.w, a11.w, a12.w, a13.w, a14.w, a15.w);
+    }
+}

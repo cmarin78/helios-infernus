@@ -1173,6 +1173,49 @@ fn free_gpu_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
+fn batch_matmul_grid(kind: Integer, batch: Integer, rows: Integer) -> List<Integer> {
+    let wpr = 1;
+    if batch > 16 {
+        if batch <= 32 {
+            wpr = 2;
+        } else {
+            wpr = 4;
+        }
+    }
+    let rows_per_wg = 16;
+    if kind == 12 {
+        let r = 2;
+        if batch > 8 {
+            r = 4;
+        }
+        rows_per_wg = r * (8 / wpr);
+    } else if kind == 14 {
+        rows_per_wg = 2 * (8 / wpr);
+    } else {
+        let qwpr = 1;
+        if batch > 8 {
+            if batch <= 16 {
+                qwpr = 2;
+            } else if batch <= 32 {
+                qwpr = 4;
+            } else {
+                qwpr = 8;
+            }
+        }
+        rows_per_wg = 4 * (8 / qwpr);
+    }
+    let wgs = (rows + rows_per_wg - 1) / rows_per_wg;
+    if wgs < 1 {
+        wgs = 1;
+    }
+    let gx = wgs;
+    if gx > 65535 {
+        gx = 65535;
+    }
+    let gy = (wgs + gx - 1) / gx;
+    let grid: List<Integer> = [gx, gy, 1];
+    return grid;
+}
 
 fn f32_round(x: Real) -> Real {
     return std::bits::f32_from_bits(std::bits::f32_to_bits(x));
@@ -3069,7 +3112,7 @@ fn q35_record_forward(st: Q35State) -> Result<Integer, Text> with sys, fs {
     return Ok(cmd);
 }
 
-fn q35_dequant_embedding(st: Q35State, token_id: Integer) -> Result<Boolean, Text> {
+fn q35_dequant_embedding_into(st: Q35State, token_id: Integer, dst: Integer, dst_offset: Integer) -> Result<Boolean, Text> {
     if st.emb_kind != 12 {
         return Error("runner: qwen35 unsupported token_embd tensor type");
     }
@@ -3097,8 +3140,8 @@ fn q35_dequant_embedding(st: Q35State, token_id: Integer) -> Result<Boolean, Tex
                 let hi = std::math::to_real(qb >> 4);
                 let v1 = f32_round(f32_round(d1 * lo) - m1f);
                 let v2 = f32_round(f32_round(d2 * hi) - m2f);
-                std::bytes::write_f32(st.x_host, (out_i + l) * 4, v1)?;
-                std::bytes::write_f32(st.x_host, (out_i + 32 + l) * 4, v2)?;
+                std::bytes::write_f32(dst, dst_offset + (out_i + l) * 4, v1)?;
+                std::bytes::write_f32(dst, dst_offset + (out_i + 32 + l) * 4, v2)?;
                 l = l + 1;
             }
             out_i = out_i + 64;
@@ -3107,6 +3150,10 @@ fn q35_dequant_embedding(st: Q35State, token_id: Integer) -> Result<Boolean, Tex
         b = b + 1;
     }
     return Ok(true);
+}
+
+fn q35_dequant_embedding(st: Q35State, token_id: Integer) -> Result<Boolean, Text> {
+    return q35_dequant_embedding_into(st, token_id, st.x_host, 0);
 }
 
 fn q35_run_token(st: Q35State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
@@ -3128,6 +3175,466 @@ fn q35_run_token(st: Q35State, fwd_cmd: Integer, token_id: Integer, pos: Integer
         idx = std::bytes::read_u32_le(st.idx_host, 0)?;
     }
     return Ok(idx);
+}
+
+
+struct Q35Batch {
+    sh_rmsnorm: Integer,
+    sh_swiglu: Integer,
+    sh_q8_mm: Integer,
+    sh_delta_conv: Integer,
+    sh_q4_mm: List<Integer>,
+    sh_q6_mm: List<Integer>,
+    sh_q5_mm: List<Integer>,
+    x_batch: Integer,
+    norm_batch: Integer,
+    qfull_batch: Integer,
+    k_batch: Integer,
+    v_batch: Integer,
+    attn_batch: Integer,
+    agate_batch: Integer,
+    gate_batch: Integer,
+    up_batch: Integer,
+    proj_batch: Integer,
+    z_batch: Integer,
+    delta_batch: Integer,
+    alpha_batch: Integer,
+    beta_batch: Integer,
+    params_buf: Integer,
+    params_host: Integer,
+    cos_buf: Integer,
+    sin_buf: Integer,
+    cos_host: Integer,
+    sin_host: Integer,
+    x_host: Integer,
+    push4: Integer,
+    push16: Integer,
+    push32: Integer,
+    prefill_cmds: List<Integer>,
+    bmax: Integer,
+    groups: Integer
+}
+
+fn q35_dispatch_batch_mm(st: Q35State, qb: Q35Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+    let sh = 0;
+    if kind == 12 {
+        sh = qb.sh_q4_mm[batch];
+    } else if kind == 14 {
+        sh = qb.sh_q6_mm[batch];
+    } else if kind == 8 {
+        sh = qb.sh_q8_mm;
+    } else {
+        return Error("qwen35 batch: unsupported matmul tensor type");
+    }
+    if sh == 0 {
+        return Error("qwen35 batch: missing specialized matmul shader");
+    }
+    push::u32_le(qb.push32, 0, rows)?;
+    push::u32_le(qb.push32, 4, cols)?;
+    push::u32_le(qb.push32, 8, flags)?;
+    push::u32_le(qb.push32, 12, batch)?;
+    push::u32_le(qb.push32, 16, x_stride)?;
+    push::u32_le(qb.push32, 20, y_stride)?;
+    push::u32_le(qb.push32, 24, 0)?;
+    push::u32_le(qb.push32, 28, 0)?;
+    let grid = batch_matmul_grid(kind, batch, rows);
+    if kind == 12 {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, y, y, weight], grid, qb.push32)?;
+    } else {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, y, y], grid, qb.push32)?;
+    }
+    return Ok(true);
+}
+
+fn q35_dispatch_q5_mm(st: Q35State, qb: Q35Batch, cmd: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+    let sh = qb.sh_q5_mm[batch];
+    if sh == 0 {
+        return Error("qwen35 batch: missing q5_k matmul shader");
+    }
+    push::u32_le(qb.push32, 0, rows)?;
+    push::u32_le(qb.push32, 4, cols)?;
+    push::u32_le(qb.push32, 8, flags)?;
+    push::u32_le(qb.push32, 12, batch)?;
+    push::u32_le(qb.push32, 16, x_stride)?;
+    push::u32_le(qb.push32, 20, y_stride)?;
+    push::u32_le(qb.push32, 24, 0)?;
+    push::u32_le(qb.push32, 28, 0)?;
+    let gx = (rows + 31) / 32;
+    if gx < 1 {
+        gx = 1;
+    }
+    let grid: List<Integer> = [gx, 1, 1];
+    std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, y, y, y, y, y], grid, qb.push32)?;
+    return Ok(true);
+}
+
+fn create_q35_batch(st: Q35State, spv_dir: Text, bmax: Integer) -> Result<Q35Batch, Text> with sys, fs {
+    let device = st.device;
+    let spec_none: List<Integer> = [];
+    let spec_conv: List<Integer> = [0, 1];
+    let sh_q4_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let sh_q6_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let sh_q5_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let bi = 1;
+    while bi <= bmax {
+        let rows = 2;
+        if bi > 8 {
+            rows = 4;
+        }
+        let spec4: List<Integer> = [bi, rows, 1];
+        let spec6: List<Integer> = [bi, 0, 1];
+        let spec5: List<Integer> = [1, bi];
+        std::list::set(sh_q4_mm, bi, load_shader(spv_dir, "q4_k_matmul.spv", 32, spec4, device)?);
+        std::list::set(sh_q6_mm, bi, load_shader(spv_dir, "q6_k_matmul.spv", 32, spec6, device)?);
+        std::list::set(sh_q5_mm, bi, load_shader(spv_dir, "deltanet_chunk.spv", 32, spec5, device)?);
+        bi = bi + 1;
+    }
+    let sh_q8_mm = load_shader(spv_dir, "q8_0_matmul.spv", 32, spec_none, device)?;
+    let sh_rmsnorm = load_shader(spv_dir, "batch_rmsnorm.spv", 16, spec_none, device)?;
+    let sh_swiglu = load_shader(spv_dir, "swiglu.spv", 4, spec_none, device)?;
+    let sh_delta_conv = load_shader(spv_dir, "deltanet_chunk.spv", 32, spec_conv, device)?;
+    let n_embd = st.n_embd;
+    let n_ff = st.n_ff;
+    let q_dim = st.q_dim;
+    let kv_dim = st.kv_dim;
+    let conv_dim = st.ssm_conv_dim;
+    let value_dim = st.ssm_value_dim;
+    let x_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+    let norm_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+    let qfull_batch = alloc_gpu_zero(bmax * 2 * q_dim * 4, device)?;
+    let k_batch = alloc_gpu_zero(bmax * kv_dim * 4, device)?;
+    let v_batch = alloc_gpu_zero(bmax * kv_dim * 4, device)?;
+    let attn_batch = alloc_gpu_zero(bmax * q_dim * 4, device)?;
+    let agate_batch = alloc_gpu_zero(bmax * q_dim * 4, device)?;
+    let gate_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
+    let up_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
+    let proj_batch = alloc_gpu_zero(bmax * conv_dim * 4, device)?;
+    let z_batch = alloc_gpu_zero(bmax * value_dim * 4, device)?;
+    let delta_batch = alloc_gpu_zero(bmax * value_dim * 4, device)?;
+    let alpha_batch = alloc_gpu_zero(bmax * 64 * 4, device)?;
+    let beta_batch = alloc_gpu_zero(bmax * 64 * 4, device)?;
+    let params_buf = alloc_gpu_zero(bmax * 256, device)?;
+    let params_host = std::bytes::new(bmax * 256, 0)?;
+    let cos_buf = alloc_gpu_zero(bmax * 256, device)?;
+    let sin_buf = alloc_gpu_zero(bmax * 256, device)?;
+    let cos_host = std::bytes::new(bmax * 256, 0)?;
+    let sin_host = std::bytes::new(bmax * 256, 0)?;
+    let x_host = std::bytes::new(bmax * n_embd * 4, 0)?;
+    let push4 = std::bytes::new(4, 0)?;
+    let push16 = std::bytes::new(16, 0)?;
+    let push32 = std::bytes::new(32, 0)?;
+    let groups = (st.n_layer + 7) / 8;
+    let prefill_cmds: List<Integer> = std::list::repeat((bmax + 1) * groups, 0);
+    return Ok(record Q35Batch {
+        sh_rmsnorm: sh_rmsnorm,
+        sh_swiglu: sh_swiglu,
+        sh_q8_mm: sh_q8_mm,
+        sh_delta_conv: sh_delta_conv,
+        sh_q4_mm: sh_q4_mm,
+        sh_q6_mm: sh_q6_mm,
+        sh_q5_mm: sh_q5_mm,
+        x_batch: x_batch,
+        norm_batch: norm_batch,
+        qfull_batch: qfull_batch,
+        k_batch: k_batch,
+        v_batch: v_batch,
+        attn_batch: attn_batch,
+        agate_batch: agate_batch,
+        gate_batch: gate_batch,
+        up_batch: up_batch,
+        proj_batch: proj_batch,
+        z_batch: z_batch,
+        delta_batch: delta_batch,
+        alpha_batch: alpha_batch,
+        beta_batch: beta_batch,
+        params_buf: params_buf,
+        params_host: params_host,
+        cos_buf: cos_buf,
+        sin_buf: sin_buf,
+        cos_host: cos_host,
+        sin_host: sin_host,
+        x_host: x_host,
+        push4: push4,
+        push16: push16,
+        push32: push32,
+        prefill_cmds: prefill_cmds,
+        bmax: bmax,
+        groups: groups
+    });
+}
+
+fn record_q35_batch_cmd(st: Q35State, qb: Q35Batch, batch: Integer, group: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
+    let n_embd = st.n_embd;
+    let n_ff = st.n_ff;
+    let q_dim = st.q_dim;
+    let qfull_dim = 2 * q_dim;
+    let kv_dim = st.kv_dim;
+    let conv_dim = st.ssm_conv_dim;
+    let value_dim = st.ssm_value_dim;
+    let state_size = st.ssm_state_size;
+    let n_v_heads = st.ssm_v_heads;
+    let n_k_heads = st.ssm_k_heads;
+    let key_dim = st.ssm_key_dim;
+    let kv_elem_b = 4;
+    if st.kv_f16 != 0 {
+        kv_elem_b = 2;
+    }
+    let kv_bytes = st.n_full * st.capacity * kv_dim * kv_elem_b;
+    let conv_bytes = st.n_linear * 3 * conv_dim * 4;
+    if conv_bytes < 4 {
+        conv_bytes = 4;
+    }
+    let ssm_bytes = st.n_linear * n_v_heads * state_size * state_size * 4;
+    if ssm_bytes < 4 {
+        ssm_bytes = 4;
+    }
+    let score_bytes = st.n_head * st.capacity * 4;
+    let x_stride_b = n_embd * 4;
+    let norm_stride_b = n_embd * 4;
+    let nff_stride_b = n_ff * 4;
+    let qfull_stride_b = qfull_dim * 4;
+    let kv_stride_b = kv_dim * 4;
+    let qdim_stride_b = q_dim * 4;
+    let proj_stride_b = conv_dim * 4;
+    let vdim_stride_b = value_dim * 4;
+    let convw_bytes = conv_dim * 16;
+    let layer = group * 8;
+    let layer_end = layer + 8;
+    if layer_end > st.n_layer {
+        layer_end = st.n_layer;
+    }
+    while layer < layer_end {
+        push::u32_le(qb.push16, 0, n_embd)?;
+        push::u32_le(qb.push16, 4, batch)?;
+        push::f32_le(qb.push16, 8, eps)?;
+        push::u32_le(qb.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, qb.sh_rmsnorm, [qb.x_batch, st.attn_norm[layer], qb.norm_batch], [batch, 1, 1], qb.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        if is_linear_from(st.full_interval, layer) {
+            let slot = layer - layer / st.full_interval;
+            q35_dispatch_q5_mm(st, qb, cmd, st.qkv_w[layer], qb.norm_batch, qb.proj_batch, conv_dim, n_embd, 0, batch, n_embd, conv_dim)?;
+            q35_dispatch_batch_mm(st, qb, cmd, 12, st.attn_gate_w[layer], qb.norm_batch, qb.z_batch, value_dim, n_embd, 0, batch, n_embd, value_dim)?;
+            q35_dispatch_batch_mm(st, qb, cmd, 8, st.alpha_w[layer], qb.norm_batch, qb.alpha_batch, n_v_heads, n_embd, 0, batch, n_embd, 64)?;
+            q35_dispatch_batch_mm(st, qb, cmd, 8, st.beta_w[layer], qb.norm_batch, qb.beta_batch, n_v_heads, n_embd, 0, batch, n_embd, 64)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(qb.push32, 0, slot)?;
+            push::u32_le(qb.push32, 4, conv_dim)?;
+            push::u32_le(qb.push32, 8, batch)?;
+            push::u32_le(qb.push32, 12, conv_dim)?;
+            push::u32_le(qb.push32, 16, 0)?;
+            push::u32_le(qb.push32, 20, 0)?;
+            push::u32_le(qb.push32, 24, 0)?;
+            push::u32_le(qb.push32, 28, 0)?;
+            let conv_grid = (conv_dim + 255) / 256;
+            std::gpu::cmd_dispatch(cmd, qb.sh_delta_conv, [
+                qb.proj_batch, qb.proj_batch, qb.delta_batch, qb.z_batch, qb.x_batch,
+                qb.proj_batch, st.conv_w[layer], st.conv_state
+            ], [conv_grid, 1, 1], qb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(qb.push32, 0, slot)?;
+            push::u32_le(qb.push32, 4, conv_dim)?;
+            push::u32_le(qb.push32, 8, n_k_heads)?;
+            push::u32_le(qb.push32, 12, n_v_heads)?;
+            push::u32_le(qb.push32, 16, state_size)?;
+            push::u32_le(qb.push32, 20, key_dim)?;
+            push::u32_le(qb.push32, 24, value_dim)?;
+            push::u32_le(qb.push32, 28, st.eps_bits)?;
+            let t = 0;
+            while t < batch {
+                let proj_off = t * proj_stride_b;
+                let z_off = t * vdim_stride_b;
+                let ab_off = t * 256;
+                let d_off = t * vdim_stride_b;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_delta_rec, [
+                    qb.proj_batch, st.conv_w[layer], st.conv_state, qb.z_batch,
+                    qb.alpha_batch, qb.beta_batch, st.ssm_a[layer], st.ssm_dt[layer],
+                    st.ssm_state, st.ssm_norm[layer], qb.delta_batch
+                ], [
+                    proj_off, 0, 0, z_off, ab_off, ab_off, 0, 0, 0, 0, d_off
+                ], [
+                    proj_stride_b, convw_bytes, conv_bytes, vdim_stride_b,
+                    256, 256, n_v_heads * 4, n_v_heads * 4, ssm_bytes, state_size * 4, vdim_stride_b
+                ], [n_v_heads, 1, 1], qb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+            q35_dispatch_q5_mm(st, qb, cmd, st.ssm_out_w[layer], qb.delta_batch, qb.x_batch, n_embd, value_dim, 2, batch, value_dim, n_embd)?;
+            std::gpu::cmd_barrier(cmd)?;
+        } else {
+            let slot = layer / st.full_interval;
+            q35_dispatch_batch_mm(st, qb, cmd, st.q_kind[layer], st.q_w[layer], qb.norm_batch, qb.qfull_batch, qfull_dim, n_embd, 0, batch, n_embd, qfull_dim)?;
+            q35_dispatch_batch_mm(st, qb, cmd, st.k_kind[layer], st.k_w[layer], qb.norm_batch, qb.k_batch, kv_dim, n_embd, 0, batch, n_embd, kv_dim)?;
+            q35_dispatch_batch_mm(st, qb, cmd, st.v_kind[layer], st.v_w[layer], qb.norm_batch, qb.v_batch, kv_dim, n_embd, 0, batch, n_embd, kv_dim)?;
+            std::gpu::cmd_barrier(cmd)?;
+            let t = 0;
+            while t < batch {
+                let qf_off = t * qfull_stride_b;
+                let kv_off = t * kv_stride_b;
+                let ag_off = t * qdim_stride_b;
+                let pr_off = t * 256;
+                push::u32_le(qb.push32, 0, st.n_head)?;
+                push::u32_le(qb.push32, 4, st.n_head_kv)?;
+                push::u32_le(qb.push32, 8, st.head_dim)?;
+                push::u32_le(qb.push32, 12, kv_dim)?;
+                push::u32_le(qb.push32, 16, slot)?;
+                push::u32_le(qb.push32, 20, st.capacity)?;
+                push::u32_le(qb.push32, 24, st.rope_dim)?;
+                push::f32_le(qb.push32, 28, scale)?;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn_prep, [
+                    qb.qfull_batch, qb.k_batch, qb.v_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                    qb.cos_buf, qb.sin_buf, st.kv_keys, st.kv_values, qb.agate_batch,
+                    qb.params_buf, qb.attn_batch, st.scores_buf
+                ], [
+                    qf_off, kv_off, kv_off, 0, 0, pr_off, pr_off, 0, 0, ag_off, pr_off, ag_off, 0
+                ], [
+                    qfull_stride_b, kv_stride_b, kv_stride_b, st.head_dim * 4, st.head_dim * 4,
+                    256, 256, kv_bytes, kv_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
+                ], [st.n_head + st.n_head_kv, 1, 1], qb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn_core, [
+                    qb.qfull_batch, qb.k_batch, qb.v_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                    qb.cos_buf, qb.sin_buf, st.kv_keys, st.kv_values, qb.agate_batch,
+                    qb.params_buf, qb.attn_batch, st.scores_buf
+                ], [
+                    qf_off, kv_off, kv_off, 0, 0, pr_off, pr_off, 0, 0, ag_off, pr_off, ag_off, 0
+                ], [
+                    qfull_stride_b, kv_stride_b, kv_stride_b, st.head_dim * 4, st.head_dim * 4,
+                    256, 256, kv_bytes, kv_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
+                ], [st.n_head, 1, 1], qb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+            q35_dispatch_batch_mm(st, qb, cmd, st.o_kind[layer], st.o_w[layer], qb.attn_batch, qb.x_batch, n_embd, q_dim, 2, batch, q_dim, n_embd)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
+
+        push::u32_le(qb.push16, 0, n_embd)?;
+        push::u32_le(qb.push16, 4, batch)?;
+        push::f32_le(qb.push16, 8, eps)?;
+        push::u32_le(qb.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, qb.sh_rmsnorm, [qb.x_batch, st.post_norm[layer], qb.norm_batch], [batch, 1, 1], qb.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+        q35_dispatch_batch_mm(st, qb, cmd, 12, st.gate_w[layer], qb.norm_batch, qb.gate_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        q35_dispatch_batch_mm(st, qb, cmd, 12, st.up_w[layer], qb.norm_batch, qb.up_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        std::gpu::cmd_barrier(cmd)?;
+        push::u32_le(qb.push4, 0, batch * n_ff)?;
+        let swiglu_grid = (batch * n_ff + 63) / 64;
+        std::gpu::cmd_dispatch(cmd, qb.sh_swiglu, [qb.gate_batch, qb.up_batch], [swiglu_grid, 1, 1], qb.push4)?;
+        std::gpu::cmd_barrier(cmd)?;
+        q35_dispatch_batch_mm(st, qb, cmd, st.down_kind[layer], st.down_w[layer], qb.gate_batch, qb.x_batch, n_embd, n_ff, 2, batch, n_ff, n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+        layer = layer + 1;
+    }
+    return Ok(cmd);
+}
+
+fn q35_prewarm_batch_prefill(st: Q35State, qb: Q35Batch, batch: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch < 1 || batch > qb.bmax {
+        return Error("qwen35 prefill: chunk size outside prepared range");
+    }
+    let g = 0;
+    while g < qb.groups {
+        let cmd = record_q35_batch_cmd(st, qb, batch, g)?;
+        std::list::set(qb.prefill_cmds, batch * qb.groups + g, cmd);
+        g = g + 1;
+    }
+    return Ok(true);
+}
+
+fn q35_run_batch_prefill(st: Q35State, qb: Q35Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch < 1 || batch > qb.bmax {
+        return Error("qwen35 prefill: chunk size outside prepared range");
+    }
+    let g = 0;
+    while g < qb.groups {
+        if qb.prefill_cmds[batch * qb.groups + g] == 0 {
+            return Error("qwen35 prefill: chunk command not recorded");
+        }
+        g = g + 1;
+    }
+    let t = 0;
+    while t < batch {
+        q35_dequant_embedding_into(st, tokens[token_start + t], qb.x_host, t * st.n_embd * 4)?;
+        t = t + 1;
+    }
+    std::gpu::buffer_write_bytes(qb.x_batch, 0, qb.x_host, 0, batch * st.n_embd * 4)?;
+    t = 0;
+    while t < batch {
+        let pos = start_pos + t;
+        push::u32_le(qb.params_host, t * 256 + 0, pos)?;
+        push::u32_le(qb.params_host, t * 256 + 4, pos)?;
+        push::u32_le(qb.params_host, t * 256 + 8, st.eps_bits)?;
+        push::u32_le(qb.params_host, t * 256 + 12, 0)?;
+        t = t + 1;
+    }
+    std::gpu::buffer_write_bytes(qb.params_buf, 0, qb.params_host, 0, batch * 256)?;
+    let rope_len = (st.rope_dim / 2) * 4;
+    std::bytes::repack_strided(qb.cos_host, 0, st.cos_table, start_pos * rope_len, batch, rope_len, 256, rope_len)?;
+    std::bytes::repack_strided(qb.sin_host, 0, st.sin_table, start_pos * rope_len, batch, rope_len, 256, rope_len)?;
+    std::gpu::buffer_write_bytes(qb.cos_buf, 0, qb.cos_host, 0, batch * 256)?;
+    std::gpu::buffer_write_bytes(qb.sin_buf, 0, qb.sin_host, 0, batch * 256)?;
+    let g = 0;
+    while g < qb.groups {
+        std::gpu::cmd_submit_wait(qb.prefill_cmds[batch * qb.groups + g])?;
+        g = g + 1;
+    }
+    return Ok(true);
+}
+
+fn q35_free_batch(qb: Q35Batch) -> Result<Boolean, Text> with sys, fs {
+    let i = 0;
+    while i < std::list::len(qb.prefill_cmds) {
+        if qb.prefill_cmds[i] != 0 {
+            std::gpu::cmd_free(qb.prefill_cmds[i])?;
+        }
+        i = i + 1;
+    }
+    let bi = 0;
+    while bi < std::list::len(qb.sh_q4_mm) {
+        if qb.sh_q4_mm[bi] != 0 {
+            std::gpu::shader_free(qb.sh_q4_mm[bi])?;
+        }
+        if qb.sh_q6_mm[bi] != 0 {
+            std::gpu::shader_free(qb.sh_q6_mm[bi])?;
+        }
+        if qb.sh_q5_mm[bi] != 0 {
+            std::gpu::shader_free(qb.sh_q5_mm[bi])?;
+        }
+        bi = bi + 1;
+    }
+    std::gpu::shader_free(qb.sh_q8_mm)?;
+    std::gpu::shader_free(qb.sh_rmsnorm)?;
+    std::gpu::shader_free(qb.sh_swiglu)?;
+    std::gpu::shader_free(qb.sh_delta_conv)?;
+    std::gpu::buffer_free(qb.x_batch)?;
+    std::gpu::buffer_free(qb.norm_batch)?;
+    std::gpu::buffer_free(qb.qfull_batch)?;
+    std::gpu::buffer_free(qb.k_batch)?;
+    std::gpu::buffer_free(qb.v_batch)?;
+    std::gpu::buffer_free(qb.attn_batch)?;
+    std::gpu::buffer_free(qb.agate_batch)?;
+    std::gpu::buffer_free(qb.gate_batch)?;
+    std::gpu::buffer_free(qb.up_batch)?;
+    std::gpu::buffer_free(qb.proj_batch)?;
+    std::gpu::buffer_free(qb.z_batch)?;
+    std::gpu::buffer_free(qb.delta_batch)?;
+    std::gpu::buffer_free(qb.alpha_batch)?;
+    std::gpu::buffer_free(qb.beta_batch)?;
+    std::gpu::buffer_free(qb.params_buf)?;
+    std::gpu::buffer_free(qb.cos_buf)?;
+    std::gpu::buffer_free(qb.sin_buf)?;
+    std::bytes::free(qb.params_host)?;
+    std::bytes::free(qb.cos_host)?;
+    std::bytes::free(qb.sin_host)?;
+    std::bytes::free(qb.x_host)?;
+    std::bytes::free(qb.push4)?;
+    std::bytes::free(qb.push16)?;
+    std::bytes::free(qb.push32)?;
+    return Ok(true);
 }
 
 fn q35_free_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
@@ -4197,7 +4704,7 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
     return Ok(cmd);
 }
 
-fn g4_dequant_embedding(st: G4State, token_id: Integer) -> Result<Boolean, Text> {
+fn g4_dequant_embedding_into(st: G4State, token_id: Integer, dst: Integer, dst_offset: Integer) -> Result<Boolean, Text> {
     if st.emb_kind != 12 {
         return Error("runner: gemma4 unsupported token_embd tensor type");
     }
@@ -4228,8 +4735,8 @@ fn g4_dequant_embedding(st: G4State, token_id: Integer) -> Result<Boolean, Text>
                 let v2r = f32_round(f32_round(d2 * hi) - m2f);
                 let v1 = f32_round(v1r * emb_scale);
                 let v2 = f32_round(v2r * emb_scale);
-                std::bytes::write_f32(st.x_host, (out_i + l) * 4, v1)?;
-                std::bytes::write_f32(st.x_host, (out_i + 32 + l) * 4, v2)?;
+                std::bytes::write_f32(dst, dst_offset + (out_i + l) * 4, v1)?;
+                std::bytes::write_f32(dst, dst_offset + (out_i + 32 + l) * 4, v2)?;
                 l = l + 1;
             }
             out_i = out_i + 64;
@@ -4238,6 +4745,10 @@ fn g4_dequant_embedding(st: G4State, token_id: Integer) -> Result<Boolean, Text>
         b = b + 1;
     }
     return Ok(true);
+}
+
+fn g4_dequant_embedding(st: G4State, token_id: Integer) -> Result<Boolean, Text> {
+    return g4_dequant_embedding_into(st, token_id, st.x_host, 0);
 }
 
 fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
@@ -4261,6 +4772,438 @@ fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, 
         idx = std::bytes::read_u32_le(st.idx_host, 0)?;
     }
     return Ok(idx);
+}
+
+
+struct G4Batch {
+    sh_rmsnorm: Integer,
+    sh_q4_mm: List<Integer>,
+    sh_q6_mm: List<Integer>,
+    x_batch: Integer,
+    norm_batch: Integer,
+    q_batch: Integer,
+    k_batch: Integer,
+    v_batch: Integer,
+    attn_batch: Integer,
+    gate_batch: Integer,
+    up_batch: Integer,
+    params_buf: Integer,
+    params_host: Integer,
+    cos_swa_buf: Integer,
+    sin_swa_buf: Integer,
+    cos_full_buf: Integer,
+    sin_full_buf: Integer,
+    cos_swa_host: Integer,
+    sin_swa_host: Integer,
+    cos_full_host: Integer,
+    sin_full_host: Integer,
+    x_host: Integer,
+    push4: Integer,
+    push16: Integer,
+    push32: Integer,
+    prefill_cmds: List<Integer>,
+    bmax: Integer,
+    q_stride: Integer,
+    kv_stride: Integer,
+    groups: Integer
+}
+
+fn g4_dispatch_batch_mm(st: G4State, gb: G4Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+    let sh = 0;
+    if kind == 12 {
+        sh = gb.sh_q4_mm[batch];
+    } else if kind == 14 {
+        sh = gb.sh_q6_mm[batch];
+    } else {
+        return Error("gemma4 batch: unsupported matmul tensor type");
+    }
+    if sh == 0 {
+        return Error("gemma4 batch: missing specialized matmul shader");
+    }
+    push::u32_le(gb.push32, 0, rows)?;
+    push::u32_le(gb.push32, 4, cols)?;
+    push::u32_le(gb.push32, 8, flags)?;
+    push::u32_le(gb.push32, 12, batch)?;
+    push::u32_le(gb.push32, 16, x_stride)?;
+    push::u32_le(gb.push32, 20, y_stride)?;
+    push::u32_le(gb.push32, 24, 0)?;
+    push::u32_le(gb.push32, 28, 0)?;
+    let grid = batch_matmul_grid(kind, batch, rows);
+    if kind == 12 {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, y, y, weight], grid, gb.push32)?;
+    } else {
+        std::gpu::cmd_dispatch(cmd, sh, [weight, x, y, y, y], grid, gb.push32)?;
+    }
+    return Ok(true);
+}
+
+fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch, Text> with sys, fs {
+    let device = st.device;
+    let spec_none: List<Integer> = [];
+    let sh_q4_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let sh_q6_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
+    let bi = 1;
+    while bi <= bmax {
+        let rows = 2;
+        if bi > 8 {
+            rows = 4;
+        }
+        let spec4: List<Integer> = [bi, rows, 1];
+        let spec6: List<Integer> = [bi, 0, 1];
+        std::list::set(sh_q4_mm, bi, load_shader(spv_dir, "q4_k_matmul.spv", 32, spec4, device)?);
+        std::list::set(sh_q6_mm, bi, load_shader(spv_dir, "q6_k_matmul.spv", 32, spec6, device)?);
+        bi = bi + 1;
+    }
+    let sh_rmsnorm = load_shader(spv_dir, "batch_rmsnorm.spv", 16, spec_none, device)?;
+    let qmax = 0;
+    let kvmax = 0;
+    let li = 0;
+    while li < st.n_layer {
+        if st.q_dim_l[li] > qmax {
+            qmax = st.q_dim_l[li];
+        }
+        if st.kv_dim_l[li] > kvmax {
+            kvmax = st.kv_dim_l[li];
+        }
+        li = li + 1;
+    }
+    if qmax < 1 {
+        qmax = 1;
+    }
+    if kvmax < 1 {
+        kvmax = 1;
+    }
+    let n_embd = st.n_embd;
+    let n_ff = st.n_ff;
+    let x_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+    let norm_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+    let q_batch = alloc_gpu_zero(bmax * qmax * 4, device)?;
+    let k_batch = alloc_gpu_zero(bmax * kvmax * 4, device)?;
+    let v_batch = alloc_gpu_zero(bmax * kvmax * 4, device)?;
+    let attn_batch = alloc_gpu_zero(bmax * qmax * 4, device)?;
+    let gate_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
+    let up_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
+    let params_buf = alloc_gpu_zero(bmax * 256, device)?;
+    let params_host = std::bytes::new(bmax * 256, 0)?;
+    let swa_bytes = bmax * st.swa_rope_len;
+    let full_bytes = bmax * st.full_rope_len;
+    let cos_swa_buf = alloc_gpu_zero(swa_bytes, device)?;
+    let sin_swa_buf = alloc_gpu_zero(swa_bytes, device)?;
+    let cos_full_buf = alloc_gpu_zero(full_bytes, device)?;
+    let sin_full_buf = alloc_gpu_zero(full_bytes, device)?;
+    let cos_swa_host = std::bytes::new(swa_bytes, 0)?;
+    let sin_swa_host = std::bytes::new(swa_bytes, 0)?;
+    let cos_full_host = std::bytes::new(full_bytes, 0)?;
+    let sin_full_host = std::bytes::new(full_bytes, 0)?;
+    let x_host = std::bytes::new(bmax * n_embd * 4, 0)?;
+    let push4 = std::bytes::new(4, 0)?;
+    let push16 = std::bytes::new(16, 0)?;
+    let push32 = std::bytes::new(32, 0)?;
+    let groups = (st.n_layer + 7) / 8;
+    let prefill_cmds: List<Integer> = std::list::repeat((bmax + 1) * groups, 0);
+    return Ok(record G4Batch {
+        sh_rmsnorm: sh_rmsnorm,
+        sh_q4_mm: sh_q4_mm,
+        sh_q6_mm: sh_q6_mm,
+        x_batch: x_batch,
+        norm_batch: norm_batch,
+        q_batch: q_batch,
+        k_batch: k_batch,
+        v_batch: v_batch,
+        attn_batch: attn_batch,
+        gate_batch: gate_batch,
+        up_batch: up_batch,
+        params_buf: params_buf,
+        params_host: params_host,
+        cos_swa_buf: cos_swa_buf,
+        sin_swa_buf: sin_swa_buf,
+        cos_full_buf: cos_full_buf,
+        sin_full_buf: sin_full_buf,
+        cos_swa_host: cos_swa_host,
+        sin_swa_host: sin_swa_host,
+        cos_full_host: cos_full_host,
+        sin_full_host: sin_full_host,
+        x_host: x_host,
+        push4: push4,
+        push16: push16,
+        push32: push32,
+        prefill_cmds: prefill_cmds,
+        bmax: bmax,
+        q_stride: qmax,
+        kv_stride: kvmax,
+        groups: groups
+    });
+}
+
+fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    let eps = std::bits::f32_from_bits(st.eps_bits);
+    let n_embd = st.n_embd;
+    let n_ff = st.n_ff;
+    let x_stride_b = n_embd * 4;
+    let nff_stride_b = n_ff * 4;
+    let q_stride_b = gb.q_stride * 4;
+    let kv_stride_b = gb.kv_stride * 4;
+    let kv_bytes = st.kv_words * 4;
+    let score_bytes = st.n_head * st.capacity * 4;
+    let layer = group * 8;
+    let layer_end = layer + 8;
+    if layer_end > st.n_layer {
+        layer_end = st.n_layer;
+    }
+    while layer < layer_end {
+        let qd = st.q_dim_l[layer];
+        let kvd = st.kv_dim_l[layer];
+        let hd = st.head_dim_l[layer];
+        let nkv = st.n_kv_l[layer];
+        let swa = st.swa_l[layer];
+        let rope = st.swa_rope_len;
+        if swa == 0 {
+            rope = st.full_rope_len;
+        }
+        push::u32_le(gb.push16, 0, n_embd)?;
+        push::u32_le(gb.push16, 4, batch)?;
+        push::f32_le(gb.push16, 8, eps)?;
+        push::u32_le(gb.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, gb.sh_rmsnorm, [gb.x_batch, st.attn_norm[layer], gb.norm_batch], [batch, 1, 1], gb.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        g4_dispatch_batch_mm(st, gb, cmd, st.q_kind[layer], st.q_w[layer], gb.norm_batch, gb.q_batch, qd, n_embd, 0, batch, n_embd, gb.q_stride)?;
+        g4_dispatch_batch_mm(st, gb, cmd, st.k_kind[layer], st.k_w[layer], gb.norm_batch, gb.k_batch, kvd, n_embd, 0, batch, n_embd, gb.kv_stride)?;
+        if swa != 0 {
+            g4_dispatch_batch_mm(st, gb, cmd, st.v_kind[layer], st.v_w[layer], gb.norm_batch, gb.v_batch, kvd, n_embd, 0, batch, n_embd, gb.kv_stride)?;
+        }
+        std::gpu::cmd_barrier(cmd)?;
+        let cos_buf = gb.cos_full_buf;
+        let sin_buf = gb.sin_full_buf;
+        let window = 0;
+        if swa != 0 {
+            cos_buf = gb.cos_swa_buf;
+            sin_buf = gb.sin_swa_buf;
+            window = st.swa_window;
+        }
+        let v_src = gb.k_batch;
+        if swa != 0 {
+            v_src = gb.v_batch;
+        }
+        push::u32_le(gb.push32, 0, st.n_head)?;
+        push::u32_le(gb.push32, 4, nkv)?;
+        push::u32_le(gb.push32, 8, hd)?;
+        push::u32_le(gb.push32, 12, kvd)?;
+        push::u32_le(gb.push32, 16, st.kv_base[layer])?;
+        push::u32_le(gb.push32, 20, st.kv_stride[layer])?;
+        push::u32_le(gb.push32, 24, 0)?;
+        push::u32_le(gb.push32, 28, st.eps_bits)?;
+        let t = 0;
+        while t < batch {
+            let x_off = t * x_stride_b;
+            let q_off = t * q_stride_b;
+            let kv_off = t * kv_stride_b;
+            let pr_off = t * 256;
+            let rope_off = t * rope;
+            std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
+                gb.q_batch, gb.k_batch, v_src, st.q_norm_w[layer], st.k_norm_w[layer],
+                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.attn_norm[layer]
+            ], [
+                q_off, kv_off, kv_off, 0, 0, rope_off, rope_off, 0, 0, pr_off, x_off, 0
+            ], [
+                q_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+            ], [st.n_head + nkv, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            t = t + 1;
+        }
+        push::u32_le(gb.push32, 0, st.n_head)?;
+        push::u32_le(gb.push32, 4, nkv)?;
+        push::u32_le(gb.push32, 8, hd)?;
+        push::u32_le(gb.push32, 12, kvd)?;
+        push::u32_le(gb.push32, 16, st.kv_base[layer])?;
+        push::u32_le(gb.push32, 20, st.kv_stride[layer])?;
+        push::u32_le(gb.push32, 24, window)?;
+        push::u32_le(gb.push32, 28, st.capacity)?;
+        t = 0;
+        while t < batch {
+            let q_off = t * q_stride_b;
+            let pr_off = t * 256;
+            std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn, [
+                gb.q_batch, st.kv_keys, st.kv_values, gb.params_buf, gb.attn_batch, st.scores_buf
+            ], [
+                q_off, 0, 0, pr_off, q_off, 0
+            ], [
+                q_stride_b, kv_bytes, kv_bytes, 256, q_stride_b, score_bytes
+            ], [st.n_head, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            t = t + 1;
+        }
+        g4_dispatch_batch_mm(st, gb, cmd, st.o_kind[layer], st.o_w[layer], gb.attn_batch, gb.norm_batch, n_embd, qd, 0, batch, gb.q_stride, n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+
+        push::u32_le(gb.push32, 0, n_embd)?;
+        push::u32_le(gb.push32, 4, 0)?;
+        push::u32_le(gb.push32, 8, 0)?;
+        push::u32_le(gb.push32, 12, 0)?;
+        push::u32_le(gb.push32, 16, 0)?;
+        push::u32_le(gb.push32, 20, 0)?;
+        push::f32_le(gb.push32, 24, 1.0)?;
+        push::u32_le(gb.push32, 28, st.eps_bits)?;
+        t = 0;
+        while t < batch {
+            let x_off = t * x_stride_b;
+            std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
+                gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_attn_norm[layer]
+            ], [
+                x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
+            ], [
+                x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+            ], [1, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            t = t + 1;
+        }
+
+        push::u32_le(gb.push16, 0, n_embd)?;
+        push::u32_le(gb.push16, 4, batch)?;
+        push::f32_le(gb.push16, 8, eps)?;
+        push::u32_le(gb.push16, 12, 0)?;
+        std::gpu::cmd_dispatch(cmd, gb.sh_rmsnorm, [gb.x_batch, st.ffn_norm[layer], gb.norm_batch], [batch, 1, 1], gb.push16)?;
+        std::gpu::cmd_barrier(cmd)?;
+        g4_dispatch_batch_mm(st, gb, cmd, 12, st.gate_w[layer], gb.norm_batch, gb.gate_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        g4_dispatch_batch_mm(st, gb, cmd, 12, st.up_w[layer], gb.norm_batch, gb.up_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        std::gpu::cmd_barrier(cmd)?;
+        push::u32_le(gb.push4, 0, batch * n_ff)?;
+        let geglu_grid = (batch * n_ff + 63) / 64;
+        std::gpu::cmd_dispatch(cmd, st.sh_geglu, [gb.gate_batch, gb.up_batch], [geglu_grid, 1, 1], gb.push4)?;
+        std::gpu::cmd_barrier(cmd)?;
+        g4_dispatch_batch_mm(st, gb, cmd, st.down_kind[layer], st.down_w[layer], gb.gate_batch, gb.norm_batch, n_embd, n_ff, 0, batch, n_ff, n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
+        push::u32_le(gb.push32, 0, n_embd)?;
+        push::u32_le(gb.push32, 4, 0)?;
+        push::u32_le(gb.push32, 8, 0)?;
+        push::u32_le(gb.push32, 12, 0)?;
+        push::u32_le(gb.push32, 16, 0)?;
+        push::u32_le(gb.push32, 20, 0)?;
+        push::f32_le(gb.push32, 24, st.layer_scale[layer])?;
+        push::u32_le(gb.push32, 28, st.eps_bits)?;
+        t = 0;
+        while t < batch {
+            let x_off = t * x_stride_b;
+            std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
+                gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
+            ], [
+                x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
+            ], [
+                x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+            ], [1, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            t = t + 1;
+        }
+        layer = layer + 1;
+    }
+    return Ok(cmd);
+}
+
+fn g4_prewarm_batch_prefill(st: G4State, gb: G4Batch, batch: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch < 1 || batch > gb.bmax {
+        return Error("gemma4 prefill: chunk size outside prepared range");
+    }
+    let g = 0;
+    while g < gb.groups {
+        let cmd = record_g4_batch_cmd(st, gb, batch, g)?;
+        std::list::set(gb.prefill_cmds, batch * gb.groups + g, cmd);
+        g = g + 1;
+    }
+    return Ok(true);
+}
+
+fn g4_run_batch_prefill(st: G4State, gb: G4Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
+    if batch < 1 || batch > gb.bmax {
+        return Error("gemma4 prefill: chunk size outside prepared range");
+    }
+    let g = 0;
+    while g < gb.groups {
+        if gb.prefill_cmds[batch * gb.groups + g] == 0 {
+            return Error("gemma4 prefill: chunk command not recorded");
+        }
+        g = g + 1;
+    }
+    let t = 0;
+    while t < batch {
+        g4_dequant_embedding_into(st, tokens[token_start + t], gb.x_host, t * st.n_embd * 4)?;
+        t = t + 1;
+    }
+    std::gpu::buffer_write_bytes(gb.x_batch, 0, gb.x_host, 0, batch * st.n_embd * 4)?;
+    t = 0;
+    while t < batch {
+        push::u32_le(gb.params_host, t * 256 + 0, start_pos + t)?;
+        push::u32_le(gb.params_host, t * 256 + 4, 0)?;
+        push::u32_le(gb.params_host, t * 256 + 8, 0)?;
+        push::u32_le(gb.params_host, t * 256 + 12, 0)?;
+        t = t + 1;
+    }
+    std::gpu::buffer_write_bytes(gb.params_buf, 0, gb.params_host, 0, batch * 256)?;
+    let swa_len = batch * st.swa_rope_len;
+    std::bytes::copy_range(gb.cos_swa_host, 0, st.cos_table_swa, start_pos * st.swa_rope_len, swa_len)?;
+    std::bytes::copy_range(gb.sin_swa_host, 0, st.sin_table_swa, start_pos * st.swa_rope_len, swa_len)?;
+    std::gpu::buffer_write_bytes(gb.cos_swa_buf, 0, gb.cos_swa_host, 0, swa_len)?;
+    std::gpu::buffer_write_bytes(gb.sin_swa_buf, 0, gb.sin_swa_host, 0, swa_len)?;
+    let full_len = batch * st.full_rope_len;
+    std::bytes::copy_range(gb.cos_full_host, 0, st.cos_table_full, start_pos * st.full_rope_len, full_len)?;
+    std::bytes::copy_range(gb.sin_full_host, 0, st.sin_table_full, start_pos * st.full_rope_len, full_len)?;
+    std::gpu::buffer_write_bytes(gb.cos_full_buf, 0, gb.cos_full_host, 0, full_len)?;
+    std::gpu::buffer_write_bytes(gb.sin_full_buf, 0, gb.sin_full_host, 0, full_len)?;
+    let g = 0;
+    while g < gb.groups {
+        std::gpu::cmd_submit_wait(gb.prefill_cmds[batch * gb.groups + g])?;
+        g = g + 1;
+    }
+    return Ok(true);
+}
+
+fn g4_free_batch(gb: G4Batch) -> Result<Boolean, Text> with sys, fs {
+    let i = 0;
+    while i < std::list::len(gb.prefill_cmds) {
+        if gb.prefill_cmds[i] != 0 {
+            std::gpu::cmd_free(gb.prefill_cmds[i])?;
+        }
+        i = i + 1;
+    }
+    let bi = 0;
+    while bi < std::list::len(gb.sh_q4_mm) {
+        if gb.sh_q4_mm[bi] != 0 {
+            std::gpu::shader_free(gb.sh_q4_mm[bi])?;
+        }
+        if gb.sh_q6_mm[bi] != 0 {
+            std::gpu::shader_free(gb.sh_q6_mm[bi])?;
+        }
+        bi = bi + 1;
+    }
+    std::gpu::shader_free(gb.sh_rmsnorm)?;
+    std::gpu::buffer_free(gb.x_batch)?;
+    std::gpu::buffer_free(gb.norm_batch)?;
+    std::gpu::buffer_free(gb.q_batch)?;
+    std::gpu::buffer_free(gb.k_batch)?;
+    std::gpu::buffer_free(gb.v_batch)?;
+    std::gpu::buffer_free(gb.attn_batch)?;
+    std::gpu::buffer_free(gb.gate_batch)?;
+    std::gpu::buffer_free(gb.up_batch)?;
+    std::gpu::buffer_free(gb.params_buf)?;
+    std::gpu::buffer_free(gb.cos_swa_buf)?;
+    std::gpu::buffer_free(gb.sin_swa_buf)?;
+    std::gpu::buffer_free(gb.cos_full_buf)?;
+    std::gpu::buffer_free(gb.sin_full_buf)?;
+    std::bytes::free(gb.params_host)?;
+    std::bytes::free(gb.cos_swa_host)?;
+    std::bytes::free(gb.sin_swa_host)?;
+    std::bytes::free(gb.cos_full_host)?;
+    std::bytes::free(gb.sin_full_host)?;
+    std::bytes::free(gb.x_host)?;
+    std::bytes::free(gb.push4)?;
+    std::bytes::free(gb.push16)?;
+    std::bytes::free(gb.push32)?;
+    return Ok(true);
 }
 
 fn g4_free_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
@@ -4791,6 +5734,17 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let st = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
+    let batched_prefill = prompt_len > 16;
+    let prefill_chunk = 16;
+    let prefill_total = prompt_len - 1;
+    let prefill_rem = prefill_total % prefill_chunk;
+    let g4b = create_g4_batch(st, spv_dir, prefill_chunk)?;
+    if batched_prefill {
+        g4_prewarm_batch_prefill(st, g4b, prefill_chunk)?;
+        if prefill_rem > 0 {
+            g4_prewarm_batch_prefill(st, g4b, prefill_rem)?;
+        }
+    }
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
@@ -4838,14 +5792,28 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
 
     let t_prefill_start = std::datetime::monotonic_ns();
     let first_index = -1;
-    let ppos = 0;
-    while ppos < prompt_len {
-        let want = ppos == prompt_len - 1;
-        let produced = g4_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
-        if want {
-            first_index = produced;
+    if batched_prefill {
+        let off = 0;
+        while off + prefill_chunk <= prefill_total {
+            g4_run_batch_prefill(st, g4b, prompt, off, prefill_chunk, off)?;
+            off = off + prefill_chunk;
         }
-        ppos = ppos + 1;
+        let rem = prefill_total - off;
+        if rem > 0 {
+            g4_run_batch_prefill(st, g4b, prompt, off, rem, off)?;
+        }
+        let last_pos = prompt_len - 1;
+        first_index = g4_run_token(st, fwd_cmd, prompt[last_pos], last_pos, true)?;
+    } else {
+        let ppos = 0;
+        while ppos < prompt_len {
+            let want = ppos == prompt_len - 1;
+            let produced = g4_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+            if want {
+                first_index = produced;
+            }
+            ppos = ppos + 1;
+        }
     }
     print("cmd_replay_ok: true");
     let t_prefill_end = std::datetime::monotonic_ns();
@@ -4901,6 +5869,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
 
+    g4_free_batch(g4b)?;
     std::gpu::cmd_free(fwd_cmd)?;
     g4_free_state(st)?;
     return Ok("done");
@@ -5242,50 +6211,6 @@ fn batch_matmul_shader(b: Batch, kind: Integer, batch: Integer) -> Integer {
         return b.sh_q8_mm[batch];
     }
     return 0;
-}
-
-fn batch_matmul_grid(kind: Integer, batch: Integer, rows: Integer) -> List<Integer> {
-    let wpr = 1;
-    if batch > 16 {
-        if batch <= 32 {
-            wpr = 2;
-        } else {
-            wpr = 4;
-        }
-    }
-    let rows_per_wg = 16;
-    if kind == 12 {
-        let r = 2;
-        if batch > 8 {
-            r = 4;
-        }
-        rows_per_wg = r * (8 / wpr);
-    } else if kind == 14 {
-        rows_per_wg = 2 * (8 / wpr);
-    } else {
-        let qwpr = 1;
-        if batch > 8 {
-            if batch <= 16 {
-                qwpr = 2;
-            } else if batch <= 32 {
-                qwpr = 4;
-            } else {
-                qwpr = 8;
-            }
-        }
-        rows_per_wg = 4 * (8 / qwpr);
-    }
-    let wgs = (rows + rows_per_wg - 1) / rows_per_wg;
-    if wgs < 1 {
-        wgs = 1;
-    }
-    let gx = wgs;
-    if gx > 65535 {
-        gx = 65535;
-    }
-    let gy = (wgs + gx - 1) / gx;
-    let grid: List<Integer> = [gx, gy, 1];
-    return grid;
 }
 
 fn dispatch_batch_matmul(st: State, b: Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, bias: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
@@ -6341,6 +7266,17 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let st = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
+    let batched_prefill = prompt_len > 16;
+    let prefill_chunk = 16;
+    let prefill_total = prompt_len - 1;
+    let prefill_rem = prefill_total % prefill_chunk;
+    let q35b = create_q35_batch(st, spv_dir, prefill_chunk)?;
+    if batched_prefill {
+        q35_prewarm_batch_prefill(st, q35b, prefill_chunk)?;
+        if prefill_rem > 0 {
+            q35_prewarm_batch_prefill(st, q35b, prefill_rem)?;
+        }
+    }
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
@@ -6381,14 +7317,28 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
 
     let t_prefill_start = std::datetime::monotonic_ns();
     let first_index = -1;
-    let ppos = 0;
-    while ppos < prompt_len {
-        let want = ppos == prompt_len - 1;
-        let produced = q35_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
-        if want {
-            first_index = produced;
+    if batched_prefill {
+        let off = 0;
+        while off + prefill_chunk <= prefill_total {
+            q35_run_batch_prefill(st, q35b, prompt, off, prefill_chunk, off)?;
+            off = off + prefill_chunk;
         }
-        ppos = ppos + 1;
+        let rem = prefill_total - off;
+        if rem > 0 {
+            q35_run_batch_prefill(st, q35b, prompt, off, rem, off)?;
+        }
+        let last_pos = prompt_len - 1;
+        first_index = q35_run_token(st, fwd_cmd, prompt[last_pos], last_pos, true)?;
+    } else {
+        let ppos = 0;
+        while ppos < prompt_len {
+            let want = ppos == prompt_len - 1;
+            let produced = q35_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+            if want {
+                first_index = produced;
+            }
+            ppos = ppos + 1;
+        }
     }
     print("cmd_replay_ok: true");
     let t_prefill_end = std::datetime::monotonic_ns();
@@ -6447,6 +7397,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
 
+    q35_free_batch(q35b)?;
     std::gpu::cmd_free(fwd_cmd)?;
     q35_free_state(st)?;
     return Ok("done");

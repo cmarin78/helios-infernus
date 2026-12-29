@@ -1,0 +1,236 @@
+// Qwen3.5 full-attention layer shader (partial RoPE + output gate).
+//
+// Specialization constants:
+//   id 0 MODE    : 0 = prep (Q/K RMSNorm, partial NeoX RoPE, KV cache store,
+//                       sigmoid gate), 1 = causal GQA attention + gate.
+//   id 1 KV_F16  : 0 = f32 KV cache words, 1 = packed f16 word pairs.
+//
+// Bindings:
+//   0 qfull        (f32[n_head * 2 * head_dim], per head: q then gate)
+//   1 k_buf        (f32[kv_dim])
+//   2 v_buf        (f32[kv_dim])
+//   3 q_norm       (f32[head_dim])
+//   4 k_norm       (f32[head_dim])
+//   5 cos          (f32[rope_dim / 2])
+//   6 sin          (f32[rope_dim / 2])
+//   7 keys         (u32 words)
+//   8 values       (u32 words)
+//   9 gate         (f32[n_head * head_dim], sigmoid gate)
+//  10 token params (u32[4]: page, pos, eps_bits, reserved)
+//  11 attn_out     (f32[n_head * head_dim])
+//  12 scores       (f32[n_head * capacity])
+//
+// Push constants: n_head, n_head_kv, head_dim, kv_dim, slot, capacity,
+//                 rope_dim, scale (f32 bit pattern).
+//
+// Prep grid: n_head + n_head_kv workgroups of 128 threads per head.
+// Attention grid: n_head workgroups of 128 threads per query head; each
+// thread computes scores for its strided positions, the workgroup reduces
+// max/sum over the causal prefix, then each thread owns one packed pair
+// (f16) or two dims (f32) for the V accumulation, multiplying by the
+// precomputed sigmoid gate.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint MODE = 0u;
+layout(constant_id = 1) const uint KV_F16 = 0u;
+
+layout(std430, binding = 0) buffer QFull { float qfull[]; };
+layout(std430, binding = 1) readonly buffer KBuf { float kbuf[]; };
+layout(std430, binding = 2) readonly buffer VBuf { float vbuf[]; };
+layout(std430, binding = 3) readonly buffer QNorm { float qnorm[]; };
+layout(std430, binding = 4) readonly buffer KNorm { float knorm[]; };
+layout(std430, binding = 5) readonly buffer Cos { float cosv[]; };
+layout(std430, binding = 6) readonly buffer Sin { float sinv[]; };
+layout(std430, binding = 7) buffer Keys { uint keys[]; };
+layout(std430, binding = 8) buffer Values { uint values[]; };
+layout(std430, binding = 9) buffer Gate { float gate[]; };
+layout(std430, binding = 10) readonly buffer TokenParams { uint params[]; };
+layout(std430, binding = 11) writeonly buffer AttnOut { float attnout[]; };
+layout(std430, binding = 12) buffer Scores { float scores[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint kv_dim;
+    uint slot;
+    uint capacity;
+    uint rope_dim;
+    uint scale_bits;
+} p;
+
+shared float red[128];
+shared float tmp[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = p.head_dim;
+    uint hd2 = hd >> 1u;
+    uint pos = params[1];
+    uint page = params[0];
+    float eps = uintBitsToFloat(params[2]);
+
+    if (MODE == 0u) {
+        uint gid = gl_WorkGroupID.x;
+        uint total_heads = p.n_head + p.n_head_kv;
+        if (gid >= total_heads) {
+            return;
+        }
+        bool is_q = gid < p.n_head;
+        uint head = is_q ? gid : gid - p.n_head;
+        uint q_base = head * 2u * hd;
+        uint kv_base = head * hd;
+        float v0 = 0.0;
+        float v1 = 0.0;
+        if (is_q) {
+            v0 = qfull[q_base + lid];
+            v1 = qfull[q_base + lid + hd2];
+        } else {
+            v0 = kbuf[kv_base + lid];
+            v1 = kbuf[kv_base + lid + hd2];
+        }
+        red[lid] = v0 * v0 + v1 * v1;
+        barrier();
+        for (uint off = 64u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                red[lid] += red[lid + off];
+            }
+            barrier();
+        }
+        float inv = 1.0 / sqrt(red[0] / float(hd) + eps);
+        if (is_q) {
+            tmp[lid] = v0 * inv * qnorm[lid];
+            tmp[lid + hd2] = v1 * inv * qnorm[lid + hd2];
+        } else {
+            tmp[lid] = v0 * inv * knorm[lid];
+            tmp[lid + hd2] = v1 * inv * knorm[lid + hd2];
+        }
+        barrier();
+        uint half_rope = p.rope_dim >> 1u;
+        if (lid < half_rope) {
+            float a = tmp[lid];
+            float b = tmp[lid + half_rope];
+            float c = cosv[lid];
+            float s = sinv[lid];
+            tmp[lid] = a * c - b * s;
+            tmp[lid + half_rope] = b * c + a * s;
+        }
+        barrier();
+        if (is_q) {
+            qfull[q_base + lid] = tmp[lid];
+            qfull[q_base + lid + hd2] = tmp[lid + hd2];
+            float g0 = qfull[q_base + hd + lid];
+            float g1 = qfull[q_base + hd + lid + hd2];
+            gate[head * hd + lid] = 1.0 / (1.0 + exp(-g0));
+            gate[head * hd + lid + hd2] = 1.0 / (1.0 + exp(-g1));
+        } else {
+            if (KV_F16 != 0u) {
+                uint kbase = ((p.slot * p.capacity + page) * (p.kv_dim >> 1u)) + head * hd2;
+                float k0 = tmp[2u * lid];
+                float k1 = tmp[2u * lid + 1u];
+                float vv0 = vbuf[kv_base + 2u * lid];
+                float vv1 = vbuf[kv_base + 2u * lid + 1u];
+                keys[kbase + lid] = packHalf2x16(vec2(k0, k1));
+                values[kbase + lid] = packHalf2x16(vec2(vv0, vv1));
+            } else {
+                uint base = (p.slot * p.capacity + page) * p.kv_dim + head * hd;
+                keys[base + lid] = floatBitsToUint(tmp[lid]);
+                keys[base + lid + hd2] = floatBitsToUint(tmp[lid + hd2]);
+                values[base + lid] = floatBitsToUint(vbuf[kv_base + lid]);
+                values[base + lid + hd2] = floatBitsToUint(vbuf[kv_base + lid + hd2]);
+            }
+        }
+        return;
+    }
+
+    uint h = gl_WorkGroupID.x;
+    if (h >= p.n_head) {
+        return;
+    }
+    uint group = p.n_head / p.n_head_kv;
+    uint kv = h / group;
+    uint q_off = h * 2u * hd;
+    uint scores_base = h * p.capacity;
+    float scale = uintBitsToFloat(p.scale_bits);
+    uint count = pos + 1u;
+
+    for (uint t = lid; t < count; t += 128u) {
+        float dotv = 0.0;
+        if (KV_F16 != 0u) {
+            uint kbase = ((p.slot * p.capacity + t) * (p.kv_dim >> 1u)) + kv * hd2;
+            for (uint i = 0u; i < hd2; ++i) {
+                vec2 kvp = unpackHalf2x16(keys[kbase + i]);
+                dotv += qfull[q_off + 2u * i] * kvp.x
+                      + qfull[q_off + 2u * i + 1u] * kvp.y;
+            }
+        } else {
+            uint kbase = (p.slot * p.capacity + t) * p.kv_dim + kv * hd;
+            for (uint i = 0u; i < hd; ++i) {
+                dotv += qfull[q_off + i] * uintBitsToFloat(keys[kbase + i]);
+            }
+        }
+        scores[scores_base + t] = dotv * scale;
+    }
+    barrier();
+
+    float lmax = -3.0e38;
+    for (uint t = lid; t < count; t += 128u) {
+        lmax = max(lmax, scores[scores_base + t]);
+    }
+    red[lid] = lmax;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] = max(red[lid], red[lid + off]);
+        }
+        barrier();
+    }
+    float M = red[0];
+    barrier();
+
+    float lsum = 0.0;
+    for (uint t = lid; t < count; t += 128u) {
+        float w = exp(scores[scores_base + t] - M);
+        scores[scores_base + t] = w;
+        lsum += w;
+    }
+    red[lid] = lsum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red[lid] += red[lid + off];
+        }
+        barrier();
+    }
+    float inv_l = 1.0 / red[0];
+    barrier();
+
+    if (KV_F16 != 0u) {
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        uint vword = kv * hd2 + lid;
+        for (uint t = 0u; t < count; ++t) {
+            float w = scores[scores_base + t];
+            uint vbase = ((p.slot * p.capacity + t) * (p.kv_dim >> 1u)) + vword;
+            vec2 vv = unpackHalf2x16(values[vbase]);
+            acc0 += w * vv.x;
+            acc1 += w * vv.y;
+        }
+        uint d0 = 2u * lid;
+        uint d1 = d0 + 1u;
+        attnout[h * hd + d0] = acc0 * inv_l * gate[h * hd + d0];
+        attnout[h * hd + d1] = acc1 * inv_l * gate[h * hd + d1];
+    } else {
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint t = 0u; t < count; ++t) {
+            float w = scores[scores_base + t];
+            uint vbase = (p.slot * p.capacity + t) * p.kv_dim + kv * hd;
+            acc0 += w * uintBitsToFloat(values[vbase + lid]);
+            acc1 += w * uintBitsToFloat(values[vbase + lid + hd2]);
+        }
+        attnout[h * hd + lid] = acc0 * inv_l * gate[h * hd + lid];
+        attnout[h * hd + lid + hd2] = acc1 * inv_l * gate[h * hd + lid + hd2];
+    }
+}

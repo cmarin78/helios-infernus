@@ -1,3 +1,168 @@
+# Pure Helios (`.hl`) Phase 13 — `Qwen3.5-9B` (`qwen35` Hybrid Gated DeltaNet)
+
+Pure Helios (`.hl`) now runs **`qwen35`** (`Qwen3.5-9B-Q4_K_M.gguf`, `5.29 GiB`,
+`32` layers = `24` Gated DeltaNet linear-attention layers + `8` full-attention
+layers) on a single **RTX 4060 Ti 16 GB**, with `Q5_K` matvec, `f16` KV on the
+`8` attention layers only, and exact `O(1)` recurrent-state telemetry.
+`Qwen3.5-9B` fits with room for `16k+` context: at `8192` context the total
+KV + DeltaNet state + conv history is `308.75 MiB` (`258.5 + 48.0 + 2.25 MiB`),
+versus `452.4 MiB` for dense `7B` and `1551.0 MiB` for dense `14B` (both
+`f16` at the same context).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | Parses `qwen35` metadata (`block_count`, `embedding_length`, `feed_forward_length`, `attention.head_count/head_count_kv`, `attention.key_length/value_length`, `attention.layer_norm_rms_epsilon`, `rope.freq_base`, `rope.dimension_count=64`, `full_attention_interval=4`, `ssm.conv_kernel/state_size/group_count/time_step_rank/inner_size`, `tokenizer.ggml.eos_token_id`), `Q5_K` (`type=13`, `176 B / 256 elems`), and clean layer classification helpers (`is_linear_layer`, `attn_slot`, `linear_slot`). `qwen2`/`qwen3moe` validation and layouts are unchanged. |
+| `hl/runner.hl` | Adds the `qwen35` single-GPU path: `Q5_K` upload (`upload_q5_k_matrix`, raw 176-B blocks, no repack), layer loader (`q35_upload_layer_range`), state/buffer allocation (`ssm_state_bytes`, `ssm_conv_bytes`, `kv_bytes_alloc` for only the 8 full-attention slots), recorded forward (`q35_record_forward`), recurrent token loop (`q35_run_token`), and `qwen35` pre-tokenized P1/P2/NEEDLE prompt tables (the 248k Qwen3.5 BPE vocabulary has different IDs and merges from Qwen2.5). Recurrent forward is recorded once and replayed per token; it is not double-submitted at load because DeltaNet state is not idempotent. Telemetry prints `kv_bytes_alloc`, `ssm_state_bytes`, `ssm_conv_bytes`, `qwen35_deltanet_layers`, `qwen35_full_attn_layers`. |
+| `shaders/q5_k_matvec.comp/.spv` | New GGML `Q5_K` matvec: raw `176 B` (44 u32 words) block layout, raw `get_scale_min_k4` 6-bit scale/min decode, `qh` high-bit groups, two-warp-per-row / 4-rows-per-workgroup mapping mirrored from `q4_k_matvec`. |
+| `shaders/deltanet_step.comp/.spv` | New Gated DeltaNet step with two specialization modes: `MODE=0` causal depthwise `conv1d(4)` + SiLU + per-layer history shift; `MODE=1` L2-normalized `q`/`k` per key head, `g = softplus(alpha + dt) * ssm_a`, `decay = exp(g)`, `beta = sigmoid(beta_raw)`, transposed state recurrence with coalesced `[i][j]` row access, readout `/sqrt(state_size)`, gated per-head RMSNorm `* SiLU(z)`. |
+| `shaders/qwen35_attn_gate.comp/.spv` | New full-attention shader with two specialization modes (`MODE=0/1`) and `KV_F16` specialization: Q/K RMSNorm over `head_dim=256`, partial NeoX RoPE (`rope_dim=64`, pairs `(i, i+32)`), KV store (`f32` words or packed `f16` pairs), sigmoid output gate, then causal GQA attention (`16` Q heads / `4` KV heads, `head_dim=256`) with gate multiplication. |
+
+## Metadata verified from the GGUF (`Qwen3.5-9B-Q4_K_M.gguf`)
+
+- `general.architecture = "qwen35"`, `block_count = 32`, `embedding_length = 4096`,
+  `feed_forward_length = 12288`, `head_count = 16`, `head_count_kv = 4`,
+  `head_dim = 256`, `kv_dim = 1024`, `rope.freq_base = 1e7`,
+  `rope.dimension_count = 64`, `full_attention_interval = 4`,
+  `ssm.conv_kernel = 4`, `ssm.state_size = 128`, `ssm.group_count = 16`,
+  `ssm.time_step_rank = 32`, `ssm.inner_size = 4096`, `eos = 248046`.
+- Tensor quant types: `F32` `177`, `Q8_0` `48`, `Q4_K` `132`, **`Q5_K` `48`**
+  (`attn_qkv` `[4096,8192]` and `ssm_out` `[4096,4096]` on the 24 DeltaNet
+  layers), `Q6_K` `22` (`output.weight` `[4096,248320]` plus mixed FFN downs).
+- DeltaNet split: `qkv = 8192 = q 2048 (16 x 128) | k 2048 (16 x 128) | v 4096
+  (32 x 128)`; `z = attn_gate` `[4096]`; `alpha/beta` `[32]`; conv `[4,8192]`.
+- Full-attention layers (`blk.3,7,11,15,19,23,27,31`, slots `0..7`):
+  `attn_q` `[4096,8192]` interleaved per head as `[q 256 | gate 256]`,
+  `attn_k/v` `[4096,1024]`, `attn_q_norm/k_norm` `[256]`,
+  `attn_output` `[4096,4096]`.
+- `ssm_state_bytes = 24 * 32 * 128 * 128 * 4 = 50,331,648 B` (`48.0 MiB`) and
+  `ssm_conv_bytes = 24 * 3 * 8192 * 4 = 2,359,296 B` (`2.25 MiB`) are
+  independent of context length. Only the 8 full-attention layers allocate KV.
+
+## Commands
+
+```sh
+M=/home/cmarin78/Documents/Projects/pi/models/Qwen3.5-9B-Q4_K_M.gguf
+# P1 / P2 (64 tokens, temp=0, default f32 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --max-tokens 64
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P2 --max-tokens 64
+# Long-context sweep (f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --prompt-len 4096 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --prompt-len 8192 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --prompt-len 16384 \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt
+# NEEDLE recall (3072-token haystack, f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt NEEDLE --prompt-len 3072 \
+  --max-tokens 32 --kv-dtype f16 --no-print-prompt
+```
+
+## Verification evidence (Phase 13)
+
+- `spirv-val --target-env vulkan1.0`: PASS on `shaders/q5_k_matvec.spv`,
+  `deltanet_step.spv`, `qwen35_attn_gate.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (110 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1,915,936 B` (`1.83 MiB`; HEAD baseline
+  `1,575,784 B`, `+340,152 B`).
+
+### Regression parity (final binary, greedy)
+
+| Model / Prompt | Mode | `tok/s` | IDs |
+|---|---|---:|---|
+| `0.5B Q8_0` P1 | default 16 tok | `398.96` | exact 16 IDs: `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879` |
+| `7B Q4_K_M` P2 | dual `k=6`, 64 tok | `128.79` (HEAD baseline `129.48` same machine) | byte-identical 64 IDs vs HEAD (`gamma 0.7222`, starts `442, 308, 86117, 131620, ...`) |
+| `Qwen3-30B-A3B` P1 | dual-GPU `DPM auto`, 64 tok | `50.29` (HEAD baseline `50.64`) | byte-identical 64 IDs vs HEAD (`split_layer: 30`, `split_auto_vram_guard: 1`) |
+
+### `Qwen3.5-9B` live E2E (single RTX 4060 Ti, greedy, `temp=0`)
+
+| Run | KV | `kv_mib` | `ssm_state_mib` | `prefill_ms` / tok/s | `decode_ms` | `tok/s` | `load_ms` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `P1` 64 tok (f32, ctx 80) | f32 | `5.0` | `48.0` | `394.584` / `12.67` | `1350.306` | `47.40` | `5583.238` |
+| `P2` 64 tok (f32, ctx 96) | f32 | `6.0` | `48.0` | `528.712` / `24.59` | `1350.109` | `47.40` | `5059.940` |
+| `4096` 64 tok (f16, ctx 4176) | f16 | `130.5` | `48.0` | `97078.034` / `42.19` | `1639.514` | `39.04` | `6002.572` |
+| `8192` 64 tok (f16, ctx 8272) | f16 | `258.5` | `48.0` | `213054.050` / `38.45` | `1932.946` | `33.11` | `6240.974` |
+| `16384` 64 tok (f16, ctx 16464) | f16 | `514.5` | `48.0` | `501350.151` / `32.68` | `2513.511` | `25.46` | `6633.942` |
+| `NEEDLE 3072` 32 tok (f16, ctx 3136) | f16 | `98.0` | `48.0` | `71381.420` / `43.19` | `99.352` | `40.26` | `6075.801` |
+
+`ssm_state_bytes: 50331648` and `ssm_conv_bytes: 2359296` were identical in all
+six runs; decoded context is flat-memory because DeltaNet state/conv history
+are fixed-size.
+
+Literal `generated_text`:
+
+- `P1` (64 tok):
+  ```
+   Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is Paris.
+  The capital of France is
+  ```
+- `P2` (64 tok):
+  ```
+
+      match n {
+          0 => 0,
+          1 => 1,
+          _ => {
+              let mut a = 0;
+              let mut b = 1;
+              for _ in 2..=n {
+                  let temp = a + b;
+  ```
+- `4096` (f16, 64 tok):
+  ```
+   capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France is
+  ```
+- `8192` (f16, 64 tok):
+  ```
+   of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe
+  ```
+- `16384` (f16, 64 tok):
+  ```
+   isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of France isThe capital of
+  ```
+- `NEEDLE 3072` (f16, 32 tok):
+  ```
+
+  velvet glacier
+  ```
+  (verbatim recall of `"velvet glacier"`; `generated_ids: 271, 861, 16612, 90533`;
+  the following token was EOS `248046`, so the loop stopped at 4 tokens.)
+
+### Honest comparison vs dense `7B`/`14B` at `8192` (`f16` KV, 64 tok, same RTX 4060 Ti)
+
+| Model at `8192` | KV (`MiB`) | + DeltaNet state (`MiB`) | Total state/KV (`MiB`) | `prefill_ms` / tok/s | `decode_ms` | `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|
+| `Qwen3.5-9B` (`qwen35`) | `258.5` | `50.25` | `308.75` | `213054.050` / `38.45` | `1932.946` | `33.11` |
+| `Qwen2.5-7B Q4_K_M` (dense) | `452.4` | — | `452.4` | `29564.829` / `277.09` | `1318.093` | `48.55` |
+| `Qwen2.5-14B Q4_K_M` (dense) | `1551.0` | — | `1551.0` | `65777.812` / `124.54` | `2818.043` | `22.71` |
+
+- Qwen3.5-9B uses **`−31.7%`** state/KV memory vs dense `7B` and **`−80.1%`**
+  vs dense `14B` at `8192`, and its decode is **`33.11 tok/s`** vs `22.71`
+  for dense `14B` (`+45.8%`) and `48.55` for dense `7B` (`−31.8%`).
+- Dense `7B`/`14B` currently have **batched prefill** (`277`/`124` tok/s);
+  `qwen35` prefill is token-by-token (`~32–43 tok/s`), so dense prefill wins
+  until chunked DeltaNet prefill lands.
+- Decode is **flat in KV size** on the 24 DeltaNet layers (fixed `2 MiB/layer`
+  + `96 KiB/layer` conv history) and grows only on the 8 full-attention
+  layers: `47.4 tok/s` at short ctx → `39.04` at `4096` → `33.11` at `8192`
+  → `25.46` at `16384`.
+- Follow-up tuning: batched/chunked Gated DeltaNet prefill (`CS=64` chunking),
+  GQA-grouped attention over the 4 KV heads (reuse each K/V row across the
+  4 query heads instead of per-query-head reads), and speculative decode with
+  the `0.5B` draft where the DeltaNet state can be checkpointed/rolled back.
+
+---
+
 # Pure Helios (`.hl`) Phase 12 — `dev1` (RX 6700 XT) MoE Bottleneck Diagnosis
 
 Phase 12 isolates the `dev1` (RX 6700 XT) decode cost on

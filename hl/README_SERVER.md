@@ -21,8 +21,8 @@ stat -c '%n %s' target/hl-runner target/hl-server
 Measured sizes on this tree:
 
 ```text
-target/hl-runner 2480344 B (~2.37 MiB)
-target/hl-server 1030008 B (~0.98 MiB)
+target/hl-runner 2786016 B (~2.66 MiB)
+target/hl-server 919024 B (~0.88 MiB)
 ```
 
 The network gate for `std::http` and `std::socket` is opened either at run
@@ -50,11 +50,16 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32` or `f16`. |
 | `--max-tokens` | `1024` | Fail-closed cap on request `max_tokens` (`1..=4096`). Requests above the cap are rejected with `400`. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
+| `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
+| `--draft` | *(off)* | Draft GGUF path for speculative decoding. When omitted, serving is non-speculative and responses are byte-identical to before. The file must exist at startup. |
+| `--draft-k` | `4` | Speculative draft horizon (`1..=12`). Passed as `--draft-k` to the runner; the existing batched verify loop runs `k + 1` tokens per pass. |
+| `--draft-device` | same as `--device` | Vulkan device id for the draft model (`>= 0`). A different id from `--device` enables the async dual-GPU overlap path; the same id runs single-GPU speculation. |
 
-Unknown flags, missing values, a missing model/runner file, an invalid
-port, an invalid `--ctx` or an invalid `--kv-dtype` exit non-zero before
-the listener opens. If the resident runner cannot load the model, the
-server exits before listening and prints the runner error tail.
+Unknown flags, missing values, a missing model/runner/draft file, an
+invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`
+or `--draft-device` exit non-zero before the listener opens. If the
+resident runner cannot load the model, the server exits before listening
+and prints the runner error tail.
 
 ## Run
 
@@ -73,6 +78,30 @@ M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7
   --max-tokens 1024 \
   --ctx 8192
 ```
+
+Speculative decoding (dual-GPU: `7B` on device 0, `0.5B` draft on
+device 1, `k = 6`):
+
+```bash
+D=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$M" \
+  --runner target/hl-runner \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192 \
+  --device 0 \
+  --draft "$D" \
+  --draft-k 6 \
+  --draft-device 1
+```
+
+Single-GPU speculation uses `--draft-device 0` (same as `--device`).
+When `--draft` is omitted, speculative flags are ignored and the response
+shape/timings are unchanged.
 
 Open the built-in chat UI at **<http://127.0.0.1:18090/>**.
 
@@ -151,7 +180,38 @@ data: [DONE]
 
 The final chunk carries `usage` and `timings` so clients (including the
 built-in UI) can show `TTFT` (`timings.prefill_ms`), `tok/s`
-(`timings.tok_per_s`) and `tokens` (`usage.completion_tokens`).
+(`timings.tok_per_s`) and `tokens` (`usage.completion_tokens`). When
+speculative decoding is active the `timings` object also carries
+`spec_gamma` (draft acceptance ratio) in both the non-streaming response
+and the SSE final chunk; the UI shows it as a `γ <val>` pill.
+
+### Speculative serving (`--draft`)
+
+The server passes `--device`, `--draft`, `--draft-k` and `--draft-device`
+straight to the resident `hl-runner --serve-unix` child, reusing the same
+batched speculative loop as the CLI (verify batch `k + 1`, greedy
+acceptance, draft catch-up, and async dual-GPU overlap when
+`--draft-device != --device`):
+
+- `load_ms: 0` on the 2nd and later requests — model and draft stay resident.
+- KV and draft state are rewritten causally from position 0 on every
+  request (prefill overwrites the prompt span; stale KV beyond the
+  current position is never read), so consecutive requests are
+  deterministic and greedy-byte-identical to the CLI runner.
+- Non-speculative responses (without `--draft`) have no `spec_gamma`
+  key and are byte-identical to the previous server.
+
+Measured on this host (`Qwen2.5-7B-Instruct-Q4_K_M` + `0.5B` draft,
+`kv-dtype f16`, `ctx 8192`, greedy):
+
+| Mode | Request | `tok/s` | `load_ms` | `spec_gamma` | Output |
+|---|---|---:|---:|---:|---|
+| Dual-GPU (`--device 0 --draft-device 1`, `k=6`) | P2 chat (`64` tok) | `134.9` | `7.6` | `0.68` | coherent Rust `fn fibonacci` |
+| Dual-GPU (`k=6`) | P1 chat (`7` tok) | `85.3` | `0` | `0.50` | `The capital of France is Paris.` |
+| Dual-GPU (`k=6`) | Spanish chat (`9` tok) | `139.2` | `0` | `0.75` | `La capital de Francia es París.` (clean UTF-8) |
+| Single-GPU (`--device 0 --draft-device 0`, `k=6`) | P2 completion (`64` tok) | `122.5`–`129.3` | `7.5` / `0` | `0.72` | coherent Rust `fn fibonacci` |
+| Non-speculative (`7B` only) | P2 completion (`64` tok) | `57.1` | `6.6` | — | byte-identical to speculative P2 |
+| Non-speculative (`7B` only) | `tool_calls` (`get_weather`, Madrid) | `56.1` | `0` | — | `finish_reason: tool_calls`, `{"city":"Madrid"}` |
 
 > **Honest `std::http` limitation:** `respond_async` accepts one complete
 > body and writes one complete HTTP response; the module has no
@@ -212,13 +272,30 @@ block. On response:
 Served directly by `hl/server.hl` as one self-contained `text/html` page
 with zero external CDN, zero modules and zero npm:
 
-- dark theme, prompt box (`Ctrl+Enter` sends), `max_tokens` input;
+- ChatGPT-style layout with a **collapsible left sidebar (`260px`)** and
+  a header toggle button (auto-collapsed on narrow viewports);
+- **`+ New chat`** button and a persistent thread list stored in
+  `localStorage` (`helios.chat.threads.v1`): threads survive browser
+  reloads and server restarts, auto-title from the first user message,
+  switch on click, and delete with the per-thread `✕` button;
+- multi-turn conversations send the full thread as `messages` (last `60`
+  turns, within the server's `256`-message cap);
+- dark theme, prompt box (`Enter` sends, `Shift+Enter` newline),
+  `max_tokens` input defaulting to `1024`, and dark custom scrollbars;
+- official Helios wavy-flame gold sun SVG emblem, `fixUtf8` helper for
+  legacy Latin-1 mojibake, and the runner now emits proper UTF-8 for
+  Qwen byte-level BPE (`í`, `ñ`, `¡`, `¿`, emoji) so Spanish output is
+  clean end-to-end;
 - streams the SSE response token-by-token into the transcript;
 - live `TTFT`, `tok/s` and `tokens` badges from the final chunk's
-  `timings`/`usage`;
-- `Copy` button and an `HTML Preview` button that renders a generated
+  `timings`/`usage`, plus a `γ <val>` badge whenever `timings.spec_gamma`
+  is present;
+- `Copy` button, an `HTML Preview` button that renders a generated
   ```` ```html ```` block (or a raw `<!DOCTYPE html>` / `<html>` page) in
-  a sandboxed `<iframe srcdoc>`.
+  a sandboxed `<iframe srcdoc>`, an `Open tab` button, and a `Truncated`
+  badge when `finish_reason` is `length`;
+- zero external CDN, zero modules, zero npm (only the SVG XML namespace
+  URL appears in the markup).
 
 ## Prompt tokenization (runner CLI)
 
@@ -239,6 +316,13 @@ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
   --serve-unix /tmp/hl-runner-test.sock --ctx 8192 \
   --kv-dtype f16 --max-tokens 1024
+
+# Resident Unix-socket mode with speculative draft (dual-GPU)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
+  --serve-unix /tmp/hl-runner-test.sock --ctx 8192 \
+  --kv-dtype f16 --max-tokens 1024 \
+  --device 0 --draft qwen2.5-0.5b-instruct-q8_0.gguf \
+  --draft-k 6 --draft-device 1
 ```
 
 The tokenizer reads `tokenizer.ggml.merges` and the vocabulary from the

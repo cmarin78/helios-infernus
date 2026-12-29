@@ -16,7 +16,11 @@ struct ServerConfig {
     runner_path: Text,
     kv_dtype: Text,
     max_tokens_cap: Integer,
-    ctx: Integer
+    ctx: Integer,
+    device: Integer,
+    draft_path: Text,
+    draft_k: Integer,
+    draft_device: Integer
 }
 
 struct GenOptions {
@@ -44,6 +48,8 @@ struct EngineResult {
     prefill_tok_per_s: Real,
     decode_ms: Real,
     tok_per_s: Real,
+    spec_gamma: Real,
+    spec_active: Boolean,
     finish: Text
 }
 
@@ -138,6 +144,10 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let kv_dtype = "f32";
     let max_tokens_cap = 2048;
     let ctx = 8192;
+    let device = 0;
+    let draft_path = "";
+    let draft_k = 4;
+    let draft_device = -1;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -185,6 +195,31 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { ctx = v; }
                 case Error(e): { return Error("bad --ctx: " + e); }
             }
+        } else if a == "--device" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --device"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { device = v; }
+                case Error(e): { return Error("bad --device: " + e); }
+            }
+        } else if a == "--draft" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --draft"); }
+            draft_path = std::list::get(argv, i);
+        } else if a == "--draft-k" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --draft-k"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { draft_k = v; }
+                case Error(e): { return Error("bad --draft-k: " + e); }
+            }
+        } else if a == "--draft-device" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --draft-device"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { draft_device = v; }
+                case Error(e): { return Error("bad --draft-device: " + e); }
+            }
         } else {
             return Error("unknown argument: " + a);
         }
@@ -201,6 +236,21 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     }
     if ctx < 16 || ctx > 65536 {
         return Error("--ctx must be in 16..=65536");
+    }
+    if device < 0 {
+        return Error("--device must be >= 0");
+    }
+    if draft_k < 1 || draft_k > 12 {
+        return Error("--draft-k must be in 1..=12");
+    }
+    if draft_device < -1 {
+        return Error("--draft-device must be >= 0");
+    }
+    if draft_device < 0 {
+        draft_device = device;
+    }
+    if draft_path != "" && !std::filesystem::exists(draft_path) {
+        return Error("draft model file not found: " + draft_path);
     }
     if model_path == "" {
         return Error("--model must not be empty");
@@ -221,7 +271,11 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         runner_path: runner_path,
         kv_dtype: kv_dtype,
         max_tokens_cap: max_tokens_cap,
-        ctx: ctx
+        ctx: ctx,
+        device: device,
+        draft_path: draft_path,
+        draft_k: draft_k,
+        draft_device: draft_device
     });
 }
 
@@ -580,8 +634,18 @@ fn runner_start(cfg: ServerConfig) -> Result<RunnerSession, Text> with sys, fs, 
         "--kv-dtype",
         cfg.kv_dtype,
         "--max-tokens",
-        std::text::from_int(cfg.max_tokens_cap)
+        std::text::from_int(cfg.max_tokens_cap),
+        "--device",
+        std::text::from_int(cfg.device)
     ];
+    if cfg.draft_path != "" {
+        std::list::push(args, "--draft");
+        std::list::push(args, cfg.draft_path);
+        std::list::push(args, "--draft-k");
+        std::list::push(args, std::text::from_int(cfg.draft_k));
+        std::list::push(args, "--draft-device");
+        std::list::push(args, std::text::from_int(cfg.draft_device));
+    }
     let pid = 0;
     match std::process::spawn_daemon("env", args, log_path, err_path) {
         case Ok(p): { pid = p; }
@@ -740,6 +804,15 @@ fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Res
     }
     let text = json_str(done_line, "text", "");
     let finish = json_str(done_line, "finish", "stop");
+    let spec_gamma = 0.0;
+    let spec_active = false;
+    match std::json::get_number(done_line, "spec_gamma") {
+        case Ok(v): {
+            spec_gamma = v;
+            spec_active = true;
+        }
+        case Error(_): { }
+    }
     return Ok(record EngineResult {
         text: text,
         pieces: pieces,
@@ -750,6 +823,8 @@ fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Res
         prefill_tok_per_s: json_num(done_line, "prefill_tok_per_s", 0.0),
         decode_ms: json_num(done_line, "decode_ms", 0.0),
         tok_per_s: json_num(done_line, "tok_per_s", 0.0),
+        spec_gamma: spec_gamma,
+        spec_active: spec_active,
         finish: finish
     });
 }
@@ -784,6 +859,8 @@ fn empty_engine_result() -> EngineResult {
         prefill_tok_per_s: 0.0,
         decode_ms: 0.0,
         tok_per_s: 0.0,
+        spec_gamma: 0.0,
+        spec_active: false,
         finish: "stop"
     };
 }
@@ -802,12 +879,15 @@ fn usage_json(res: EngineResult) -> Text {
 }
 
 fn timings_json(res: EngineResult) -> Text {
-    return "{\"load_ms\":" + std::text::from_real(res.load_ms)
+    let out = "{\"load_ms\":" + std::text::from_real(res.load_ms)
         + ",\"prefill_ms\":" + std::text::from_real(res.prefill_ms)
         + ",\"prefill_tok_per_s\":" + std::text::from_real(res.prefill_tok_per_s)
         + ",\"decode_ms\":" + std::text::from_real(res.decode_ms)
-        + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s)
-        + "}";
+        + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s);
+    if res.spec_active {
+        out = out + ",\"spec_gamma\":" + std::text::from_real(res.spec_gamma);
+    }
+    return out + "}";
 }
 
 fn extract_tool_call(text: Text, now_ms: Integer, req_id: Text) -> Result<ToolCall, Text> {
@@ -1010,8 +1090,26 @@ fn chat_ui_html() -> Text {
         + "*{scrollbar-width:thin;scrollbar-color:#2a344c transparent}\n"
         + "*::-webkit-scrollbar{width:8px;height:8px}*::-webkit-scrollbar-track{background:transparent}*::-webkit-scrollbar-thumb{background:#2a344c;border-radius:999px}*::-webkit-scrollbar-thumb:hover{background:#3a4766}\n"
         + "html,body{height:100%}\n"
-        + "body{margin:0;background:radial-gradient(1200px 500px at 50% -180px,rgba(255,183,3,.10),transparent 65%),var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;display:flex;flex-direction:column}\n"
+        + "body{margin:0;background:radial-gradient(1200px 500px at 50% -180px,rgba(255,183,3,.10),transparent 65%),var(--bg);color:var(--text);font:15px/1.6 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}\n"
+        + ".app{display:flex;height:100%;width:100%}\n"
+        + ".sidebar{width:260px;flex:0 0 260px;display:flex;flex-direction:column;background:var(--surface);border-right:1px solid var(--border);transition:width .2s,flex-basis .2s;overflow:hidden}\n"
+        + ".app.collapsed .sidebar{width:0;flex-basis:0;border-right:0}\n"
+        + ".side-head{padding:10px;display:flex;gap:8px;border-bottom:1px solid var(--border)}\n"
+        + "button#newchat{flex:1;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 10px;font:inherit;font-size:13px;font-weight:600;cursor:pointer;transition:.15s;white-space:nowrap}\n"
+        + "button#newchat:hover{border-color:rgba(255,183,3,.55);color:var(--gold)}\n"
+        + ".threads{flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:4px}\n"
+        + ".thread{display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:10px;cursor:pointer;color:var(--muted);font-size:13px;border:1px solid transparent}\n"
+        + ".thread:hover{background:var(--surface2);color:var(--text)}\n"
+        + ".thread.active{background:var(--surface2);color:var(--text);border-color:rgba(255,183,3,.35)}\n"
+        + ".thread .t-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n"
+        + ".thread .del{background:transparent;border:0;color:var(--muted);cursor:pointer;font-size:14px;line-height:1;padding:2px 4px;border-radius:6px}\n"
+        + ".thread .del:hover{color:var(--danger);background:rgba(239,68,68,.12)}\n"
+        + ".side-empty{color:var(--muted);font-size:12px;padding:12px 10px}\n"
+        + ".side-foot{padding:10px 14px;border-top:1px solid var(--border);color:var(--muted);font-size:11px}\n"
+        + ".main{flex:1;min-width:0;display:flex;flex-direction:column;height:100%}\n"
         + "header{padding:12px 20px;border-bottom:1px solid var(--border);background:rgba(9,11,16,.88);backdrop-filter:blur(10px);display:flex;gap:12px;align-items:center;flex-wrap:wrap;z-index:10}\n"
+        + "button#sidebarToggle{background:var(--surface);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 9px;font-size:14px;line-height:1;cursor:pointer}\n"
+        + "button#sidebarToggle:hover{border-color:rgba(255,183,3,.45);color:var(--gold)}\n"
         + ".brand{display:flex;align-items:center;gap:10px;text-decoration:none;color:var(--text)}\n"
         + ".brand svg{width:24px;height:24px;flex:0 0 auto;filter:drop-shadow(0 0 8px rgba(255,183,3,.45))}\n"
         + ".brand h1{font-size:16px;margin:0;font-weight:700;letter-spacing:.01em;background:linear-gradient(90deg,#ffd166,var(--gold),var(--amber));-webkit-background-clip:text;background-clip:text;color:transparent}\n"
@@ -1020,6 +1118,7 @@ fn chat_ui_html() -> Text {
         + "#badges span{background:var(--surface);border:1px solid var(--border);color:var(--text);border-radius:999px;padding:3px 10px;font-size:12px;font-variant-numeric:tabular-nums}\n"
         + "#badges #badge-tps{color:var(--cyan);border-color:rgba(0,245,212,.25);background:rgba(0,245,212,.06)}\n"
         + "#badges #badge-ttft{color:var(--gold);border-color:rgba(255,183,3,.25);background:rgba(255,183,3,.06)}\n"
+        + "#badges #badge-gamma{color:#c084fc;border-color:rgba(192,132,252,.3);background:rgba(192,132,252,.08);display:none}\n"
         + "main{flex:1;overflow-y:auto;padding:24px 18px 18px}\n"
         + "#chat{max-width:860px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:20px}\n"
         + ".empty{text-align:center;margin:10vh auto 0;max-width:520px;color:var(--muted)}\n"
@@ -1047,38 +1146,111 @@ fn chat_ui_html() -> Text {
         + "input#maxtok{width:70px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:6px 8px;font-size:12px;font-variant-numeric:tabular-nums}\n"
         + "button#send{background:linear-gradient(135deg,var(--gold),var(--amber));color:#0d0f14;border:0;border-radius:12px;padding:8px 16px;font:inherit;font-weight:700;cursor:pointer;transition:.15s}\n"
         + "button#send:hover{filter:brightness(1.08)}button#send:disabled{opacity:.45;cursor:default}\n"
-        + "button#clear{background:transparent;color:var(--muted);border:1px solid var(--border);border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer}\n"
-        + "button#clear:hover{color:var(--text);border-color:rgba(255,183,3,.4)}\n"
+        + "@media(max-width:760px){.sidebar{position:fixed;left:0;top:0;bottom:0;z-index:30;width:260px;flex-basis:260px;box-shadow:8px 0 30px rgba(0,0,0,.5)}.app.collapsed .sidebar{width:0;transform:translateX(-100%)}.app:not(.collapsed) .main{opacity:.55}}\n"
         + "</style></head><body>\n"
-        + "<header><div class='brand'><svg viewBox='0 0 256 256' fill='none' xmlns='http://www.w3.org/2000/svg'><defs><linearGradient id='hg' x1='0%' y1='0%' x2='100%' y2='100%'><stop offset='0%' stop-color='#F6D379'/><stop offset='45%' stop-color='#D7A14B'/><stop offset='100%' stop-color='#9A6B25'/></linearGradient><linearGradient id='hgl' x1='20%' y1='0%' x2='80%' y2='100%'><stop offset='0%' stop-color='#FBE094'/><stop offset='60%' stop-color='#CFA04E'/><stop offset='100%' stop-color='#8B5E1E'/></linearGradient></defs><g transform='translate(128 128)'><g fill='url(#hgl)' stroke='#5E3E12' stroke-width='0.9'><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(45)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(90)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(135)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(180)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(225)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(270)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(315)'/></g><g fill='url(#hg)' stroke='#5E3E12' stroke-width='0.8'><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(22.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(67.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(112.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(157.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(202.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(247.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(292.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g><circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h1>HELIOS INFERNUS</h1></div><span class='pill'>pure Helios · resident GPU</span><button id='clear'>New chat</button><div id='badges'><span id='badge-ttft'>TTFT —</span><span id='badge-tps'>tok/s —</span><span id='badge-tok'>tokens —</span></div></header>\n"
-        + "<main id='scroller'><div id='chat'><div class='empty' id='empty'><svg viewBox='0 0 256 256' fill='none' xmlns='http://www.w3.org/2000/svg'><g transform='translate(128 128)'><g fill='url(#hgl)' stroke='#5E3E12' stroke-width='0.9'><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(45)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(90)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(135)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(180)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(225)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(270)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(315)'/></g><g fill='url(#hg)' stroke='#5E3E12' stroke-width='0.8'><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(22.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(67.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(112.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(157.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(202.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(247.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(292.5)'/><path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g><circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h2>Ask Helios Infernus</h2><p>Zero C, zero CUDA, zero Python. Local Vulkan inference running in pure Helios.</p></div></div></main>\n"
+        + "<div id='app' class='app'>\n"
+        + "<aside id='sidebar' class='sidebar'>\n"
+        + "<div class='side-head'><button id='newchat'>+ New chat</button></div>\n"
+        + "<div id='threads' class='threads'></div>\n"
+        + "<div class='side-foot'>pure Helios · resident GPU</div>\n"
+        + "</aside>\n"
+        + "<div class='main'>\n"
+        + "<header><button id='sidebarToggle' title='Toggle sidebar' aria-label='Toggle sidebar'>☰</button>"
+        + "<div class='brand'><svg viewBox='0 0 256 256' fill='none' xmlns='http://www.w3.org/2000/svg'><defs><linearGradient id='hg' x1='0%' y1='0%' x2='100%' y2='100%'><stop offset='0%' stop-color='#F6D379'/><stop offset='45%' stop-color='#D7A14B'/><stop offset='100%' stop-color='#9A6B25'/></linearGradient><linearGradient id='hgl' x1='20%' y1='0%' x2='80%' y2='100%'><stop offset='0%' stop-color='#FBE094'/><stop offset='60%' stop-color='#CFA04E'/><stop offset='100%' stop-color='#8B5E1E'/></linearGradient></defs><g transform='translate(128 128)'>"
+        + "<g fill='url(#hgl)' stroke='#5E3E12' stroke-width='0.9'>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(45)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(90)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(135)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(180)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(225)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(270)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(315)'/></g>"
+        + "<g fill='url(#hg)' stroke='#5E3E12' stroke-width='0.8'>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(22.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(67.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(112.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(157.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(202.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(247.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(292.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g>"
+        + "<circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h1>HELIOS INFERNUS</h1></div><span class='pill'>pure Helios · resident GPU</span>"
+        + "<div id='badges'><span id='badge-ttft'>TTFT —</span><span id='badge-tps'>tok/s —</span><span id='badge-tok'>tokens —</span><span id='badge-gamma'>γ —</span></div></header>\n"
+        + "<main id='scroller'><div id='chat'><div class='empty' id='empty'><svg viewBox='0 0 256 256' fill='none' xmlns='http://www.w3.org/2000/svg'><g transform='translate(128 128)'>"
+        + "<g fill='url(#hgl)' stroke='#5E3E12' stroke-width='0.9'>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(45)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(90)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(135)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(180)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(225)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(270)'/>"
+        + "<path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(315)'/></g>"
+        + "<g fill='url(#hg)' stroke='#5E3E12' stroke-width='0.8'>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(22.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(67.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(112.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(157.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(202.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(247.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(292.5)'/>"
+        + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g>"
+        + "<circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h2>Ask Helios Infernus</h2><p>Zero C, zero CUDA, zero Python. Local Vulkan inference running in pure Helios.</p></div></div></main>\n"
         + "<footer><div class='composer'><textarea id='prompt' rows='1' placeholder='Message Helios Infernus… (Enter to send, Shift+Enter for newline)'></textarea>"
         + "<div class='ctl'><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
+        + "</div></div>\n"
         + "<script>\n"
+        + "const LS_KEY='helios.chat.threads.v1';\n"
+        + "const app=document.getElementById('app');\n"
         + "const scroller=document.getElementById('scroller');\n"
         + "const chat=document.getElementById('chat');\n"
         + "const promptEl=document.getElementById('prompt');\n"
         + "const sendBtn=document.getElementById('send');\n"
-        + "const clearBtn=document.getElementById('clear');\n"
+        + "const newBtn=document.getElementById('newchat');\n"
+        + "const toggleBtn=document.getElementById('sidebarToggle');\n"
+        + "const threadsEl=document.getElementById('threads');\n"
         + "const maxtok=document.getElementById('maxtok');\n"
         + "const bTtft=document.getElementById('badge-ttft');\n"
         + "const bTps=document.getElementById('badge-tps');\n"
         + "const bTok=document.getElementById('badge-tok');\n"
+        + "const bGamma=document.getElementById('badge-gamma');\n"
+        + "const emptyHTML=chat.innerHTML;\n"
         + "const sunSvg=\"<svg viewBox='0 0 256 256' fill='none' xmlns='http://www.w3.org/2000/svg'><g transform='translate(128 128)'><g fill='url(#hgl)'><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(45)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(90)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(135)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(180)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(225)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(270)'/><path d='M-8,-50 C-11,-66 -2,-79 -6,-94 C-8,-102 -3,-108 1,-112 C2,-102 8,-96 6,-86 C4,-73 10,-62 8,-50 Z' transform='rotate(315)'/></g><circle r='48' fill='none' stroke='url(#hg)' stroke-width='12'/><circle r='42' fill='#090b10'/></g></svg>\";\n"
+        + "let state={active:null,threads:[]};\n"
+        + "let busy=false;\n"
+        + "function genId(){return Date.now().toString(36)+Math.random().toString(36).slice(2,8);}\n"
+        + "function loadState(){try{const raw=localStorage.getItem(LS_KEY);if(raw){const p=JSON.parse(raw);if(p&&Array.isArray(p.threads)){state.threads=p.threads.filter(t=>t&&typeof t.id==='string'&&Array.isArray(t.messages));state.active=typeof p.active==='string'?p.active:null;}}}catch(e){}if(state.active&&!state.threads.some(t=>t.id===state.active)){state.active=state.threads.length?state.threads[0].id:null;}}\n"
+        + "function saveState(){try{localStorage.setItem(LS_KEY,JSON.stringify(state));}catch(e){}}\n"
+        + "function currentThread(){return state.threads.find(t=>t.id===state.active)||null;}\n"
+        + "function resetBadges(){bTtft.textContent='TTFT —';bTps.textContent='tok/s —';bTok.textContent='tokens —';bGamma.textContent='γ —';bGamma.style.display='none';}\n"
         + "function fixUtf8(s){if(!/[ÃÂâ]/.test(s))return s;try{const bytes=new Uint8Array(s.length);for(let i=0;i<s.length;i++){const c=s.charCodeAt(i);if(c>255)return s;bytes[i]=c;}return new TextDecoder('utf-8',{fatal:true}).decode(bytes);}catch(e){return s;}}\n"
         + "function autoSize(){promptEl.style.height='auto';promptEl.style.height=Math.min(promptEl.scrollHeight,200)+'px';}\n"
-        + "promptEl.addEventListener('input',autoSize);\n"
-        + "clearBtn.onclick=()=>{chat.innerHTML='';bTtft.textContent='TTFT —';bTps.textContent='tok/s —';bTok.textContent='tokens —';promptEl.focus();};\n"
+        + "function titleFrom(txt){const s=txt.replace(/\\s+/g,' ').trim();return s.length>42?s.slice(0,42)+'…':s;}\n"
         + "function addMsg(role,text){const em=document.getElementById('empty');if(em)em.remove();const row=document.createElement('div');row.className='row '+role;if(role==='assistant'){const av=document.createElement('div');av.className='avatar';av.innerHTML=sunSvg;row.appendChild(av);}const msg=document.createElement('div');msg.className='msg';const body=document.createElement('div');body.textContent=text;msg.appendChild(body);row.appendChild(msg);chat.appendChild(row);scroller.scrollTop=scroller.scrollHeight;return {body,msg};}\n"
+        + "function renderSidebar(){threadsEl.innerHTML='';if(state.threads.length===0){const e=document.createElement('div');e.className='side-empty';e.textContent='No chats yet';threadsEl.appendChild(e);return;}state.threads.forEach(t=>{const item=document.createElement('div');item.className='thread'+(t.id===state.active?' active':'');item.onclick=()=>selectThread(t.id);const title=document.createElement('span');title.className='t-title';title.textContent=t.title||'New chat';const del=document.createElement('button');del.className='del';del.title='Delete chat';del.textContent='✕';del.onclick=(e)=>{e.stopPropagation();deleteThread(t.id);};item.appendChild(title);item.appendChild(del);threadsEl.appendChild(item);});}\n"
+        + "function renderThread(){chat.innerHTML='';const t=currentThread();if(!t||!t.messages.length){chat.innerHTML=emptyHTML;return;}t.messages.forEach(m=>{if(m.role!=='user'&&m.role!=='assistant')return;const r=addMsg(m.role,m.content||'');if(m.role==='assistant'&&m.finish==='length'){const tr=document.createElement('span');tr.className='trunc';tr.textContent='Truncated (increase max tokens)';tr.style.marginLeft='8px';r.msg.appendChild(tr);}});}\n"
+        + "function selectThread(id){if(busy)return;state.active=id;saveState();renderSidebar();renderThread();resetBadges();promptEl.focus();}\n"
+        + "function newChat(){if(busy)return;const id=genId();state.threads.unshift({id:id,title:'New chat',messages:[]});state.active=id;saveState();renderSidebar();renderThread();resetBadges();promptEl.focus();}\n"
+        + "function deleteThread(id){if(busy)return;const i=state.threads.findIndex(t=>t.id===id);if(i<0)return;state.threads.splice(i,1);if(state.active===id){state.active=state.threads.length?state.threads[0].id:null;}saveState();renderSidebar();renderThread();resetBadges();}\n"
         + "function extractHtml(s){const i=s.indexOf('```html');if(i>=0){const j=s.indexOf('```',i+7);if(j>i)return s.slice(i+7,j).trim();}const k=s.search(/<!doctype html|<html/i);if(k>=0)return s.slice(k);return '';}\n"
-        + "async function send(){const txt=promptEl.value.trim();if(!txt)return;promptEl.value='';autoSize();sendBtn.disabled=true;addMsg('user',txt);const {body:out,msg}=addMsg('assistant','Thinking…');const t0=performance.now();let first=0;let raw='';let full='';let finish='';const actions=document.createElement('div');actions.className='actions';const copyB=document.createElement('button');copyB.textContent='Copy';const prevB=document.createElement('button');prevB.className='primary';prevB.textContent='Preview HTML';prevB.style.display='none';const tabB=document.createElement('button');tabB.textContent='Open tab';tabB.style.display='none';const truncEl=document.createElement('span');truncEl.className='trunc';truncEl.textContent='Truncated (increase max tokens)';truncEl.style.display='none';actions.appendChild(copyB);actions.appendChild(prevB);actions.appendChild(tabB);actions.appendChild(truncEl);const iframe=document.createElement('iframe');iframe.className='preview';iframe.style.display='none';iframe.setAttribute('sandbox','allow-scripts');msg.appendChild(actions);msg.appendChild(iframe);\n"
+        + "async function send(){const txt=promptEl.value.trim();if(!txt||busy)return;let t=currentThread();if(!t){const id=genId();t={id:id,title:'New chat',messages:[]};state.threads.unshift(t);state.active=id;}promptEl.value='';autoSize();busy=true;sendBtn.disabled=true;resetBadges();if(!t.title||t.title==='New chat')t.title=titleFrom(txt);t.messages.push({role:'user',content:txt});saveState();renderSidebar();renderThread();const {body:out,msg}=addMsg('assistant','Thinking…');const t0=performance.now();let first=0;let raw='';let full='';let finish='';const actions=document.createElement('div');actions.className='actions';const copyB=document.createElement('button');copyB.textContent='Copy';const prevB=document.createElement('button');prevB.className='primary';prevB.textContent='Preview HTML';prevB.style.display='none';const tabB=document.createElement('button');tabB.textContent='Open tab';tabB.style.display='none';const truncEl=document.createElement('span');truncEl.className='trunc';truncEl.textContent='Truncated (increase max tokens)';truncEl.style.display='none';actions.appendChild(copyB);actions.appendChild(prevB);actions.appendChild(tabB);actions.appendChild(truncEl);const iframe=document.createElement('iframe');iframe.className='preview';iframe.style.display='none';iframe.setAttribute('sandbox','allow-scripts');msg.appendChild(actions);msg.appendChild(iframe);\n"
         + "copyB.onclick=()=>{navigator.clipboard.writeText(full).catch(()=>{});copyB.textContent='Copied!';setTimeout(()=>copyB.textContent='Copy',1200);};\n"
         + "prevB.onclick=()=>{if(iframe.style.display==='none'){iframe.style.display='block';iframe.srcdoc=extractHtml(full);prevB.textContent='Hide preview';}else{iframe.style.display='none';prevB.textContent='Preview HTML';}};\n"
         + "tabB.onclick=()=>{const h=extractHtml(full);if(!h)return;const u=URL.createObjectURL(new Blob([h],{type:'text/html'}));window.open(u,'_blank');};\n"
-        + "try{const body=JSON.stringify({messages:[{role:'user',content:txt}],max_tokens:parseInt(maxtok.value,10)||1024,stream:true});const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
-        + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch){if(ch.finish_reason)finish=ch.finish_reason;if(ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;bTtft.textContent='TTFT '+first.toFixed(0)+' ms';}raw+=ch.delta.content;full=fixUtf8(raw);out.textContent=full;scroller.scrollTop=scroller.scrollHeight;}if(ch.delta.tool_calls){raw+=JSON.stringify(ch.delta.tool_calls,null,2);full=raw;out.textContent=full;}}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number')bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';if(typeof obj.timings.tok_per_s==='number')bTps.textContent=obj.timings.tok_per_s.toFixed(1)+' tok/s';}if(obj.usage){bTok.textContent=String(obj.usage.completion_tokens)+' tokens';}}}\n"
-        + "if(extractHtml(full)){prevB.style.display='inline-block';tabB.style.display='inline-block';}if(finish==='length')truncEl.style.display='inline-block';}catch(err){out.textContent=(out.textContent&&out.textContent!=='Thinking…'?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{sendBtn.disabled=false;promptEl.focus();}}\n"
-        + "sendBtn.onclick=send;promptEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});\n"
+        + "const history=t.messages.filter(m=>(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.length>0).slice(-60).map(m=>({role:m.role,content:m.content}));\n"
+        + "try{const body=JSON.stringify({messages:history,max_tokens:parseInt(maxtok.value,10)||1024,stream:true});const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
+        + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch){if(ch.finish_reason)finish=ch.finish_reason;if(ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;bTtft.textContent='TTFT '+first.toFixed(0)+' ms';}raw+=ch.delta.content;full=fixUtf8(raw);out.textContent=full;scroller.scrollTop=scroller.scrollHeight;}if(ch.delta.tool_calls){raw+=JSON.stringify(ch.delta.tool_calls,null,2);full=raw;out.textContent=full;}}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number')bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';if(typeof obj.timings.tok_per_s==='number')bTps.textContent=obj.timings.tok_per_s.toFixed(1)+' tok/s';if(typeof obj.timings.spec_gamma==='number'){bGamma.textContent='γ '+obj.timings.spec_gamma.toFixed(3);bGamma.style.display='inline-block';}}if(obj.usage){bTok.textContent=String(obj.usage.completion_tokens)+' tokens';}}}\n"
+        + "if(extractHtml(full)){prevB.style.display='inline-block';tabB.style.display='inline-block';}if(finish==='length')truncEl.style.display='inline-block';if(full){t.messages.push({role:'assistant',content:full,finish:finish});saveState();renderSidebar();}}catch(err){out.textContent=(out.textContent&&out.textContent!=='Thinking…'?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{busy=false;sendBtn.disabled=false;promptEl.focus();}}\n"
+        + "newBtn.onclick=newChat;\n"
+        + "toggleBtn.onclick=()=>app.classList.toggle('collapsed');\n"
+        + "sendBtn.onclick=send;\n"
+        + "promptEl.addEventListener('input',autoSize);\n"
+        + "promptEl.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send();}});\n"
+        + "loadState();\n"
+        + "if(window.innerWidth<760)app.classList.add('collapsed');\n"
+        + "renderSidebar();\n"
+        + "renderThread();\n"
         + "</script></body></html>";
 }
 
@@ -1138,6 +1310,12 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     print("hl-server kv-dtype: " + cfg.kv_dtype);
     print("hl-server ctx: " + std::text::from_int(cfg.ctx));
     print("hl-server max-tokens cap: " + std::text::from_int(cfg.max_tokens_cap));
+    print("hl-server device: " + std::text::from_int(cfg.device));
+    if cfg.draft_path != "" {
+        print("hl-server draft: " + cfg.draft_path);
+        print("hl-server draft-k: " + std::text::from_int(cfg.draft_k));
+        print("hl-server draft-device: " + std::text::from_int(cfg.draft_device));
+    }
     let running = true;
     let step_error = "";
     while running {

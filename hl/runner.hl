@@ -2030,7 +2030,10 @@ fn prewarm_prefill(st: State, b: Batch, batch_size: Integer) -> Result<Boolean, 
     return Ok(true);
 }
 
-fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer) -> Result<List<Integer>, Text> with sys, fs {
+// Upload the batch inputs and return the pre-recorded verify command; the
+// caller decides whether to wait synchronously or overlap it with another
+// device via cmd_submit.
+fn batch_verify_prepare(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer) -> Result<Integer, Text> with sys, fs {
     let batch = std::list::len(tokens);
     if batch < 1 || batch > b.bmax {
         return Error("batch: token count outside prepared range");
@@ -2057,7 +2060,10 @@ fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integ
     push::u32_le(b.bparams_host, 0, start_pos)?;
     push::u32_le(b.bparams_host, 4, start_pos)?;
     std::gpu::buffer_write_bytes(b.bparams_buf, 0, b.bparams_host, 0, 8)?;
-    std::gpu::cmd_submit_wait(cmd)?;
+    return Ok(cmd);
+}
+
+fn batch_verify_finish(b: Batch, batch: Integer) -> Result<List<Integer>, Text> with sys, fs {
     std::gpu::buffer_download_bytes_into(b.idx_batch, 0, b.idx_host, 0, batch * 4)?;
     let out: List<Integer> = [];
     let i = 0;
@@ -2066,6 +2072,13 @@ fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integ
         i = i + 1;
     }
     return Ok(out);
+}
+
+fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer) -> Result<List<Integer>, Text> with sys, fs {
+    let batch = std::list::len(tokens);
+    let cmd = batch_verify_prepare(st, b, tokens, start_pos)?;
+    std::gpu::cmd_submit_wait(cmd)?;
+    return batch_verify_finish(b, batch);
 }
 
 fn run_batch_prefill(st: State, b: Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
@@ -2459,6 +2472,7 @@ fn run() -> Result<Text, Text> with sys, fs {
     let draft_s = 0.0;
     let catchup_s = 0.0;
     let verify_s = 0.0;
+    let overlap_s = 0.0;
 
     if !has_draft {
         let pos = prompt_len;
@@ -2494,6 +2508,12 @@ fn run() -> Result<Text, Text> with sys, fs {
         let running = true;
         let main_fed_now = main_fed;
         let draft_next_now = draft_next;
+        let dual_overlap = draft_device != device;
+        // Draft KV holds `all_tokens` (the committed prefix) plus the fed
+        // speculative stream `spec_fed`, whose positions start at
+        // len(all_tokens). `draft_next_now` is the draft model's greedy
+        // prediction after the last fed position.
+        let spec_fed: List<Integer> = [];
         while std::list::len(generated) < max_tokens && running {
             let old_len = std::list::len(all_tokens);
             let remaining = max_tokens - std::list::len(generated);
@@ -2506,17 +2526,23 @@ fn run() -> Result<Text, Text> with sys, fs {
             }
             let lag = std::list::len(all_tokens) - main_fed_now;
 
-            // 1. Draft burst: greedy proposal forwards.
+            // 1. Draft burst: greedy proposal forwards. Tokens already fed by
+            // a prior overlapped lookahead are reused; only the missing
+            // proposals are generated here.
             let t_d0 = std::sysmon::uptime();
+            while k_eff > 0 && std::list::len(spec_fed) < k_eff - 1 {
+                let pos_d = old_len + std::list::len(spec_fed);
+                let next_d = run_token(draft_state, draft_cmd, draft_next_now, pos_d, true, false)?;
+                std::list::push(spec_fed, draft_next_now);
+                draft_next_now = next_d;
+            }
             let drafts: List<Integer> = [];
             let di2 = 0;
             while di2 < k_eff {
-                let proposed = draft_next_now;
-                std::list::push(drafts, proposed);
-                if di2 + 1 < k_eff {
-                    let pos_d = old_len + di2;
-                    let next_d = run_token(draft_state, draft_cmd, proposed, pos_d, true, false)?;
-                    draft_next_now = next_d;
+                if di2 < std::list::len(spec_fed) {
+                    std::list::push(drafts, spec_fed[di2]);
+                } else {
+                    std::list::push(drafts, draft_next_now);
                 }
                 di2 = di2 + 1;
             }
@@ -2537,11 +2563,47 @@ fn run() -> Result<Text, Text> with sys, fs {
             let t_v0 = std::sysmon::uptime();
             let preds: List<Integer> = [];
             if input_count > 0 {
-                let got = run_batch_verify(st, batch, verify_inputs, main_fed_now)?;
-                let gi = 0;
-                while gi < std::list::len(got) {
-                    std::list::push(preds, got[gi]);
-                    gi = gi + 1;
+                if dual_overlap {
+                    // Submit the main verify without blocking, then use the
+                    // in-flight window to extend the draft speculative stream
+                    // on the other GPU (no threads: the host simply polls the
+                    // main fence between draft forwards).
+                    let cmd = batch_verify_prepare(st, batch, verify_inputs, main_fed_now)?;
+                    let fence = std::gpu::cmd_submit(cmd)?;
+                    let signaled = std::gpu::cmd_poll(fence)?;
+                    let la_done = signaled;
+                    let la_ok = true;
+                    let t_la0 = std::sysmon::uptime();
+                    while !la_done && la_ok {
+                        let pos_la = old_len + std::list::len(spec_fed);
+                        if pos_la > prompt_len + max_tokens - 1 || pos_la >= capacity {
+                            la_ok = false;
+                        } else {
+                            let next_la = run_token(draft_state, draft_cmd, draft_next_now, pos_la, true, false)?;
+                            std::list::push(spec_fed, draft_next_now);
+                            draft_next_now = next_la;
+                            let again = std::gpu::cmd_poll(fence)?;
+                            if again {
+                                la_done = true;
+                            }
+                        }
+                    }
+                    let t_la1 = std::sysmon::uptime();
+                    overlap_s = overlap_s + (t_la1 - t_la0) / 1.0second;
+                    let _waited = std::gpu::cmd_wait(fence)?;
+                    let got = batch_verify_finish(batch, input_count)?;
+                    let gi = 0;
+                    while gi < std::list::len(got) {
+                        std::list::push(preds, got[gi]);
+                        gi = gi + 1;
+                    }
+                } else {
+                    let got = run_batch_verify(st, batch, verify_inputs, main_fed_now)?;
+                    let gi = 0;
+                    while gi < std::list::len(got) {
+                        std::list::push(preds, got[gi]);
+                        gi = gi + 1;
+                    }
                 }
             }
             let t_v1 = std::sysmon::uptime();
@@ -2617,26 +2679,40 @@ fn run() -> Result<Text, Text> with sys, fs {
             if stopped {
                 running = false;
             } else if max_tokens - std::list::len(generated) > 1 {
-                // Only catch the draft up when another draft burst follows;
+                // Only reconcile the draft when another draft burst follows;
                 // with one token left the draft is not consulted.
-                // Draft catch-up: replay accepted lag and the correction token.
+                // Draft catch-up: make sure the draft KV cache holds every
+                // accepted token, then either reuse the overlapped lookahead
+                // tail (when it already fed the correction token at the exact
+                // committed position) or rewrite from that position with
+                // `next_token` (stale KV beyond the current position is never
+                // read: attention is causal, so overwriting in order is a
+                // clean rollback).
                 let t_c0 = std::sysmon::uptime();
-                let catch_index = accepted;
-                if k_eff - 1 < catch_index {
-                    catch_index = k_eff - 1;
+                let fed_now = std::list::len(spec_fed);
+                if fed_now < accepted {
+                    let aj = fed_now;
+                    while aj < accepted {
+                        let tok = drafts[aj];
+                        let pos_c = old_len + aj;
+                        let _ignored = run_token(draft_state, draft_cmd, tok, pos_c, false, false)?;
+                        aj = aj + 1;
+                    }
                 }
-                if catch_index < 0 {
-                    catch_index = 0;
+                let keep_tail = std::list::len(spec_fed) > accepted && spec_fed[accepted] == next_token;
+                if keep_tail {
+                    let fresh: List<Integer> = [];
+                    let si = accepted + 1;
+                    while si < std::list::len(spec_fed) {
+                        std::list::push(fresh, spec_fed[si]);
+                        si = si + 1;
+                    }
+                    spec_fed = fresh;
+                } else {
+                    let next_d = run_token(draft_state, draft_cmd, next_token, old_len + accepted, true, false)?;
+                    draft_next_now = next_d;
+                    spec_fed = [];
                 }
-                let aj = catch_index;
-                while aj < accepted {
-                    let tok = drafts[aj];
-                    let pos_c = old_len + aj;
-                    let _ignored = run_token(draft_state, draft_cmd, tok, pos_c, false, false)?;
-                    aj = aj + 1;
-                }
-                let next_d = run_token(draft_state, draft_cmd, next_token, old_len + accepted, true, false)?;
-                draft_next_now = next_d;
                 let t_c1 = std::sysmon::uptime();
                 catchup_s = catchup_s + (t_c1 - t_c0) / 1.0second;
             }
@@ -2677,6 +2753,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         let draft_ms = std::math::round(draft_s * 1000000.0) / 1000.0;
         let catchup_ms = std::math::round(catchup_s * 1000000.0) / 1000.0;
         let verify_ms = std::math::round(verify_s * 1000000.0) / 1000.0;
+        let overlap_ms = std::math::round(overlap_s * 1000000.0) / 1000.0;
         print(std::text::concat("spec_draft_path: ", draft_path));
         print(std::text::concat("spec_draft_k: ", std::text::from_int(draft_k)));
         print(std::text::concat("spec_draft_device: ", std::text::from_int(draft_device)));
@@ -2687,6 +2764,7 @@ fn run() -> Result<Text, Text> with sys, fs {
         print(std::text::concat("spec_draft_ms: ", std::text::from_real(draft_ms)));
         print(std::text::concat("spec_catchup_ms: ", std::text::from_real(catchup_ms)));
         print(std::text::concat("spec_verify_ms: ", std::text::from_real(verify_ms)));
+        print(std::text::concat("spec_overlap_ms: ", std::text::from_real(overlap_ms)));
     }
 
     if main_bmax > 0 {

@@ -1,0 +1,125 @@
+// Per-head Q/K RMSNorm (Qwen3) + NeoX RoPE + KV cache / staging store for one
+// token.
+//
+// Bindings:
+//   0 q            (f32[n_head * head_dim], normalized + rotated in place)
+//   1 k            (f32[n_head_kv * head_dim], normalized + rotated in place)
+//   2 v            (f32[n_head_kv * head_dim])
+//   3 q_norm       (f32[head_dim])
+//   4 k_norm       (f32[head_dim])
+//   5 cos          (f32[head_dim / 2])
+//   6 sin          (f32[head_dim / 2])
+//   7 key_cache    (u32 words, f32 bit patterns or packed f16 pairs)
+//   8 value_cache  (u32 words, f32 bit patterns or packed f16 pairs)
+//   9 kv_staging   (f32[layers * 2 * kv_dim])
+//  10 token params (u32[4]: [0] = current KV page id)
+//
+// Push constants: n_head, n_head_kv, head_dim, layer, capacity, kv_dim, eps, pad.
+// Specialization constant 0: KV_F16 (0 = f32 layout, 1 = pair-major f16 layout).
+//
+// One workgroup of 128 invocations per Q head (`0..n_head-1`) and per KV head
+// (`n_head..n_head+n_head_kv-1`). Q workgroups normalize and rotate Q; KV
+// workgroups normalize and rotate K and mirror V into the KV cache and staging.
+// head_dim must be <= 128 and even.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint KV_F16 = 0u;
+
+layout(std430, binding = 0) buffer Q { float q[]; };
+layout(std430, binding = 1) buffer K { float k[]; };
+layout(std430, binding = 2) readonly buffer V { float v[]; };
+layout(std430, binding = 3) readonly buffer QNormGamma { float gq[]; };
+layout(std430, binding = 4) readonly buffer KNormGamma { float gk[]; };
+layout(std430, binding = 5) readonly buffer Cos { float cosv[]; };
+layout(std430, binding = 6) readonly buffer Sin { float sinv[]; };
+layout(std430, binding = 7) writeonly buffer KeyCache { uint keys[]; };
+layout(std430, binding = 8) writeonly buffer ValueCache { uint values[]; };
+layout(std430, binding = 9) writeonly buffer KvStaging { float staging[]; };
+layout(std430, binding = 10) readonly buffer TokenParams { uint params[]; };
+
+layout(push_constant) uniform Params {
+    uint n_head;
+    uint n_head_kv;
+    uint head_dim;
+    uint layer;
+    uint capacity;
+    uint kv_dim;
+    float eps;
+    uint pad;
+} p;
+
+shared float partial[128];
+shared float normed[128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    bool is_q = gid < p.n_head;
+    if (!is_q && gid >= p.n_head + p.n_head_kv) {
+        return;
+    }
+    uint head = is_q ? gid : gid - p.n_head;
+    uint head_base = head * p.head_dim;
+    uint hd = p.head_dim;
+
+    float sum = 0.0;
+    if (lid < hd) {
+        float val = is_q ? q[head_base + lid] : k[head_base + lid];
+        sum = val * val;
+    }
+    partial[lid] = sum;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(partial[0] / float(hd) + p.eps);
+    if (lid < hd) {
+        float val = is_q ? q[head_base + lid] : k[head_base + lid];
+        float gamma = is_q ? gq[lid] : gk[lid];
+        normed[lid] = val * inv * gamma;
+    }
+    barrier();
+
+    uint half_dim = hd >> 1u;
+    if (lid < half_dim) {
+        float a = normed[lid];
+        float b = normed[lid + half_dim];
+        float c = cosv[lid];
+        float s = sinv[lid];
+        float oa = a * c - b * s;
+        float ob = b * c + a * s;
+        uint ia = head_base + lid;
+        uint ib = ia + half_dim;
+        if (is_q) {
+            q[ia] = oa;
+            q[ib] = ob;
+        } else {
+            k[ia] = oa;
+            k[ib] = ob;
+            float v1 = v[ia];
+            float v2 = v[ib];
+            uint page = params[0];
+            if (KV_F16 != 0u) {
+                uint pidx = head * half_dim + lid;
+                uint base16 = (p.layer * p.capacity + page) * (p.kv_dim >> 1u);
+                keys[base16 + pidx] = packHalf2x16(vec2(oa, ob));
+                values[base16 + pidx] = packHalf2x16(vec2(v1, v2));
+            } else {
+                uint base = (p.layer * p.capacity + page) * p.kv_dim + head_base;
+                keys[base + lid] = floatBitsToUint(oa);
+                keys[base + lid + half_dim] = floatBitsToUint(ob);
+                values[base + lid] = floatBitsToUint(v1);
+                values[base + lid + half_dim] = floatBitsToUint(v2);
+            }
+            uint st = p.layer * 2u * p.kv_dim + head_base;
+            staging[st + lid] = oa;
+            staging[st + lid + half_dim] = ob;
+            staging[st + p.kv_dim + lid] = v1;
+            staging[st + p.kv_dim + lid + half_dim] = v2;
+        }
+    }
+}

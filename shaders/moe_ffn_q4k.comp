@@ -1,0 +1,198 @@
+// MoE active-expert Q4_K kernels (specialization constant DOWN):
+//   DOWN = 0: gate/up + SwiGLU for the top_k selected experts:
+//     hidden[k * expert_ff + r] = silu(dot(W_gate[e_k, r], xnorm))
+//                               * dot(W_up[e_k, r], xnorm)
+//   DOWN = 1: weighted down projection + residual:
+//     y[r] = residual[r] + sum_k route_w[k] * dot(W_down[e_k, r], hidden[k])
+//
+// Weight layout: the compact two-plane Q4_K device layout (128-byte qs +
+// 16-byte meta per 256-weight block, 144 bytes/block) uploaded with
+// `rows = n_experts * rows_per_expert`, so expert e's rows start at
+// `e * rows_per_expert` inside both planes.
+//
+// Bindings:
+//   0 weights A (gate or down words), 1 weights B (up or dummy),
+//   2 X (f32[cols] viewed as vec4, xnorm or hidden),
+//   3 route idx (u32[top_k]), 4 out (hidden or y),
+//   5 meta A (uvec4), 6 meta B (uvec4, up or dummy),
+//   7 route weights (f32[top_k]), 8 residual (f32[rows_per_expert]).
+//
+// Push constants: rows_per_expert, cols, top_k, total_rows.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint DOWN = 0u;
+
+layout(std430, binding = 0) readonly buffer WeightsA { uint words_a[]; };
+layout(std430, binding = 1) readonly buffer WeightsB { uint words_b[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) readonly buffer RouteIdx { uint idx[]; };
+layout(std430, binding = 4) writeonly buffer Out { float outv[]; };
+layout(std430, binding = 5) readonly buffer MetaA { uvec4 meta_a4[]; };
+layout(std430, binding = 6) readonly buffer MetaB { uvec4 meta_b4[]; };
+layout(std430, binding = 7) readonly buffer RouteW { float wts[]; };
+layout(std430, binding = 8) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows_per_expert;
+    uint cols;
+    uint top_k;
+    uint total_rows;
+} p;
+
+shared float partial[256];
+
+void q4_k_group_scales(
+    uint g,
+    uint m1,
+    uint m2,
+    uint m3,
+    out uint s0,
+    out uint s1,
+    out uint mn0,
+    out uint mn1
+) {
+    uint byte_off = g * 3u;
+    uint word_index = byte_off >> 2u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint rel = word_index == 0u ? m1 : (word_index == 1u ? m2 : m3);
+    uint next = word_index == 0u ? m2 : m3;
+    uint hi = shift == 0u ? 0u : (next << (32u - shift));
+    uint bits = ((rel >> shift) | hi) & 0xffffffu;
+    s0 = bits & 63u;
+    s1 = (bits >> 6u) & 63u;
+    mn0 = (bits >> 12u) & 63u;
+    mn1 = (bits >> 18u) & 63u;
+}
+
+void scales_to_weights(
+    uint qw,
+    uvec4 m,
+    uint g,
+    out vec4 wlo,
+    out vec4 whi
+) {
+    float d = unpackHalf2x16(m.x).x;
+    float dmin = unpackHalf2x16(m.x).y;
+    uint s0;
+    uint s1;
+    uint mn0;
+    uint mn1;
+    q4_k_group_scales(g, m.y, m.z, m.w, s0, s1, mn0, mn1);
+    float d1 = d * float(s0);
+    float d2 = d * float(s1);
+    float m1f = dmin * float(mn0);
+    float m2f = dmin * float(mn1);
+    vec4 qlo = vec4(
+        float(qw & 15u),
+        float((qw >> 8u) & 15u),
+        float((qw >> 16u) & 15u),
+        float((qw >> 24u) & 15u)
+    );
+    vec4 qhi = vec4(
+        float((qw >> 4u) & 15u),
+        float((qw >> 12u) & 15u),
+        float((qw >> 20u) & 15u),
+        float(qw >> 28u)
+    );
+    wlo = qlo * d1 - vec4(m1f);
+    whi = qhi * d2 - vec4(m2f);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint g = lane >> 3u;
+    uint w = lane & 7u;
+    uint blocks = p.cols >> 8u;
+    uint meta_base = p.total_rows * blocks * 8u;
+
+    if (DOWN == 0u) {
+        uint task = gl_WorkGroupID.x * 4u + warp;
+        bool keep = task < p.top_k * p.rows_per_expert;
+        uint k = 0u;
+        uint r = 0u;
+        uint row = 0u;
+        if (keep) {
+            k = task / p.rows_per_expert;
+            r = task - k * p.rows_per_expert;
+            uint expert = idx[k];
+            row = expert * p.rows_per_expert + r;
+        }
+        uint row_block = row * blocks;
+        uint row_qs = row_block * 32u;
+        uint row_meta = meta_base + row_block;
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        if (keep) {
+            for (uint b = 0u; b < blocks; ++b) {
+                uint xbase4 = b * 64u + g * 16u + w;
+                vec4 x0 = x4[xbase4];
+                vec4 x1 = x4[xbase4 + 8u];
+                uint qs = row_qs + b * 32u;
+                uint meta = row_meta + b;
+                vec4 wlo;
+                vec4 whi;
+                scales_to_weights(words_a[qs + lane], meta_a4[meta], g, wlo, whi);
+                acc_g += dot(wlo, x0) + dot(whi, x1);
+                scales_to_weights(words_b[qs + lane], meta_b4[meta], g, wlo, whi);
+                acc_u += dot(wlo, x0) + dot(whi, x1);
+            }
+        }
+        partial[lid * 2u] = acc_g;
+        partial[lid * 2u + 1u] = acc_u;
+        barrier();
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            if (lane < off) {
+                partial[lid * 2u] += partial[(lid + off) * 2u];
+                partial[lid * 2u + 1u] += partial[(lid + off) * 2u + 1u];
+            }
+            barrier();
+        }
+        if (lane == 0u && keep) {
+            float gv = partial[lid * 2u];
+            float uv = partial[lid * 2u + 1u];
+            float silu = gv / (1.0 + exp(-gv));
+            outv[k * p.rows_per_expert + r] = silu * uv;
+        }
+    } else {
+        uint r = gl_WorkGroupID.x * 4u + warp;
+        bool keep = r < p.rows_per_expert;
+        uint h_cols4 = p.cols >> 2u;
+        float total = 0.0;
+        if (keep) {
+            for (uint k = 0u; k < p.top_k; ++k) {
+                uint expert = idx[k];
+                uint row_full = expert * p.rows_per_expert + r;
+                uint row_block = row_full * blocks;
+                uint row_qs = row_block * 32u;
+                uint row_meta = meta_base + row_block;
+                float acc = 0.0;
+                for (uint b = 0u; b < blocks; ++b) {
+                    uint xbase4 = k * h_cols4 + b * 64u + g * 16u + w;
+                    vec4 x0 = x4[xbase4];
+                    vec4 x1 = x4[xbase4 + 8u];
+                    uint qs = row_qs + b * 32u;
+                    uint meta = row_meta + b;
+                    vec4 wlo;
+                    vec4 whi;
+                    scales_to_weights(words_a[qs + lane], meta_a4[meta], g, wlo, whi);
+                    acc += dot(wlo, x0) + dot(whi, x1);
+                }
+                total += acc * wts[k];
+            }
+        }
+        partial[lid] = total;
+        barrier();
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            if (lane < off) {
+                partial[lid] += partial[lid + off];
+            }
+            barrier();
+        }
+        if (lane == 0u && keep) {
+            outv[r] = partial[lid] + residual[r];
+        }
+    }
+}

@@ -1,0 +1,171 @@
+// MoE active-expert weighted down projection + residual for one token (Q6_K
+// expert matrix):
+//   y[r] = residual[r] + sum_k route_w[k] * dot(W_down[e_k, r], hidden[k])
+//
+// Weight layout: word-aligned 212 bytes / 53 u32 words per 256-element Q6_K
+// super-block, uploaded with `rows = n_experts * rows_per_expert`, so expert
+// e's rows start at `e * rows_per_expert`.
+//
+// Thread mapping mirrors q6_k_matvec: one 256-invocation workgroup computes 4
+// rows with two warps per row. Each row loops over the top_k active experts,
+// reading only those expert rows.
+//
+// Bindings:
+//   0 weights (u32 words), 1 hidden (f32[top_k * cols] viewed as vec4),
+//   2 route idx (u32[top_k]), 3 route weights (f32[top_k]),
+//   4 y (f32[rows_per_expert]), 5 residual (f32[rows_per_expert]).
+//
+// Push constants: rows_per_expert, cols, top_k, flags (bit 1 = add residual).
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer Hidden { vec4 x4[]; };
+layout(std430, binding = 2) readonly buffer RouteIdx { uint idx[]; };
+layout(std430, binding = 3) readonly buffer RouteW { float wts[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+layout(std430, binding = 5) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows_per_expert;
+    uint cols;
+    uint top_k;
+    uint flags;
+} p;
+
+shared float partial[256];
+shared float combine[8];
+
+float signed_byte(uint b) {
+    return float(int(b) - int((b & 128u) << 1u));
+}
+
+float q6_val(uint ql_bits, uint qh_bits) {
+    return float(int(ql_bits | qh_bits)) - 32.0;
+}
+
+vec4 decode_q1(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val(ql & 15u, (qh & 3u) << 4u);
+    r.y = q6_val((ql >> 8u) & 15u, ((qh >> 8u) & 3u) << 4u);
+    r.z = q6_val((ql >> 16u) & 15u, ((qh >> 16u) & 3u) << 4u);
+    r.w = q6_val((ql >> 24u) & 15u, ((qh >> 24u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q2(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val(ql & 15u, ((qh >> 2u) & 3u) << 4u);
+    r.y = q6_val((ql >> 8u) & 15u, ((qh >> 10u) & 3u) << 4u);
+    r.z = q6_val((ql >> 16u) & 15u, ((qh >> 18u) & 3u) << 4u);
+    r.w = q6_val((ql >> 24u) & 15u, ((qh >> 26u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q3(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val((ql >> 4u) & 15u, ((qh >> 4u) & 3u) << 4u);
+    r.y = q6_val((ql >> 12u) & 15u, ((qh >> 12u) & 3u) << 4u);
+    r.z = q6_val((ql >> 20u) & 15u, ((qh >> 20u) & 3u) << 4u);
+    r.w = q6_val((ql >> 28u) & 15u, ((qh >> 28u) & 3u) << 4u);
+    return r;
+}
+
+vec4 decode_q4(uint ql, uint qh) {
+    vec4 r;
+    r.x = q6_val((ql >> 4u) & 15u, ((qh >> 6u) & 3u) << 4u);
+    r.y = q6_val((ql >> 12u) & 15u, ((qh >> 14u) & 3u) << 4u);
+    r.z = q6_val((ql >> 20u) & 15u, ((qh >> 22u) & 3u) << 4u);
+    r.w = q6_val((ql >> 28u) & 15u, ((qh >> 30u) & 3u) << 4u);
+    return r;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint row_pair = warp >> 1u;
+    uint warp_part = warp & 1u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4u + row_pair;
+    uint lane = lid & 31u;
+    float total = 0.0;
+    if (row < p.rows_per_expert) {
+        uint blocks = p.cols >> 8u;
+        uint h_cols4 = p.cols >> 2u;
+        uint sub = lane >> 4u;
+        uint task = lane & 15u;
+        uint hf = task >> 3u;
+        uint w = task & 7u;
+        uint iterations = (blocks + 1u) >> 1u;
+        uint split = (iterations + 1u) >> 1u;
+        uint start = warp_part == 0u ? 0u : split;
+        uint end = warp_part == 0u ? split : iterations;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint expert = idx[k];
+            uint row_full = expert * p.rows_per_expert + row;
+            uint row_base = row_full * blocks * 53u;
+            float acc = 0.0;
+            for (uint it = start; it < end; ++it) {
+                uint b = (it << 1u) + sub;
+                if (b < blocks) {
+                    uint base = row_base + b * 53u;
+                    float d = unpackHalf2x16(words[base + 52u]).x;
+                    uint ql0w = words[base + hf * 16u + w];
+                    uint ql1w = words[base + hf * 16u + 8u + w];
+                    uint qhw = words[base + 32u + hf * 8u + w];
+                    uint sh = (w >> 2u) * 8u;
+                    uint sw_lo = words[base + 48u + hf * 2u];
+                    uint sw_hi = words[base + 48u + hf * 2u + 1u];
+                    float ds1 = d * signed_byte((sw_lo >> sh) & 0xffu);
+                    float ds2 = d * signed_byte((sw_lo >> (sh + 16u)) & 0xffu);
+                    float ds3 = d * signed_byte((sw_hi >> sh) & 0xffu);
+                    float ds4 = d * signed_byte((sw_hi >> (sh + 16u)) & 0xffu);
+                    vec4 w1 = decode_q1(ql0w, qhw) * ds1;
+                    vec4 w2 = decode_q2(ql1w, qhw) * ds2;
+                    vec4 w3 = decode_q3(ql0w, qhw) * ds3;
+                    vec4 w4 = decode_q4(ql1w, qhw) * ds4;
+                    uint xbase4 = k * h_cols4 + b * 64u + hf * 32u + w;
+                    vec4 x1 = x4[xbase4];
+                    vec4 x2 = x4[xbase4 + 8u];
+                    vec4 x3 = x4[xbase4 + 16u];
+                    vec4 x4v = x4[xbase4 + 24u];
+                    acc += dot(w1, x1) + dot(w2, x2) + dot(w3, x3) + dot(w4, x4v);
+                }
+            }
+            total += acc * wts[k];
+        }
+    }
+    partial[lid] = total;
+    barrier();
+    if (lane < 16u) {
+        partial[lid] += partial[lid + 16u];
+    }
+    barrier();
+    if (lane < 8u) {
+        partial[lid] += partial[lid + 8u];
+    }
+    barrier();
+    if (lane < 4u) {
+        partial[lid] += partial[lid + 4u];
+    }
+    barrier();
+    if (lane < 2u) {
+        partial[lid] += partial[lid + 2u];
+    }
+    barrier();
+    if (lane < 1u) {
+        partial[lid] += partial[lid + 1u];
+    }
+    barrier();
+    if (lane == 0u) {
+        combine[warp] = partial[lid];
+    }
+    barrier();
+    if (lane == 0u && warp_part == 0u && row < p.rows_per_expert) {
+        float out_acc = combine[warp] + combine[warp + 1u];
+        if ((p.flags & 2u) != 0u) {
+            out_acc += residual[row];
+        }
+        y[row] = out_acc;
+    }
+}

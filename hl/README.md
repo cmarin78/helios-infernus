@@ -1,3 +1,170 @@
+# Pure Helios (`.hl`) Phase 7 — Async Multi-GPU Overlap & Online-Softmax Attention
+
+Pure Helios Qwen2.5 inference runner with **single-pass online-softmax
+(Flash-Decode) attention** and **asynchronous multi-GPU speculative overlap**
+on Helios `v4.15.0` (`e66c49b5`, RTX 4060 Ti + RX 6700 XT).
+
+## Outcome
+
+- **Track B — online-softmax attention (`shaders/softmax_attn_static.{comp,spv}`):**
+  Replaced the 4-pass global-memory `scores[]` algorithm and the serial
+  `for (t = 0..pos)` V loop with a single-pass online-softmax kernel. A
+  `128`-thread workgroup runs `128`-position score tiles (one dot product per
+  lane) and then `16 t-lanes × 8 d-lanes` maintain running `(m_i, l_i, acc[])`
+  over their strided tile positions, using shared-memory tree reductions for
+  the global `max`, denominator, and partial outputs. Bindings `0..6` and the
+  `32`-byte push-constant layout are unchanged (`binding 4` is kept alive for
+  pipeline-layout compatibility and is not used as scratch).
+- **Track A — async multi-GPU overlap (`hl/runner.hl`):** When
+  `draft_device != device`, the main batched verify is submitted with
+  `std::gpu::cmd_submit` on `device 0` while the draft lookahead speculative
+  stream is extended on `device 1`, polling with `std::gpu::cmd_poll` between
+  draft forwards and releasing the fence with `std::gpu::cmd_wait`. No threads
+  are used. The overlapped speculative tail is reused only when the draft
+  prediction at the committed correction position equals `next_token`; on any
+  rejection the tail is discarded and `next_token` overwrites the draft KV
+  from the accepted position onward (causal attention never reads stale KV
+  beyond the current position, so rollback is an in-order overwrite).
+  `spec_overlap_ms` reports the wall time spent feeding draft lookahead while
+  the main verify fence was in flight.
+- **`0.5B Q8_0` default:** `400 tok/s`, `16` tokens, exact baseline IDs
+  (`12095, 13, 1084, ...`).
+- **Short-context greedy parity:** every `7B`/`14B` row (`P1`/`P2`, `k=4,6`,
+  solo / single-GPU / dual-GPU, `64` tokens) has byte-identical
+  `generated_ids`; `0.5B` default and `0.5B`/`7B`/`14B` `P1` solo also match
+  the pre-change 4-pass shader byte-for-byte.
+- **Speculative throughput:** `7B P2` dual-GPU reaches `160.00 tok/s`
+  (`k=6`, vs `130.61` single) and `142.22 tok/s` (`k=4`, vs `114.29`);
+  `14B` dual gains are smaller (`P1 k=6` `85.33 -> 87.67`, `P2 k=6`
+  `72.73 -> 78.05`) because a draft/main correction mismatch resets the
+  lookahead tail, and the RX 6700 XT draft path is slower than the RTX 4060 Ti
+  in this runner. The `14B 100+ tok/s` goal is **not** reached; the measured
+  ceiling is `87.67 tok/s` (`P1 k=6`).
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv
+spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+stat -c %s target/hl-runner
+
+# 0.5B default parity
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <0.5B-Q8_0.gguf> \
+  --prompt P1 --max-tokens 16
+
+# Dual-GPU speculative (14B P2 k=6)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <14B-Q4_K_M.gguf> \
+  --prompt P2 --max-tokens 64 --no-print-prompt \
+  --device 0 --draft-device 1 \
+  --draft <0.5B-Q8_0.gguf> --draft-k 6
+
+# Long-context decode
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt P1 --prompt-len 8192 --max-tokens 64 --no-print-prompt
+```
+
+## Dual-GPU vs single-GPU speculative (64 tokens, greedy, `temp=0`)
+
+All rows: `rc=0`, `generated_ids` byte-identical across solo/single/dual for
+the same model and prompt. `overlap_ms` is the in-flight draft-lookahead
+window; single-GPU rows emit `0.00`.
+
+| Model | Prompt | Engine | `k` | `tok/s` | `gamma` | `draft_ms` | `catchup_ms` | `verify_ms` | `overlap_ms` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `7B Q4_K_M` | P1 | single | 4 | 101.59 | 0.6027 | 130 | 70 | 430 | 0 |
+| `7B Q4_K_M` | P1 | dual | 4 | 100.00 | 0.6027 | 120 | 60 | 460 | 370 |
+| `7B Q4_K_M` | P1 | single | 6 | 88.89 | 0.4500 | 220 | 70 | 430 | 0 |
+| `7B Q4_K_M` | P1 | dual | 6 | 88.89 | 0.4500 | 180 | 70 | 470 | 360 |
+| `7B Q4_K_M` | P2 | single | 4 | 114.29 | 0.7231 | 140 | 60 | 360 | 0 |
+| `7B Q4_K_M` | P2 | dual | 4 | 142.22 | 0.7231 | 20 | 30 | 400 | 270 |
+| `7B Q4_K_M` | P2 | single | 6 | 130.61 | 0.7222 | 140 | 50 | 300 | 0 |
+| `7B Q4_K_M` | P2 | dual | 6 | 160.00 | 0.7222 | 60 | 0 | 340 | 280 |
+| `14B Q4_K_M` | P1 | single | 4 | 68.09 | 0.6571 | 150 | 60 | 730 | 0 |
+| `14B Q4_K_M` | P1 | dual | 4 | 71.11 | 0.6571 | 80 | 60 | 760 | 580 |
+| `14B Q4_K_M` | P1 | single | 6 | 85.33 | 0.7879 | 160 | 50 | 540 | 0 |
+| `14B Q4_K_M` | P1 | dual | 6 | 87.67 | 0.7879 | 150 | 30 | 550 | 440 |
+| `14B Q4_K_M` | P2 | single | 4 | 71.91 | 0.7015 | 140 | 60 | 690 | 0 |
+| `14B Q4_K_M` | P2 | dual | 4 | 76.19 | 0.7015 | 80 | 40 | 720 | 360 |
+| `14B Q4_K_M` | P2 | single | 6 | 72.73 | 0.6250 | 170 | 50 | 650 | 0 |
+| `14B Q4_K_M` | P2 | dual | 6 | 78.05 | 0.6250 | 100 | 40 | 680 | 390 |
+
+Solo references (same `generated_ids` as every spec row): `7B` P1/P2
+`57.66 tok/s`; `14B` P1/P2 `29.77 tok/s`.
+
+## Long-context decode: Antes (Phase 6) vs Después (Phase 7)
+
+`--prompt P1 --max-tokens 64 --no-print-prompt`; `tok/s` (`decode_ms`).
+Prefill still uses the embedded batched attention kernel (unchanged by this
+phase), so `prefill_ms` is within run-to-run noise of Phase 6.
+
+| Model | `prompt_len` | Antes `tok/s` (`decode_ms`) | Después `tok/s` (`decode_ms`) | Delta |
+|---|---:|---:|---:|---:|
+| `0.5B Q8_0` | 512 | 246.15 (260) | 266.67 (240) | +8.3% |
+| `0.5B Q8_0` | 2048 | 125.49 (510) | 145.45 (440) | +15.9% |
+| `0.5B Q8_0` | 4096 | 73.56 (870) | 88.89 (720) | +20.8% |
+| `0.5B Q8_0` | 8192 | 40.76 (1570) | 50.79 (1260) | +24.6% |
+| `7B Q4_K_M` | 512 | 51.20 (1250) | 51.61 (1240) | +0.8% |
+| `7B Q4_K_M` | 2048 | 38.55 (1660) | 39.26 (1630) | +1.8% |
+| `7B Q4_K_M` | 4096 | 29.22 (2190) | 29.63 (2160) | +1.4% |
+| `7B Q4_K_M` | 8192 | 19.57 (3270) | 20.00 (3200) | +2.2% |
+| `14B Q4_K_M` | 512 | 26.45 (2420) | 26.45 (2420) | 0% |
+| `14B Q4_K_M` | 2048 | 19.81 (3230) | 19.81 (3230) | 0% |
+| `14B Q4_K_M` | 4096 | 14.71 (4350) | 14.78 (4330) | +0.5% |
+| `14B Q4_K_M` | 8192 | 9.71 (6590) | 9.85 (6500) | +1.4% |
+
+All rows `rc=0`, no OOM; `ctx_capacity` is `592/2128/4176/8272` and
+`kv_mib` (main) is `13.88/49.88/97.88/193.88` (`0.5B`),
+`64.75/232.75/456.75/904.75` (`7B`), and
+`222.00/798.00/1566.00/3102.00` (`14B`), unchanged from Phase 6.
+
+## Bottleneck hit (honest trade-off)
+
+- **GQA KV amplification is the long-context ceiling.** The static attention
+  dispatch is one workgroup per query head (`grid = [n_head, 1, 1]`), so each
+  of the `group = n_head / n_head_kv` query heads re-reads the same K/V rows
+  (`7×` for `0.5B`/`7B`, `5×` for `14B`). At `14B`/`8192` that is
+  `~16 GiB/token` of KV traffic plus `~8.4 GiB` of weights; measured
+  `65 ms/token` is `~90%+` of achievable device bandwidth (`~250 GB/s`). The
+  shader rewrite removes the serial loop and improves latency-bound cases
+  (`0.5B`: `+8%` to `+25%`), but cannot reduce traffic, so `7B`/`14B`
+  long-context throughput is bandwidth-bound and nearly flat. Sharing K/V
+  across a GQA group (one workgroup per KV head) or KV quantization is the
+  next lever; it would change the dispatch contract beyond this phase's
+  shader-only Track B.
+- **Overlap reuse depends on draft/main agreement at the correction token.**
+  The lookahead tail survives only when the draft prediction at position
+  `len(all_tokens) + k` equals the main model's `next_token`. On `P1`
+  (`gamma` `0.60–0.79`), mismatch resets the tail, so overlap only hides
+  catch-up and the RX 6700 XT draft (slower than the RTX 4060 Ti in this
+  runner) offsets part of the gain; on `7B P2` the tail survives often enough
+  to lift `k=6` to `160.00 tok/s`. `14B` stays below `100+` for this reason.
+- **Prefill is unchanged** (`153.78 s` at `14B`/`8192`): the embedded batched
+  attention kernel (`embedded_attn_b64`) is outside the closed allowlist and
+  still scans the full KV prefix per head, so the Phase 6 prefill bottleneck
+  remains.
+
+## Verification evidence (Phase 7)
+
+- `glslangValidator -V --target-env vulkan1.0 shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv`: PASS.
+- `spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv`: PASS.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (77 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `1308160 B` (`1.25 MiB`).
+- Parity: `0.5B` default `16` IDs exact (`12095, 13, 1084, ...`, `400 tok/s`);
+  `7B`/`14B` `P1`/`P2` `64` IDs byte-identical across solo, single-GPU spec
+  `k=4,6`, and dual-GPU spec `k=4,6`; `0.5B` default, `0.5B` `8192`, `7B` P1
+  solo, and `14B` P1 solo IDs match the pre-change 4-pass shader hash.
+- Long-context sweep (`512/2048/4096/8192`) completed `rc=0` for `0.5B`, `7B`,
+  and `14B`; `hl/.helios` removed before final `git status`.
+- Only allowlisted files changed: `hl/runner.hl`, `hl/README.md`,
+  `shaders/softmax_attn_static.comp`, `shaders/softmax_attn_static.spv`.
+
+---
+
 # Pure Helios (`.hl`) Phase 6 — Long-Context Benchmark & Batched Prefill
 
 Pure Helios Qwen2.5 inference runner with **chunked batched prefill** and

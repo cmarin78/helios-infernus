@@ -1,13 +1,26 @@
-// Causal grouped-query attention for one query token, reading its logical
-// position from binding 6 so a pre-recorded command buffer can be replayed
-// across tokens without re-recording. Identical math and synchronization to
-// `softmax_attn.comp`.
+// Single-pass online-softmax (Flash-Decode) causal grouped-query attention
+// for one query token, reading its logical position from binding 6 so a
+// pre-recorded command buffer can be replayed across tokens without
+// re-recording.
 //
-// Bindings:
-//   0 q, 1 keys, 2 values, 3 pages, 4 scores, 5 out,
+// Bindings (unchanged ABI):
+//   0 q, 1 keys, 2 values, 3 pages, 4 scores (kept for binding compatibility,
+//   unused as scratch), 5 out,
 //   6 params (u32[2]: [0] = current KV page id, [1] = logical position).
 // Push constants: n_head, n_head_kv, head_dim, kv_dim, layer, capacity, pos
 // (unused, kept for push-layout compatibility), scale.
+//
+// One workgroup of 128 invocations per query head.
+//   Phase A (score tile): 128 lanes compute one scaled dot product each for
+//   the 128 positions of the current tile into shared `tile_scores[]`.
+//   Phase B (online state): the 128 lanes form 16 t-lanes x 8 d-lanes. Each
+//   (t_lane, d_lane) walks its 8 positions of the tile and updates its
+//   running online-softmax `(m_i, l_i, acc[])` over its d-slice of the head
+//   (8 values for head_dim=64, 16 for head_dim=128). No lane ever walks
+//   `0..pos` serially.
+//   Final reduction: tree reduction in shared memory over the 16 t-lanes for
+//   `m` and `l`, then a balanced reduction of the partial outputs per
+//   head dimension.
 //
 // The embedded `softmax_attn_static.spv` is the compiled SPIR-V equivalent of
 // this shader (compiled with `glslangValidator -V --target-env vulkan1.0` and
@@ -35,66 +48,160 @@ layout(push_constant) uniform ParamsPush {
     float scale;
 } p;
 
-shared float partial[128];
+const uint TILE = 128u;
+const uint T_LANES = 16u;
+const uint D_LANES = 8u;
+const uint MAX_D_SLICE = 16u; // head_dim <= 128
+
+shared float tile_scores[TILE];
+shared float red_m[T_LANES];
+shared float red_l[T_LANES];
+shared float red_acc[T_LANES * 128u];
 
 void main() {
     uint head = gl_WorkGroupID.x;
     uint lid = gl_LocalInvocationID.x;
     uint pos = params[1];
+    uint head_dim = p.head_dim;
     uint group = p.n_head / p.n_head_kv;
-    uint kv_off = (head / group) * p.head_dim;
+    uint kv_off = (head / group) * head_dim;
+    uint q_base = head * head_dim;
     uint score_base = head * p.capacity;
-    uint q_base = head * p.head_dim;
 
-    for (uint t = lid; t <= pos; t += 128u) {
-        uint page = pages[t];
-        uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
-        float dot = 0.0;
-        for (uint j = 0u; j < p.head_dim; ++j) {
-            dot += q[q_base + j] * keys[kbase + j];
-        }
-        scores[score_base + t] = dot * p.scale;
+    // Keep binding 4 alive in the pipeline layout without using it as scratch.
+    if (lid == 0u) {
+        scores[score_base] = 0.0;
     }
-    barrier();
 
-    float local_max = uintBitsToFloat(0xff800000u);
-    for (uint t = lid; t <= pos; t += 128u) {
-        local_max = max(local_max, scores[score_base + t]);
-    }
-    partial[lid] = local_max;
-    barrier();
-    for (uint off = 64u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            partial[lid] = max(partial[lid], partial[lid + off]);
-        }
-        barrier();
-    }
-    float maxv = partial[0];
+    uint t_lane = lid / D_LANES;
+    uint d_lane = lid % D_LANES;
+    uint d_slice = (head_dim + D_LANES - 1u) / D_LANES;
 
-    float sum = 0.0;
-    for (uint t = lid; t <= pos; t += 128u) {
-        float e = exp(scores[score_base + t] - maxv);
-        scores[score_base + t] = e;
-        sum += e;
+    float m_i = uintBitsToFloat(0xff800000u);
+    float l_i = 0.0;
+    float acc[MAX_D_SLICE];
+    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
+        acc[k] = 0.0;
     }
-    barrier();
-    partial[lid] = sum;
-    barrier();
-    for (uint off = 64u; off > 0u; off >>= 1u) {
-        if (lid < off) {
-            partial[lid] += partial[lid + off];
-        }
-        barrier();
-    }
-    float inv_sum = 1.0 / partial[0];
 
-    if (lid < p.head_dim) {
-        float acc = 0.0;
-        for (uint t = 0u; t <= pos; ++t) {
+    uint tile_base = 0u;
+    while (tile_base <= pos) {
+        // Phase A: one score per position of the tile, parallel over t.
+        uint t = tile_base + lid;
+        if (t <= pos) {
             uint page = pages[t];
-            uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + lid;
-            acc += scores[score_base + t] * inv_sum * values[vbase];
+            uint kbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off;
+            float dot = 0.0;
+            for (uint j = 0u; j < head_dim; ++j) {
+                dot += q[q_base + j] * keys[kbase + j];
+            }
+            tile_scores[lid] = dot * p.scale;
         }
-        outv[q_base + lid] = acc;
+        barrier();
+
+        // Phase B: online softmax update over this lane's 8 tile positions.
+        for (uint u = 0u; u < TILE / T_LANES; ++u) {
+            uint tt = tile_base + t_lane + u * T_LANES;
+            if (tt <= pos) {
+                float s = tile_scores[tt - tile_base];
+                float new_m = max(m_i, s);
+                float alpha = 0.0;
+                if (l_i > 0.0) {
+                    alpha = exp(m_i - new_m);
+                }
+                float beta = exp(s - new_m);
+                m_i = new_m;
+                l_i = l_i * alpha + beta;
+                uint page = pages[tt];
+                uint vbase = (p.layer * p.capacity + page) * p.kv_dim + kv_off + d_lane;
+                for (uint k = 0u; k < MAX_D_SLICE; ++k) {
+                    if (k < d_slice) {
+                        acc[k] = acc[k] * alpha + beta * values[vbase + k * D_LANES];
+                    }
+                }
+            }
+        }
+        barrier();
+        tile_base = tile_base + TILE;
+    }
+
+    // Publish per-t-lane state and partial output (d_lane 0 owns the scalars;
+    // every lane owns the partial accumulation of its d-slice).
+    if (d_lane == 0u) {
+        red_m[t_lane] = m_i;
+        red_l[t_lane] = l_i;
+    }
+    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
+        if (k < d_slice) {
+            uint d = d_lane + k * D_LANES;
+            if (d < head_dim) {
+                red_acc[t_lane * 128u + d] = acc[k];
+            }
+        }
+    }
+    barrier();
+
+    // Tree max across the 16 t-lanes.
+    for (uint off = 8u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red_m[lid] = max(red_m[lid], red_m[lid + off]);
+        }
+        barrier();
+    }
+    float M = red_m[0];
+
+    // Rescale each t-lane's partial state to the global max.
+    float alpha_g = 0.0;
+    if (l_i > 0.0) {
+        alpha_g = exp(m_i - M);
+    }
+    l_i = l_i * alpha_g;
+    for (uint k = 0u; k < MAX_D_SLICE; ++k) {
+        if (k < d_slice) {
+            uint d = d_lane + k * D_LANES;
+            if (d < head_dim) {
+                acc[k] = acc[k] * alpha_g;
+                red_acc[t_lane * 128u + d] = acc[k];
+            }
+        }
+    }
+    if (d_lane == 0u) {
+        red_l[t_lane] = l_i;
+    }
+    barrier();
+
+    // Tree sum for the softmax denominator.
+    for (uint off = 8u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            red_l[lid] = red_l[lid] + red_l[lid + off];
+        }
+        barrier();
+    }
+    float inv_sum = 1.0 / red_l[0];
+
+    // Balanced reduction of the partial outputs across the 16 t-lanes.
+    if (lid < head_dim) {
+        float a0 = red_acc[0u * 128u + lid];
+        float a1 = red_acc[1u * 128u + lid];
+        float a2 = red_acc[2u * 128u + lid];
+        float a3 = red_acc[3u * 128u + lid];
+        float a4 = red_acc[4u * 128u + lid];
+        float a5 = red_acc[5u * 128u + lid];
+        float a6 = red_acc[6u * 128u + lid];
+        float a7 = red_acc[7u * 128u + lid];
+        float a8 = red_acc[8u * 128u + lid];
+        float a9 = red_acc[9u * 128u + lid];
+        float a10 = red_acc[10u * 128u + lid];
+        float a11 = red_acc[11u * 128u + lid];
+        float a12 = red_acc[12u * 128u + lid];
+        float a13 = red_acc[13u * 128u + lid];
+        float a14 = red_acc[14u * 128u + lid];
+        float a15 = red_acc[15u * 128u + lid];
+        float s0 = (a0 + a1) + (a2 + a3);
+        float s1 = (a4 + a5) + (a6 + a7);
+        float s2 = (a8 + a9) + (a10 + a11);
+        float s3 = (a12 + a13) + (a14 + a15);
+        float total = (s0 + s1) + (s2 + s3);
+        outv[q_base + lid] = total * inv_sum;
     }
 }

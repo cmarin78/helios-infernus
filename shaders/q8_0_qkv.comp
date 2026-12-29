@@ -19,6 +19,7 @@
 
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPLIT = 1u;
+layout(constant_id = 1) const uint KV_F16 = 0u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
 layout(std430, binding = 1) readonly buffer KWeights { uint words_k[]; };
@@ -28,8 +29,8 @@ layout(std430, binding = 4) readonly buffer Gamma { vec4 gamma4[]; };
 layout(std430, binding = 5) writeonly buffer QOut { float q_out[]; };
 layout(std430, binding = 6) readonly buffer Cos { float cosv[]; };
 layout(std430, binding = 7) readonly buffer Sin { float sinv[]; };
-layout(std430, binding = 8) writeonly buffer KeyCache { float keys[]; };
-layout(std430, binding = 9) writeonly buffer ValueCache { float values[]; };
+layout(std430, binding = 8) writeonly buffer KeyCache { uint keys[]; };
+layout(std430, binding = 9) writeonly buffer ValueCache { uint values[]; };
 layout(std430, binding = 10) writeonly buffer KvStaging { float staging[]; };
 layout(std430, binding = 11) readonly buffer BiasQ { float bias_q[]; };
 layout(std430, binding = 12) readonly buffer BiasK { float bias_k[]; };
@@ -189,9 +190,14 @@ void main() {
             float s = sinv[i];
             float oa = va * c - vb * s;
             float ob = vb * c + va * s;
-            uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
-            keys[base + row_a] = oa;
-            keys[base + row_b] = ob;
+            if (KV_F16 != 0u) {
+                uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
+                keys[base16 + pidx] = packHalf2x16(vec2(oa, ob));
+            } else {
+                uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
+                keys[base + row_a] = floatBitsToUint(oa);
+                keys[base + row_b] = floatBitsToUint(ob);
+            }
             uint st = p.layer * 2u * p.kv_dim;
             staging[st + row_a] = oa;
             staging[st + row_b] = ob;
@@ -200,9 +206,14 @@ void main() {
                 va += bias_v[row_a];
                 vb += bias_v[row_b];
             }
-            uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
-            values[base + row_a] = va;
-            values[base + row_b] = vb;
+            if (KV_F16 != 0u) {
+                uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
+                values[base16 + pidx] = packHalf2x16(vec2(va, vb));
+            } else {
+                uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
+                values[base + row_a] = floatBitsToUint(va);
+                values[base + row_b] = floatBitsToUint(vb);
+            }
             uint st = p.layer * 2u * p.kv_dim + p.kv_dim;
             staging[st + row_a] = va;
             staging[st + row_b] = vb;

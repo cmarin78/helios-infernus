@@ -5,7 +5,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703" alt="Pure Helios" />
-    <img src="https://img.shields.io/badge/binary-2.18%20MiB-00F5D4" alt="Binary Size" />
+    <img src="https://img.shields.io/badge/binary-2.37%20MiB-00F5D4" alt="Binary Size" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-brightgreen" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/GPU-Vulkan%20SPIR--V-FF9F1C" alt="Vulkan" />
     <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" />
@@ -14,7 +14,7 @@
 
 ---
 
-> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 2,283,176 B (`2.18 MiB`) native binary** with **zero C, zero CUDA, and zero ROCm dependencies**. Supports **4 architectures** (`qwen2`, `qwen3moe`, `qwen35` hybrid Gated DeltaNet, `gemma4` SWA + MQA) plus a **pure-Helios OpenAI-compatible HTTP server** (`hl/server.hl` built on `std::http` + `std::json`).
+> **Thesis:** Autoregressive LLM decoding is **memory-bandwidth bound**. Instead of shipping a 1–8.8 GB C++/Python/CUDA runtime to carry a heavier whale, `helios-infernus` runs **directly in pure Helios (`.hl`)** with zero-copy `std::bytes::from_mmap` (`64 GiB`), strided repack (`repack_strided`), in-place VRAM updates (`buffer_write_bytes`), a single replayable Vulkan command buffer (`cmd_*`), on-GPU `argmax` (`4 B` readback), **batched speculative draft/verify**, **thread-free async dual-GPU overlap (`cmd_submit`/`cmd_wait`)**, **GQA-grouped Split-K attention**, **`f16` KV + *StreamingLLM* (`O(1)` VRAM)**, and **`Qwen3-30B-A3B` MoE + dual-GPU layer split (`28 GB` VRAM)** — all compiled to a **single 2,480,344 B (`2.37 MiB`) native runner** with **zero C, zero CUDA, and zero ROCm dependencies**. Supports **4 architectures** (`qwen2`, `qwen3moe`, `qwen35` hybrid Gated DeltaNet, `gemma4` SWA + MQA) plus a **resident pure-Helios OpenAI-compatible HTTP server** (`hl/server.hl`, `0.98 MiB`, with **built-in Chat UI at `GET /`**, SSE, and `tool_calls`).
 
 > **History note:** The earlier pure-Rust prototype (with HTTP/stdio server, speculative decoding, and NVIDIA+AMD multi-GPU async overlap hitting `73.49 tok/s` on `14B` and `110.95 tok/s` on `7B`) is permanently archived at git tag [`v0.1-rust`](../../tree/v0.1-rust). `main` is **100% pure Helios (`.hl`) + GLSL/SPIR-V shaders**.
 
@@ -74,7 +74,12 @@ Measured with `--prompt P1 --prompt-len <N> --no-print-prompt`. Pair-major `f16`
 
 > **Phase 15A batched prefill (`batch <= 16`):** `Qwen3.5-9B` (`qwen35`) jumped **`4.83×`** at `4k` (`97.1 → 20.1 s`), **`4.00×`** at `8k` (`213.1 → 53.2 s`), and **`5.14×`** on `NEEDLE 3072` (`71.4 → 13.9 s`, `222.1 tok/s`); `gemma-4-12b-it` (`gemma4`) jumped **`2.98×`** at `4k` (`164.3 → 55.1 s`), **`2.61×`** at `8k` (`372.9 → 142.6 s`), and **`3.13×`** on `NEEDLE 3072` (`118.4 → 37.8 s`). Both keep **100% verbatim `"velvet glacier"` recall** and zero decode regression.
 
-> **Phase 15B OpenAI HTTP server:** [`hl/server.hl`](hl/README_SERVER.md) exposes `GET /health`, `GET /v1/models`, `POST /v1/chat/completions`, `/v1/completions`, and `/completion` using native `std::http` + `std::json` (`loopback` default, fail-closed `400`/`404` JSON errors).
+> **Phase 16 Real-World Eval ([`benches/real_world_eval.py`](benches/real_world_eval.py), `Qwen2.5-7B-Instruct-Q4_K_M`, `f16` KV, `ctx=8192`, resident zero-cold-start):**
+> - **Resident reuse:** **PASS** (`2nd request load_ms = 0`, `wall = 0.092 s`)
+> - **Tool calling (`get_weather`):** **PASS** (`finish_reason: "tool_calls"`, exact JSON args, **`55.9 tok/s`**, `0.94 s`)
+> - **Complex coding (animated HTML/CSS/JS site):** **PASS** (`582 tok`, `2,353 B`, `<canvas>` + animation, **`55.9 tok/s`**, `10.69 s`)
+> - **Non-cyclic `4,794`-token recall:** **PASS** (`"KESTREL-7Q-1934, 7443"`, prefill **`314.8 tok/s`**, decode **`51.1 tok/s`**, `15.59 s`)
+> - **Chat UI (`GET /`):** dark-theme single-file HTML (`6.7 KB`, zero external CDN, Copy + Preview HTML). *Note: `std::http::respond_async` currently buffers the SSE body until completion; once Helios adds `respond_stream`, the Unix-socket token events will flush incrementally.*
 
 ---
 
@@ -93,7 +98,7 @@ Run from the repository root (shader paths resolve relative to `shaders/` and `h
 # Type-check & effect-check (strict bidirectional 7-effect law: `with sys, fs`)
 HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl
 
-# Compile native binary (~2.18 MiB)
+# Compile native runner (~2.37 MiB) and resident HTTP server (~0.98 MiB)
 helios build hl/runner.hl -o target/hl-runner
 
 # Run Qwen2.5-0.5B-Instruct Q8_0 solo (400 tok/s)
@@ -131,7 +136,7 @@ assets/logo.svg     # Vector logo
 
 ## Verification
 
-All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `145 functions, 0 diagnostics` under `with sys, fs`, and `hl/server.hl` passes with `25 functions, 0 diagnostics`.
+All `.spv` shaders pass `spirv-val --target-env vulkan1.0`. The runner passes `helios check` with `163 functions, 0 diagnostics` under `with sys, fs`, and `hl/server.hl` passes with `34 functions, 0 diagnostics`.
 
 ---
 

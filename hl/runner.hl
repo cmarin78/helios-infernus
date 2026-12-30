@@ -8219,8 +8219,8 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
             }
             match std::json::get_number(req_line, "max_tokens") {
                 case Ok(v): {
-                    if v < 1.0 || v > 4096.0 || v != std::math::floor(v) {
-                        runner_send_error(client_id, "max_tokens must be an integer in 1..=4096")?;
+                    if v < 1.0 || v > 8192.0 || v != std::math::floor(v) {
+                        runner_send_error(client_id, "max_tokens must be an integer in 1..=8192")?;
                         continue;
                     }
                     req_max_tokens = std::math::to_int(v);
@@ -8299,6 +8299,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         let generated: List<Integer> = [];
         let gen_text = "";
         let pieces: List<Text> = [];
+        let gen_pending: List<Integer> = [];
         let pos = prompt_len;
         let step = 0;
         let running = true;
@@ -8313,9 +8314,13 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 running = false;
             } else {
                 std::list::push(generated, tok);
-                let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
-                gen_text = std::text::concat(gen_text, piece);
-                std::list::push(pieces, piece);
+                let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                let acc = detok_accumulate(gen_pending, tbytes)?;
+                gen_pending = acc.pending;
+                if acc.has_piece {
+                    gen_text = std::text::concat(gen_text, acc.piece);
+                    std::list::push(pieces, acc.piece);
+                }
                 step = step + 1;
                 if step < max_tokens {
                     let next_index = q35_run_token(st, fwd_cmd, tok, pos, true)?;
@@ -8323,6 +8328,14 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                     pos = pos + 1;
                 }
             }
+        }
+        if std::list::len(gen_pending) > 0 {
+            let tail = detok_bytes_to_text(gen_pending)?;
+            if std::text::length(tail) > 0 {
+                gen_text = std::text::concat(gen_text, tail);
+                std::list::push(pieces, tail);
+            }
+            gen_pending = [];
         }
         let t_decode_end = std::datetime::monotonic_ns();
 
@@ -8878,8 +8891,8 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             }
             match std::json::get_number(req_line, "max_tokens") {
                 case Ok(v): {
-                    if v < 1.0 || v > 4096.0 || v != std::math::floor(v) {
-                        runner_send_error(client_id, "max_tokens must be an integer in 1..=4096")?;
+                    if v < 1.0 || v > 8192.0 || v != std::math::floor(v) {
+                        runner_send_error(client_id, "max_tokens must be an integer in 1..=8192")?;
                         continue;
                     }
                     req_max_tokens = std::math::to_int(v);

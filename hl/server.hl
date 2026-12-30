@@ -28,7 +28,8 @@ struct ServerConfig {
 struct GenOptions {
     max_tokens: Integer,
     temperature: Real,
-    stream: Boolean
+    stream: Boolean,
+    stops: List<Text>
 }
 
 struct GenRequest {
@@ -37,7 +38,8 @@ struct GenRequest {
     temperature: Real,
     stream: Boolean,
     tools_present: Boolean,
-    tools_json: Text
+    tools_json: Text,
+    stops: List<Text>
 }
 
 struct EngineResult {
@@ -59,6 +61,25 @@ struct HttpResponse {
     status: Integer,
     content_type: Text,
     body: Text
+}
+
+struct Metrics {
+    prompt_tokens_total: Integer,
+    prompt_tokens_cached_total: Integer,
+    tokens_predicted_total: Integer,
+    requests_total: Integer
+}
+
+struct HandlerOutcome {
+    response: HttpResponse,
+    completed: Boolean,
+    prompt_tokens: Integer,
+    completion_tokens: Integer
+}
+
+struct RouteResult {
+    response: HttpResponse,
+    metrics: Metrics
 }
 
 struct ToolCall {
@@ -251,8 +272,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     if port < 1 || port > 65535 {
         return Error("--port must be in 1..=65535");
     }
-    if max_tokens_cap < 1 || max_tokens_cap > 4096 {
-        return Error("--max-tokens cap must be in 1..=4096");
+    if max_tokens_cap < 1 || max_tokens_cap > 8192 {
+        return Error("--max-tokens cap must be in 1..=8192");
     }
     if ctx < 16 || ctx > 65536 {
         return Error("--ctx must be in 16..=65536");
@@ -323,7 +344,7 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
 }
 
 fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
-    let max_tokens = 16;
+    let max_tokens = cap;
     if max_tokens > cap {
         max_tokens = cap;
     }
@@ -331,10 +352,18 @@ fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
         case Ok(_): {
             match std::json::get_number(body, "max_tokens") {
                 case Ok(v): {
-                    if v < 1.0 || v > std::math::to_real(cap) || v != std::math::floor(v) {
-                        return Error("max_tokens must be an integer in 1..=" + std::text::from_int(cap));
+                    if v != std::math::floor(v) {
+                        return Error("max_tokens must be -1 or an integer in 1..=" + std::text::from_int(cap));
                     }
-                    max_tokens = std::math::to_int(v);
+                    if v == -1.0 {
+                        max_tokens = cap;
+                    } else if v < 1.0 {
+                        return Error("max_tokens must be -1 or an integer in 1..=" + std::text::from_int(cap));
+                    } else if v > std::math::to_real(cap) {
+                        max_tokens = cap;
+                    } else {
+                        max_tokens = std::math::to_int(v);
+                    }
                 }
                 case Error(_): { return Error("max_tokens must be a number"); }
             }
@@ -366,10 +395,35 @@ fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
         }
         case Error(_): { }
     }
+    let stops: List<Text> = [];
+    match std::json::get(body, "stop") {
+        case Ok(v): {
+            let trimmed = std::text::trim(v);
+            if std::text::starts_with(trimmed, "[") {
+                let si = 0;
+                let more = true;
+                while si < 16 && more {
+                    match std::json::get(body, "stop." + std::text::from_int(si)) {
+                        case Ok(s): {
+                            if s != "" && s != "null" {
+                                std::list::push(stops, s);
+                            }
+                        }
+                        case Error(_): { more = false; }
+                    }
+                    si = si + 1;
+                }
+            } else if trimmed != "" && trimmed != "null" {
+                std::list::push(stops, trimmed);
+            }
+        }
+        case Error(_): { }
+    }
     return Ok(record GenOptions {
         max_tokens: max_tokens,
         temperature: temperature,
-        stream: stream
+        stream: stream,
+        stops: stops
     });
 }
 
@@ -598,7 +652,8 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
     if !std::json::is_valid(body) {
         return Error("request body is not valid JSON");
     }
-    let opts = record GenOptions { max_tokens: 1, temperature: 0.0, stream: false };
+    let empty_stops: List<Text> = [];
+    let opts = record GenOptions { max_tokens: 1, temperature: 0.0, stream: false, stops: empty_stops };
     match parse_opts(body, cap) {
         case Ok(o): { opts = o; }
         case Error(e): { return Error(e); }
@@ -638,7 +693,8 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
         temperature: opts.temperature,
         stream: opts.stream,
         tools_present: tools_present,
-        tools_json: tools_json
+        tools_json: tools_json,
+        stops: opts.stops
     });
 }
 
@@ -649,7 +705,8 @@ fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text
     if !std::json::is_valid(body) {
         return Error("request body is not valid JSON");
     }
-    let opts = record GenOptions { max_tokens: 1, temperature: 0.0, stream: false };
+    let empty_stops: List<Text> = [];
+    let opts = record GenOptions { max_tokens: 1, temperature: 0.0, stream: false, stops: empty_stops };
     match parse_opts(body, cap) {
         case Ok(o): { opts = o; }
         case Error(e): { return Error(e); }
@@ -668,7 +725,8 @@ fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text
         temperature: opts.temperature,
         stream: opts.stream,
         tools_present: false,
-        tools_json: ""
+        tools_json: "",
+        stops: opts.stops
     });
 }
 
@@ -1087,29 +1145,173 @@ fn completion_response(model_id: Text, created: Integer, resp_id: Text, res: Eng
         + ",\"timings\":" + timings_json(res) + "}";
 }
 
-fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with net, time {
+fn sse_completion_chunk(resp_id: Text, created: Integer, model_id: Text, text_delta: Text, finish_json: Text, extra_json: Text) -> Text {
+    return "data: {\"id\":\"" + json_escape(resp_id)
+        + "\",\"object\":\"text_completion\",\"created\":" + std::text::from_int(created)
+        + ",\"model\":\"" + json_escape(model_id)
+        + "\",\"choices\":[{\"text\":\"" + json_escape(text_delta)
+        + "\",\"index\":0,\"logprobs\":null,\"finish_reason\":" + finish_json
+        + "}]" + extra_json + "}\n\n";
+}
+
+fn build_completion_sse(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text) -> Text {
+    let out = "";
+    let extra = ",\"usage\":" + usage_json(res) + ",\"timings\":" + timings_json(res);
+    if std::list::len(res.pieces) == 0 {
+        if std::text::length(res.text) > 0 {
+            out = out + sse_completion_chunk(resp_id, created, model_id, res.text, "null", "");
+        }
+    } else {
+        let pi = 0;
+        while pi < std::list::len(res.pieces) {
+            out = out + sse_completion_chunk(resp_id, created, model_id, res.pieces[pi], "null", "");
+            pi = pi + 1;
+        }
+    }
+    out = out + sse_completion_chunk(resp_id, created, model_id, "", "\"" + finish + "\"", extra);
+    out = out + "data: [DONE]\n\n";
+    return out;
+}
+
+fn apply_stop_result(res: EngineResult, stops: List<Text>) -> EngineResult {
+    let best = -1;
+    let si = 0;
+    while si < std::list::len(stops) {
+        let s = stops[si];
+        if std::text::length(s) > 0 {
+            match std::text::index_of(res.text, s) {
+                case Ok(idx): {
+                    if best < 0 || idx < best {
+                        best = idx;
+                    }
+                }
+                case Error(_): { }
+            }
+        }
+        si = si + 1;
+    }
+    if best < 0 {
+        return res;
+    }
+    let new_pieces: List<Text> = [];
+    let remaining = best;
+    let pi = 0;
+    while pi < std::list::len(res.pieces) && remaining > 0 {
+        let piece = res.pieces[pi];
+        let plen = std::text::length(piece);
+        if plen <= remaining {
+            std::list::push(new_pieces, piece);
+            remaining = remaining - plen;
+        } else {
+            std::list::push(new_pieces, std::text::slice(piece, 0, remaining));
+            remaining = 0;
+        }
+        pi = pi + 1;
+    }
+    let new_text = std::text::slice(res.text, 0, best);
+    return record EngineResult {
+        text: new_text,
+        pieces: new_pieces,
+        prompt_tokens: res.prompt_tokens,
+        completion_tokens: res.completion_tokens,
+        load_ms: res.load_ms,
+        prefill_ms: res.prefill_ms,
+        prefill_tok_per_s: res.prefill_tok_per_s,
+        decode_ms: res.decode_ms,
+        tok_per_s: res.tok_per_s,
+        spec_gamma: res.spec_gamma,
+        spec_active: res.spec_active,
+        finish: res.finish
+    };
+}
+
+fn metrics_body(m: Metrics) -> Text {
+    return "# HELP llamacpp:prompt_tokens_total Total prompt tokens processed.\n"
+        + "# TYPE llamacpp:prompt_tokens_total counter\n"
+        + "llamacpp:prompt_tokens_total " + std::text::from_int(m.prompt_tokens_total) + "\n"
+        + "# HELP llamacpp:prompt_tokens_cached_total Total prompt tokens served from cache.\n"
+        + "# TYPE llamacpp:prompt_tokens_cached_total counter\n"
+        + "llamacpp:prompt_tokens_cached_total " + std::text::from_int(m.prompt_tokens_cached_total) + "\n"
+        + "# HELP llamacpp:tokens_predicted_total Total tokens predicted.\n"
+        + "# TYPE llamacpp:tokens_predicted_total counter\n"
+        + "llamacpp:tokens_predicted_total " + std::text::from_int(m.tokens_predicted_total) + "\n"
+        + "# HELP llamacpp:requests_total Total completed generation requests.\n"
+        + "# TYPE llamacpp:requests_total counter\n"
+        + "llamacpp:requests_total " + std::text::from_int(m.requests_total) + "\n";
+}
+
+fn props_body(cfg: ServerConfig, model_id: Text) -> Text {
+    return "{\"model_alias\":\"" + json_escape(model_id)
+        + "\",\"model_path\":\"" + json_escape(cfg.model_path)
+        + "\",\"default_generation_settings\":{\"n_ctx\":" + std::text::from_int(cfg.ctx)
+        + ",\"n_predict\":" + std::text::from_int(cfg.max_tokens_cap)
+        + "},\"total_slots\":1,\"engine\":\"helios-infernus\"}";
+}
+
+fn slots_body(cfg: ServerConfig) -> Text {
+    return "[{\"id\":0,\"is_processing\":false,\"n_ctx\":" + std::text::from_int(cfg.ctx)
+        + ",\"state\":\"idle\"}]";
+}
+
+fn add_metrics(m: Metrics, out: HandlerOutcome) -> Metrics {
+    if !out.completed {
+        return m;
+    }
+    return record Metrics {
+        prompt_tokens_total: m.prompt_tokens_total + out.prompt_tokens,
+        prompt_tokens_cached_total: m.prompt_tokens_cached_total,
+        tokens_predicted_total: m.tokens_predicted_total + out.completion_tokens,
+        requests_total: m.requests_total + 1
+    };
+}
+
+fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HandlerOutcome with net, time {
+    let empty_stops: List<Text> = [];
     let req = record GenRequest {
         prompt: "",
         max_tokens: 1,
         temperature: 0.0,
         stream: false,
         tools_present: false,
-        tools_json: ""
+        tools_json: "",
+        stops: empty_stops
     };
     match build_chat_request(body, cfg.max_tokens_cap) {
         case Ok(r): { req = r; }
-        case Error(e): { return error_response(400, e, "invalid_request"); }
+        case Error(e): {
+            return record HandlerOutcome {
+                response: error_response(400, e, "invalid_request"),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0
+            };
+        }
     }
     let result = empty_engine_result();
     match runner_request(runner, req.prompt, req.max_tokens) {
         case Ok(r): { result = r; }
-        case Error(e): { return engine_error_response(e); }
+        case Error(e): {
+            return record HandlerOutcome {
+                response: engine_error_response(e),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0
+            };
+        }
     }
+    result = apply_stop_result(result, req.stops);
     let tc = record ToolCall { found: false, id: "", name: "", arguments: "" };
     if req.tools_present {
         match extract_tool_call(result.text, now_ms, req_id) {
             case Ok(t): { tc = t; }
-            case Error(e): { return error_response(502, e, "tool_call_error"); }
+            case Error(e): {
+                return record HandlerOutcome {
+                    response: error_response(502, e, "tool_call_error"),
+                    completed: false,
+                    prompt_tokens: 0,
+                    completion_tokens: 0
+                };
+            }
         }
     }
     let finish = result.finish;
@@ -1125,37 +1327,61 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
     let resp_id = "chatcmpl-" + std::text::from_int(now_ms) + "-" + req_id;
     if req.stream {
         let payload = build_chat_sse(model_id, created, resp_id, result, finish, tc);
-        return record HttpResponse {
-            status: 200,
-            content_type: "text/event-stream; charset=utf-8",
-            body: payload
+        return record HandlerOutcome {
+            response: record HttpResponse {
+                status: 200,
+                content_type: "text/event-stream; charset=utf-8",
+                body: payload
+            },
+            completed: true,
+            prompt_tokens: result.prompt_tokens,
+            completion_tokens: result.completion_tokens
         };
     }
     let payload = chat_response(model_id, created, resp_id, result, finish, tc);
-    return record HttpResponse { status: 200, content_type: "application/json", body: payload };
+    return record HandlerOutcome {
+        response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
+        completed: true,
+        prompt_tokens: result.prompt_tokens,
+        completion_tokens: result.completion_tokens
+    };
 }
 
-fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HttpResponse with net, time {
+fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HandlerOutcome with net, time {
+    let empty_stops: List<Text> = [];
     let req = record GenRequest {
         prompt: "",
         max_tokens: 1,
         temperature: 0.0,
         stream: false,
         tools_present: false,
-        tools_json: ""
+        tools_json: "",
+        stops: empty_stops
     };
     match build_completion_request(body, cfg.max_tokens_cap) {
         case Ok(r): { req = r; }
-        case Error(e): { return error_response(400, e, "invalid_request"); }
-    }
-    if req.stream {
-        return error_response(400, "stream=true is only supported on /v1/chat/completions", "invalid_request");
+        case Error(e): {
+            return record HandlerOutcome {
+                response: error_response(400, e, "invalid_request"),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0
+            };
+        }
     }
     let result = empty_engine_result();
     match runner_request(runner, req.prompt, req.max_tokens) {
         case Ok(r): { result = r; }
-        case Error(e): { return engine_error_response(e); }
+        case Error(e): {
+            return record HandlerOutcome {
+                response: engine_error_response(e),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0
+            };
+        }
     }
+    result = apply_stop_result(result, req.stops);
     let finish = result.finish;
     if finish == "" {
         finish = "stop";
@@ -1164,8 +1390,26 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
         finish = "length";
     }
     let resp_id = "cmpl-" + std::text::from_int(now_ms) + "-" + req_id;
+    if req.stream {
+        let payload = build_completion_sse(model_id, created, resp_id, result, finish);
+        return record HandlerOutcome {
+            response: record HttpResponse {
+                status: 200,
+                content_type: "text/event-stream; charset=utf-8",
+                body: payload
+            },
+            completed: true,
+            prompt_tokens: result.prompt_tokens,
+            completion_tokens: result.completion_tokens
+        };
+    }
     let payload = completion_response(model_id, created, resp_id, result, finish);
-    return record HttpResponse { status: 200, content_type: "application/json", body: payload };
+    return record HandlerOutcome {
+        response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
+        completed: true,
+        prompt_tokens: result.prompt_tokens,
+        completion_tokens: result.completion_tokens
+    };
 }
 
 fn chat_ui_html() -> Text {
@@ -1313,7 +1557,7 @@ fn chat_ui_html() -> Text {
         + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g>"
         + "<circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h2>Ask Helios Infernus</h2><p>Zero C, zero CUDA, zero Python. Local Vulkan inference running in pure Helios.</p></div></div></main>\n"
         + "<footer><div class='composer'><textarea id='prompt' rows='1' placeholder='Message Helios Infernus… (Enter to send, Shift+Enter for newline)'></textarea>"
-        + "<div class='ctl'><label class='fast' title='Prefill an empty <think> block to skip verbose chain-of-thought'><input id='fastnog' type='checkbox'>Fast (no think)</label><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
+        + "<div class='ctl'><label class='fast' title='Prefill an empty <think> block to skip verbose chain-of-thought'><input id='fastnog' type='checkbox'>Fast (no think)</label><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='8192' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
         + "</div></div>\n"
         + "<script>\n"
         + "const LS_KEY='helios.chat.threads.v1';\n"
@@ -1511,26 +1755,53 @@ fn chat_ui_html() -> Text {
         + "</script></body></html>";
 }
 
-fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, body: Text, req_id: Text) -> HttpResponse with time, net {
+fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, body: Text, req_id: Text, metrics: Metrics) -> RouteResult with time, net {
     let now_ms = std::datetime::now();
     let created = now_ms / 1000;
     let model_id = basename(cfg.model_path);
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return record HttpResponse {
-            status: 200,
-            content_type: "text/html; charset=utf-8",
-            body: chat_ui_html()
+        return record RouteResult {
+            response: record HttpResponse {
+                status: 200,
+                content_type: "text/html; charset=utf-8",
+                body: chat_ui_html()
+            },
+            metrics: metrics
         };
     }
     if method == "GET" && path == "/health" {
-        return record HttpResponse {
-            status: 200,
-            content_type: "application/json",
-            body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true,\"model\":\"" + json_escape(model_id) + "\"}"
+        return record RouteResult {
+            response: record HttpResponse {
+                status: 200,
+                content_type: "application/json",
+                body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true,\"model\":\"" + json_escape(model_id) + "\"}"
+            },
+            metrics: metrics
         };
     }
     if method == "GET" && path == "/v1/models" {
-        return record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created) };
+        return record RouteResult {
+            response: record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created) },
+            metrics: metrics
+        };
+    }
+    if method == "GET" && path == "/props" {
+        return record RouteResult {
+            response: record HttpResponse { status: 200, content_type: "application/json", body: props_body(cfg, model_id) },
+            metrics: metrics
+        };
+    }
+    if method == "GET" && path == "/slots" {
+        return record RouteResult {
+            response: record HttpResponse { status: 200, content_type: "application/json", body: slots_body(cfg) },
+            metrics: metrics
+        };
+    }
+    if method == "GET" && path == "/metrics" {
+        return record RouteResult {
+            response: record HttpResponse { status: 200, content_type: "text/plain; version=0.0.4", body: metrics_body(metrics) },
+            metrics: metrics
+        };
     }
     if method == "GET" && path == "/stats" {
         let draft_active = false;
@@ -1553,15 +1824,23 @@ fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, bod
             + ",\"draft_k\":" + std::text::from_int(cfg.draft_k)
             + ",\"draft_device\":" + std::text::from_int(cfg.draft_device)
             + "}";
-        return record HttpResponse { status: 200, content_type: "application/json", body: stats };
+        return record RouteResult {
+            response: record HttpResponse { status: 200, content_type: "application/json", body: stats },
+            metrics: metrics
+        };
     }
     if method == "POST" && path == "/v1/chat/completions" {
-        return handle_chat(cfg, runner, body, model_id, created, now_ms, req_id);
+        let out = handle_chat(cfg, runner, body, model_id, created, now_ms, req_id);
+        return record RouteResult { response: out.response, metrics: add_metrics(metrics, out) };
     }
     if method == "POST" && (path == "/v1/completions" || path == "/completion") {
-        return handle_completions(cfg, runner, body, model_id, created, now_ms, req_id);
+        let out = handle_completions(cfg, runner, body, model_id, created, now_ms, req_id);
+        return record RouteResult { response: out.response, metrics: add_metrics(metrics, out) };
     }
-    return error_response(404, "not found: " + method + " " + path, "not_found");
+    return record RouteResult {
+        response: error_response(404, "not found: " + method + " " + path, "not_found"),
+        metrics: metrics
+    };
 }
 
 fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
@@ -1600,6 +1879,12 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     }
     let running = true;
     let step_error = "";
+    let metrics = record Metrics {
+        prompt_tokens_total: 0,
+        prompt_tokens_cached_total: 0,
+        tokens_predicted_total: 0,
+        requests_total: 0
+    };
     while running {
         let stop = false;
         match std::process::check_signal(2) {
@@ -1623,7 +1908,9 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
                             let method = map_text(request, "method");
                             let path = map_text(request, "path");
                             let body = map_text(request, "body");
-                            let resp = route(cfg, runner, method, path, body, id);
+                            let routed = route(cfg, runner, method, path, body, id, metrics);
+                            metrics = routed.metrics;
+                            let resp = routed.response;
                             let headers: List<Text> = ["Content-Type: " + resp.content_type];
                             if std::text::starts_with(resp.content_type, "text/event-stream") {
                                 std::list::push(headers, "Cache-Control: no-cache");

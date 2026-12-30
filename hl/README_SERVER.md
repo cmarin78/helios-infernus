@@ -18,11 +18,11 @@ export HELIOS_GPU_BACKEND=vulkan
 stat -c '%n %s' target/hl-runner target/hl-server
 ```
 
-Measured sizes on this tree:
+Measured sizes on this tree (Phase 19):
 
 ```text
-target/hl-runner 2786016 B (~2.66 MiB)
-target/hl-server 950448 B (~0.91 MiB)
+target/hl-runner 2786160 B (~2.66 MiB)
+target/hl-server 953472 B (~0.91 MiB)
 ```
 
 The network gate for `std::http` and `std::socket` is opened either at run
@@ -157,7 +157,7 @@ Every error is a controlled JSON response; the server loop stays alive:
 
 | Condition | Status |
 |---|---|
-| Invalid JSON, missing fields, bad types, bad `max_tokens`/`temperature`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
+| Invalid JSON, missing fields, bad types, bad `max_tokens`/`temperature`/`enable_thinking`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
 | `stream:true` on `/v1/completions` (chat only) | `400` JSON error |
 | `prompt + max_tokens` exceeds resident context | `400` JSON error (`context_exceeded`) |
 | Malformed `<tool_call>` body/schema when `tools` was provided | `502` JSON error (`tool_call_error`, fail-closed) |
@@ -173,6 +173,14 @@ Every error is a controlled JSON response; the server loop stays alive:
   (`[{"type":"text","text":"..."}]`). Messages are rendered with the
   Qwen ChatML template (`<|im_start|>role\ncontent<|im_end|>\n` plus a
   final `<|im_start|>assistant\n`).
+- `enable_thinking`: optional boolean (default `true`); also accepted as
+  `chat_template_kwargs.enable_thinking` (top-level wins when both are
+  present). When `false`, the server appends the exact Qwen3.5
+  non-thinking assistant prefill (`<think>\n\n</think>\n\n`) immediately
+  after `<|im_start|>assistant\n`. `hl/runner.hl` registers `<think>` and
+  `</think>` as atomic special tokens so they encode to their GGUF IDs
+  (`248068`/`248069` on `Qwen3.5-9B`), producing zero `<think>` output
+  directly from the answer. Invalid non-boolean values return `400`.
 - Completions `prompt`: string or an array whose first element is the
   prompt string.
 - `max_tokens`: integer in `1..=<cap>`; default `16` (capped by the
@@ -284,7 +292,7 @@ decode on Q4_K_M weights is already close to its memory-bandwidth roof:
 | Model (`Q4_K_M`) | Weights | Measured solo | Bandwidth roof | % of roof |
 |---|---:|---:|---:|---:|
 | `Qwen2.5-7B-Instruct` | `4.4 GB` | `57 tok/s` | `65.5 tok/s` | `87%` |
-| `Qwen3.5-9B` | `5.3 GB` | `42.6–45.1 tok/s` | `54.3 tok/s` | `78–83%` |
+| `Qwen3.5-9B` | `5.3 GB` | `45.4–48.8 tok/s` | `54.3 tok/s` | `84–90%` |
 
 Dual-GPU speculative decoding (`--device 0 --draft-device 1 --draft-k 6`,
 `Qwen2.5-7B` + `0.5B` draft) reaches **`154.5 tok/s`** on the same prompt
@@ -296,12 +304,112 @@ Two main remaining speed levers:
 
 1. **Skip `<think>` (`Fast` toggle).** Reasoning models such as
    `Qwen3`/`Qwen3.5` can spend roughly `1.5–2×` of total generated tokens
-   inside `<think>...</think>`; appending `/no_think` (via the `Fast` toggle)
-   removes that overhead when rapid answers are enough.
+   inside `<think>...</think>`. `Qwen3.5-9B`'s GGUF ignores `/no_think`
+   appended to the user message; the `Fast (no think)` toggle now sends
+   `"enable_thinking": false`, which prefills the empty think block with the
+   real `<think>`/`</think>` special tokens (measured `855 → 73` tokens
+   and `18.93 s → 1.65 s` on P1).
 2. **True incremental SSE flush.** `std::http::respond_stream` in the
    Helios standard library will let the server flush tokens as the runner
    emits them, dropping perceived TTFT on long responses from
    full-generation wait to `< 1 s`.
+
+### Phase 19 — Antes vs Después (measured)
+
+#### Track A — `enable_thinking: false` real assistant prefill
+
+`Qwen3.5-9B` on the RTX 4060 Ti, live `hl-server`, `kv f16`, `ctx 8192`,
+greedy, P1 `"The capital of France is"`, `max_tokens 1024`:
+
+| Mode | `finish_reason` | tokens | wall | `tok/s` | `prefill_ms` | `<think>` in output | Starts |
+|---|---|---:|---:|---:|---:|---|---|
+| `enable_thinking: true` (default) | `stop` | `855` | `18.93 s` | `46.73` | `473.2` | yes | `<think>\nThinking Process:…` |
+| `enable_thinking: false` | `stop` | `73` | `1.65 s` | `47.69` | `72.7` | **no** | `The capital of France is **Paris**.\n\nLocated…` |
+| `chat_template_kwargs.enable_thinking: false` | `stop` | `73` | `1.64 s` | `47.99` | `72.8` | **no** | same as above |
+
+Token count `855 → 73` (**`−91.5%`**), wall `18.93 s → 1.65 s` (**`11.5×`**).
+On the Spanish solar-system HTML prompt (`max_tokens 1024`,
+`enable_thinking: false`) the response starts directly with the answer
+(prose then an ` ```html ` block, no `<think>`/`</think>` preamble),
+with zero `<think>` or `</think>` tokens; invalid types return `400`
+(`enable_thinking must be a boolean`,
+`chat_template_kwargs.enable_thinking must be a boolean`).
+
+#### Track B — Single-GPU `Qwen3.5-9B` `tok/s` (`Q5_K` matvec)
+
+Profiled first with temporary no-op shader stubs (reverted after measurement),
+`P1` 64 tok, `kv f16`, `ctx 8192` (`decode_ms` / 64-tok total):
+
+| Component | `decode_ms` | Per-token cost | Share of decode |
+|---|---:|---:|---:|
+| Baseline forward (original shaders) | `1348–1357` | `21.1 ms/tok` | `100%` |
+| Stub `q5_k_matvec` | `1120.2` | `−3.56 ms/tok` | `~17%` |
+| Stub `deltanet_step` MODE=1 | `1313.0` | `−0.63 ms/tok` | `~3%` |
+| Stub `deltanet_step` MODE=0 | `1363.8` | `≈ 0` (noise) | `~0%` |
+
+Kept change: `shaders/q5_k_matvec.{comp,spv}` now processes **4 consecutive
+blocks per warp** through 16-byte aligned `uvec4` loads (`4 x 176 B = 704 B =
+22` full 32-byte sectors, zero wasted sectors), decodes 16 low + 16 high
+nibbles per lane with explicit 4-way unrolling, and keeps the same 4-rows
+per workgroup / two-warps-per-row shared-tree reduction. `deltanet_step`
+experiments (merged q/k tree, 4-way loop unroll, 256-thread two-half
+variant) measured `≤ +0.3%` (or broke greedy parity) and were reverted; all
+`shaders/deltanet_step.*` bytes are unchanged.
+
+Runner CLI (`hl-runner`, `P1`/`P2` built-in + `--prompt-text` solar, 64 tok,
+greedy, exact `generated_ids` parity):
+
+| Prompt / harness | Antes `tok/s` | Después `tok/s` | Δ | Greedy parity |
+|---|---:|---:|---:|---|
+| `P1`, 64 tok | `47.45` (`47.48 / 47.41 / 47.47`) | `48.79` (`48.81 / 48.80 / 48.75 / 48.80`) | **`+2.82%`** | exact 64 IDs |
+| `P2`, 64 tok | `47.44` | `48.62` (`48.77 / 48.48`) | **`+2.49%`** | exact 64 IDs |
+| `SOLAR` prompt-text, 64 tok | `47.40` (`47.41 / 47.39`) | `48.72` (`48.72 / 48.73`) | **`+2.78%`** | exact 64 IDs |
+| Live `hl-server` `SOLAR` ES, 1024 tok | `45.40 / 45.39` (`23.11 / 22.82 s`) | `46.64 / 46.63` (`22.62 / 22.23 s`) | **`+2.73%`** | byte-identical `sha256` `1c4d4e71f2aeed70` |
+
+#### Track C — Dual-GPU `Qwen3-30B-A3B` split (`--split-layer` sweep)
+
+`hl-runner`, `--device 0 --split-device 1`, `P1` 64 tok, `kv f16`, `ctx 8192`.
+Exact `card1` (RX 6700 XT) `power_dpm_force_performance_level` = **`auto`**
+(not writable without `sudo`; `pp_dpm_sclk` idles at `500 MHz`, governing
+up to `2725 MHz`, so `dev1` timings oscillate between runs):
+
+| `--split-layer` | dev0 / dev1 layers | `dev0_ms/tok` | `dev1_ms/tok` | `xfer_ms/tok` | `decode_ms` | `tok/s` | Parity |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `28` | `28 / 20` | `5.905` | `12.335` | `0.193` | `1185.701` | `53.98` | exact IDs |
+| `29` (run 1) | `29 / 19` | `6.183` | `9.594` | `0.200` | `1018.279` | `62.85` | exact IDs |
+| `29` (run 2) | `29 / 19` | `6.078` | `11.290` | `0.112` | `1120.989` | `57.09` | exact IDs |
+| `30` (run 1, auto) | `30 / 18` | `6.553` | `12.144` | `0.186` | `1206.583` | `53.04` | exact IDs |
+| `30` (run 2, auto) | `30 / 18` | `6.633` | `12.370` | `0.187` | `1221.416` | `52.40` | exact IDs |
+| `31` | `31 / 17` | `6.623` | `11.878` | `0.185` | `1191.828` | `53.70` | exact IDs |
+| `32` | `32 / 16` | `6.972` | `14.600` | `0.190` | `1402.307` | `45.64` | exact IDs |
+
+All seven runs produced identical `generated_ids` (`sha256` prefix
+`77d240eb845ccb93`). `--split-layer 29` is the best measured point in both
+runs (`57.09–62.85 tok/s`); `30` remains the auto default (`52.40–53.04`).
+Live `hl-server` with `--device 0 --split-device 1` (auto split) reported
+`split_device: 1`, `split_layer: -1`: ES `9` tok `55.76 tok/s` (`load_ms
+32.621`), then resident P1 `7` tok `load_ms: 0` at `55.69 / 57.73 tok/s`
+(`The capital of France is Paris.`).
+
+#### Track C — `Qwen2.5-7B` + `0.5B` dual-GPU speculative `--draft-k` sweep
+
+Live `hl-server`, `--device 0 --draft 0.5B --draft-device 1`, `kv f16`,
+`ctx 8192`, greedy. `SOLAR ES` is the Spanish solar-system HTML prompt
+(`664` tok); `SOLAR EN` is the English equivalent that matches the prior
+`668`-token scoreboard style (`645` tok):
+
+| `--draft-k` | P1 (`7` tok) | Spanish (`64` tok) | P2 (`64` tok) | SOLAR ES (`664` tok) | SOLAR EN (`645` tok) |
+|---:|---|---|---|---|---|
+| `4` | `76.44 tok/s` · `γ 0.500` | `93.30` · `γ 0.571` | `147.80` · `γ 0.787` | `125.51` · `γ 0.718` | `152.27` · `γ 0.843` |
+| `6` | **`83.64`** · `γ 0.500` | `82.78` · `γ 0.417` | **`150.41`** · `γ 0.680` | `125.01` · `γ 0.644` | **`159.84`** · `γ 0.770` (probe `161.35`) |
+| `8` | `66.45` · `γ 0.438` | `74.44` · `γ 0.407` | `136.52` · `γ 0.631` | `110.45` · `γ 0.575` | `150.15` · `γ 0.735` |
+
+`k=6` is best on P2 chat (`150.41`, prior table `134.9`) and on the
+645-token English solar prompt (`159.84`, above the prior `154.5`
+baseline, no regression); `k=4` edges out `k=6` on the short Spanish
+chat, and `k=8` regresses everywhere. P1/Spanish/P2/SOLAR ES responses are
+greedy-identical across `k=4/6/8` (same content `sha256` prefixes
+`a1b7eb2ee7a6` / `3d29a1e78bc0` / `e0ca4891a973` / `ebbce902327f`).
 
 ### OpenAI `tool_calls`
 
@@ -384,9 +492,13 @@ with zero external CDN, zero modules and zero npm:
   HTML blocks also keep `Preview HTML` (sandboxed `<iframe srcdoc>`) and
   `Open tab` (blob document);
 - **`Fast (no think)`** compact composer toggle (off by default): when
-  enabled, `/no_think` is appended to the last outbound API user message
-  only, leaving the displayed and `localStorage`-saved thread text
-  unchanged;
+  enabled, the request payload carries `"enable_thinking": false` (no
+  longer mutates the user message with `/no_think`), so the server
+  prefills the empty `<think>` block with the real special tokens;
+- **`hl-runner` tokenizer:** `<think>` and `</think>` are now atomic
+  special-token candidates (present in the `Qwen3.5-9B` vocabulary as IDs
+  `248068`/`248069`; silently skipped on vocabularies that lack them, e.g.
+  `Qwen2.5`), needed for the assistant prefill above;
 - live `TTFT`, `tok/s` and `tokens` badges from the final chunk's
   `timings`/`usage`, plus a `γ <val>` badge whenever `timings.spec_gamma`
   is present;

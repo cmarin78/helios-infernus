@@ -6106,6 +6106,7 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<To
     let b2u = tc_b2u();
     let candidates: List<Text> = [
         "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+        "<think>", "</think>",
         "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
         "<|image_pad|>", "<|video_pad|>",
         "<tool_call>", "</tool_call>",

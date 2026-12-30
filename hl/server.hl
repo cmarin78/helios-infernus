@@ -447,7 +447,34 @@ fn extract_content(body: Text, path: Text) -> Result<Text, Text> {
     return Error("message content is missing");
 }
 
-fn extract_chat_prompt(body: Text) -> Result<Text, Text> {
+fn parse_enable_thinking(body: Text) -> Result<Boolean, Text> {
+    let enabled = true;
+    let present = false;
+    match std::json::get(body, "enable_thinking") {
+        case Ok(_): { present = true; }
+        case Error(_): { }
+    }
+    if present {
+        match std::json::get_bool(body, "enable_thinking") {
+            case Ok(v): { return Ok(v); }
+            case Error(_): { return Error("enable_thinking must be a boolean"); }
+        }
+    }
+    let nested_present = false;
+    match std::json::get(body, "chat_template_kwargs.enable_thinking") {
+        case Ok(_): { nested_present = true; }
+        case Error(_): { }
+    }
+    if nested_present {
+        match std::json::get_bool(body, "chat_template_kwargs.enable_thinking") {
+            case Ok(v): { return Ok(v); }
+            case Error(_): { return Error("chat_template_kwargs.enable_thinking must be a boolean"); }
+        }
+    }
+    return Ok(enabled);
+}
+
+fn extract_chat_prompt(body: Text, enable_thinking: Boolean) -> Result<Text, Text> {
     let messages_raw = "";
     match std::json::get(body, "messages") {
         case Ok(v): { messages_raw = v; }
@@ -509,6 +536,11 @@ fn extract_chat_prompt(body: Text) -> Result<Text, Text> {
         return Error("messages must be a non-empty array");
     }
     prompt = prompt + "<|im_start|>assistant\n";
+    if !enable_thinking {
+        // Exact Qwen3.5 chat-template non-thinking prefill (`<think>\n\n</think>\n\n`);
+        // a single newline leaves a stray `</think>` token at generation start.
+        prompt = prompt + "<think>\n\n</think>\n\n";
+    }
     return Ok(prompt);
 }
 
@@ -583,8 +615,13 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
         }
         case Error(_): { }
     }
+    let enable_thinking = true;
+    match parse_enable_thinking(body) {
+        case Ok(v): { enable_thinking = v; }
+        case Error(e): { return Error(e); }
+    }
     let prompt = "";
-    match extract_chat_prompt(body) {
+    match extract_chat_prompt(body, enable_thinking) {
         case Ok(p): { prompt = p; }
         case Error(e): { return Error(e); }
     }
@@ -1276,7 +1313,7 @@ fn chat_ui_html() -> Text {
         + "<path d='M-5.5,-50 C-6,-62 1,-71 -2,-83 C2,-79 6,-71 4,-62 C3,-57 5,-53 5.5,-50 Z' transform='rotate(337.5)'/></g>"
         + "<circle r='48' fill='none' stroke='url(#hg)' stroke-width='11'/><circle r='42.5' fill='#090b10' stroke='#5E3E12' stroke-width='1.2'/></g></svg><h2>Ask Helios Infernus</h2><p>Zero C, zero CUDA, zero Python. Local Vulkan inference running in pure Helios.</p></div></div></main>\n"
         + "<footer><div class='composer'><textarea id='prompt' rows='1' placeholder='Message Helios Infernus… (Enter to send, Shift+Enter for newline)'></textarea>"
-        + "<div class='ctl'><label class='fast' title='Append /no_think to skip verbose chain-of-thought'><input id='fastnog' type='checkbox'>Fast (no think)</label><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
+        + "<div class='ctl'><label class='fast' title='Prefill an empty <think> block to skip verbose chain-of-thought'><input id='fastnog' type='checkbox'>Fast (no think)</label><label for='maxtok'>max</label><input id='maxtok' type='number' min='1' max='4096' value='1024' title='max_tokens'><button id='send'>Send</button></div></div></footer>\n"
         + "</div></div>\n"
         + "<script>\n"
         + "const LS_KEY='helios.chat.threads.v1';\n"
@@ -1449,8 +1486,8 @@ fn chat_ui_html() -> Text {
         + "prevB.onclick=()=>{if(iframe.style.display==='none'){iframe.style.display='block';iframe.srcdoc=extractHtml(full);prevB.textContent='Hide preview';}else{iframe.style.display='none';prevB.textContent='Preview HTML';}};\n"
         + "tabB.onclick=()=>{const h=extractHtml(full);if(!h)return;const u=URL.createObjectURL(new Blob([h],{type:'text/html'}));window.open(u,'_blank');};\n"
         + "const history=t.messages.filter(m=>(m.role==='user'||m.role==='assistant')&&typeof m.content==='string'&&m.content.length>0).slice(-60).map(m=>({role:m.role,content:m.content}));\n"
-        + "if(fastEl&&fastEl.checked){for(let hi=history.length-1;hi>=0;hi--){if(history[hi].role==='user'){history[hi].content+=' /no_think';break;}}}\n"
-        + "try{const body=JSON.stringify({messages:history,max_tokens:parseInt(maxtok.value,10)||1024,stream:true});const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
+        + "const payload={messages:history,max_tokens:parseInt(maxtok.value,10)||1024,stream:true};if(fastEl&&fastEl.checked)payload.enable_thinking=false;\n"
+        + "try{const body=JSON.stringify(payload);const res=await fetch('/v1/chat/completions',{method:'POST',headers:{'Content-Type':'application/json'},body});if(!res.ok){let m='HTTP '+res.status;try{const j=await res.json();if(j.error&&j.error.message)m=j.error.message;}catch(e){}throw new Error(m);}\n"
         + "const reader=res.body.getReader();const dec=new TextDecoder();let buf='';for(;;){const rd=await reader.read();if(rd.done)break;buf+=dec.decode(rd.value,{stream:true});let idx;while((idx=buf.indexOf('\\n\\n'))>=0){const frame=buf.slice(0,idx);buf=buf.slice(idx+2);if(!frame.startsWith('data: '))continue;const data=frame.slice(6);if(data==='[DONE]')continue;let obj;try{obj=JSON.parse(data);}catch(e){continue;}const ch=obj.choices&&obj.choices[0];if(ch){if(ch.finish_reason)finish=ch.finish_reason;if(ch.delta){if(typeof ch.delta.content==='string'&&ch.delta.content.length>0){if(!first){first=performance.now()-t0;bTtft.textContent='TTFT '+first.toFixed(0)+' ms';}raw+=ch.delta.content;full=fixUtf8(raw);schedulePaint(out,full);}if(ch.delta.tool_calls){raw+=JSON.stringify(ch.delta.tool_calls,null,2);full=raw;out.innerHTML=codeBlockHtml('json',full);}}}if(obj.timings){if(typeof obj.timings.prefill_ms==='number')bTtft.textContent='TTFT '+obj.timings.prefill_ms.toFixed(0)+' ms';if(typeof obj.timings.tok_per_s==='number')bTps.textContent=obj.timings.tok_per_s.toFixed(1)+' tok/s';if(typeof obj.timings.spec_gamma==='number'){bGamma.textContent='γ '+obj.timings.spec_gamma.toFixed(3);bGamma.style.display='inline-block';}}if(obj.usage){bTok.textContent=String(obj.usage.completion_tokens)+' tokens';}}}\n"
         + "flushPaint();if(extractHtml(full)){prevB.style.display='inline-block';tabB.style.display='inline-block';}if(finish==='length')truncEl.style.display='inline-block';if(full){t.messages.push({role:'assistant',content:full,finish:finish});saveState();renderSidebar();}}catch(err){flushPaint();out.textContent=(out.textContent&&out.textContent!=='Thinking…'?out.textContent+'\\n':'')+'ERROR: '+err.message;}finally{busy=false;sendBtn.disabled=false;promptEl.focus();}}\n"
         + "if(fastEl)fastEl.addEventListener('change',()=>{const l=fastEl.closest('.fast');if(l)l.classList.toggle('on',fastEl.checked);});\n"

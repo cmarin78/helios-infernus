@@ -18,11 +18,11 @@ export HELIOS_GPU_BACKEND=vulkan
 stat -c '%n %s' target/hl-runner target/hl-server
 ```
 
-Measured sizes on this tree (Phase 19):
+Measured sizes on this tree (Phase 20):
 
 ```text
-target/hl-runner 2786160 B (~2.66 MiB)
-target/hl-server 953472 B (~0.91 MiB)
+target/hl-runner 2787376 B (~2.66 MiB)
+target/hl-server 972440 B (~0.93 MiB)
 ```
 
 The network gate for `std::http` and `std::socket` is opened either at run
@@ -48,7 +48,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
 | `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32` or `f16`. |
-| `--max-tokens` | `1024` | Fail-closed cap on request `max_tokens` (`1..=4096`). Requests above the cap are rejected with `400`. |
+| `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
 | `--split-device` | `-1` *(off)* | Second Vulkan device id for `qwen3moe` layer split (`>= 0`, must differ from `--device`). Forwarded as `--split-device` to the resident runner. Rejected when combined with `--draft`. |
@@ -148,17 +148,34 @@ and remove the socket/log files.
 | `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
 | `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
 | `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device` |
+| `GET` | `/props` | `200` llama-server probe: `model_alias` (GGUF basename), `model_path`, `default_generation_settings` (`n_ctx`, `n_predict`), `total_slots: 1`, `engine: "helios-infernus"` |
+| `GET` | `/slots` | `200` single-slot array: `[{"id":0,"is_processing":false,"n_ctx":<ctx>,"state":"idle"}]` |
+| `GET` | `/metrics` | `200 text/plain; version=0.0.4` Prometheus counters: `llamacpp:prompt_tokens_total`, `llamacpp:prompt_tokens_cached_total`, `llamacpp:tokens_predicted_total`, `llamacpp:requests_total` |
 | `GET` | `/v1/models` | `200` OpenAI `list` envelope with one model (GGUF basename) |
 | `POST` | `/v1/chat/completions` | `200` OpenAI `chat.completion` (or `text/event-stream` when `stream:true`), `choices[].message.content` or `tool_calls`, `usage`, `timings` |
-| `POST` | `/v1/completions` | `200` OpenAI `text_completion` envelope (`choices[].text`, `usage`, `timings`) |
-| `POST` | `/completion` | Same `text_completion` envelope as `/v1/completions` |
+| `POST` | `/v1/completions` | `200` OpenAI `text_completion` envelope (`choices[].text`, `usage`, `timings`), or `text/event-stream` `text_completion` chunks when `stream:true` |
+| `POST` | `/completion` | Same as `/v1/completions` (JSON or SSE) |
+
+Probe endpoints:
+
+- `GET /props` reports `default_generation_settings.n_predict` equal to
+  `cfg.max_tokens_cap` and `n_ctx` equal to `cfg.ctx`, so Synap/llama-server
+  clients can discover the cap before sending requests.
+- `GET /slots` is always a one-element list (`total_slots: 1`); the server
+  processes requests sequentially in `serve_step`, so slots are idle when
+  polled (`is_processing: false`, `state: "idle"`).
+- `GET /metrics` exposes four real running counters accumulated from
+  completed generation requests (chat and completions, streaming or not):
+  `prompt_tokens_total`, `prompt_tokens_cached_total` (`0` until prefix
+  caching exists), `tokens_predicted_total`, and `requests_total`. Failed
+  or rejected requests (`400`/`404`/`500`) do not increment them.
+  `Content-Type` is `text/plain; version=0.0.4`.
 
 Every error is a controlled JSON response; the server loop stays alive:
 
 | Condition | Status |
 |---|---|
-| Invalid JSON, missing fields, bad types, bad `max_tokens`/`temperature`/`enable_thinking`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
-| `stream:true` on `/v1/completions` (chat only) | `400` JSON error |
+| Invalid JSON, missing fields, bad types, bad `max_tokens` (`0`, `< -1`, non-integer), bad `temperature`/`enable_thinking`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
 | `prompt + max_tokens` exceeds resident context | `400` JSON error (`context_exceeded`) |
 | Malformed `<tool_call>` body/schema when `tools` was provided | `502` JSON error (`tool_call_error`, fail-closed) |
 | Unknown method/path | `404` JSON error |
@@ -183,14 +200,29 @@ Every error is a controlled JSON response; the server loop stays alive:
   directly from the answer. Invalid non-boolean values return `400`.
 - Completions `prompt`: string or an array whose first element is the
   prompt string.
-- `max_tokens`: integer in `1..=<cap>`; default `16` (capped by the
-  server cap). Requests above the server cap are rejected, not clamped.
+- `max_tokens`: accepts `-1` (meaning the server cap, same as omitted),
+  an integer in `1..=<cap>`, or any integer `> <cap>` (clamped to the
+  server cap). `0`, `< -1` (e.g. `-2`), and non-integers (e.g. `1.5`)
+  return `400`. The server cap defaults to `2048` and `--max-tokens`
+  accepts `1..=8192`. Note: the clamped `max_tokens` still has to fit
+  the resident context (`prompt_tokens + max_tokens + 8 <= ctx`), so run
+  with `--ctx 16384` (or larger) if you want a full `max_tokens: 8192`
+  generation to return `200` under `--max-tokens 8192`.
 - `temperature`: number in `0..=2`; validated and accepted. The current
   runner is deterministic greedy decoding, so temperature does not
   change sampling.
-- `stream`: supported on `/v1/chat/completions`. `stream:false` (or
-  omitted) returns one JSON `chat.completion`; `stream:true` returns
-  `text/event-stream`.
+- `stream`: supported on `/v1/chat/completions` and `/v1/completions`
+  (and `/completion`). `stream:false` (or omitted) returns one JSON
+  response; `stream:true` returns `text/event-stream`.
+- `stop`: string or array of strings (up to 16 entries). Applied as
+  post-processing: the first matching stop string truncates `choices[].text`
+  / `message.content` and the streamed piece list (and the runner still
+  generates to EOS or `max_tokens` before truncation).
+- `cache_prompt`, `grammar`, `response_format`, `tools` (on completions)
+  are accepted cleanly and ignored; there is no prefix cache
+  (`prompt_tokens_cached_total` stays `0`) and GBNF grammar constraints
+  are not enforced. `tools` on chat completions is implemented (see
+  `tool_calls` below).
 - `model` in requests is accepted but not used to switch models; the
   model is fixed at startup by `--model`.
 
@@ -204,7 +236,7 @@ Cache-Control: no-cache
 X-Accel-Buffering: no
 ```
 
-Each frame is an OpenAI `chat.completion.chunk`:
+`POST /v1/chat/completions` frames are OpenAI `chat.completion.chunk`:
 
 ```text
 data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
@@ -212,6 +244,22 @@ data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model
 data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{"content":"Paris"},"finish_reason":null}]}
 
 data: {"id":"chatcmpl-...","object":"chat.completion.chunk","created":...,"model":"...","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":13,"completion_tokens":1,"total_tokens":14},"timings":{"load_ms":0,"prefill_ms":10.8,"prefill_tok_per_s":1200.8,"decode_ms":2.8,"tok_per_s":355.9}}
+
+data: [DONE]
+
+```
+
+`POST /v1/completions` (and `/completion`) with `stream:true` emits
+OpenAI `text_completion` chunks with `choices[0].text` — the shape Synap's
+`LlamaServerTransport.stream()` parses — followed by a final chunk with
+`finish_reason`, `usage`, and `timings`, then `data: [DONE]`:
+
+```text
+data: {"id":"cmpl-...","object":"text_completion","created":...,"model":"...","choices":[{"text":" Paris","index":0,"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-...","object":"text_completion","created":...,"model":"...","choices":[{"text":".","index":0,"logprobs":null,"finish_reason":null}]}
+
+data: {"id":"cmpl-...","object":"text_completion","created":...,"model":"...","choices":[{"text":"","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":24,"total_tokens":29},"timings":{"load_ms":0,"prefill_ms":104.6,"prefill_tok_per_s":47.8,"decode_ms":478.3,"tok_per_s":50.2}}
 
 data: [DONE]
 
@@ -467,11 +515,13 @@ with zero external CDN, zero modules and zero npm:
 - multi-turn conversations send the full thread as `messages` (last `60`
   turns, within the server's `256`-message cap);
 - dark theme, prompt box (`Enter` sends, `Shift+Enter` newline),
-  `max_tokens` input defaulting to `1024`, and dark custom scrollbars;
+  `max_tokens` input defaulting to `1024` (`1..=8192`), and dark custom
+  scrollbars;
 - official Helios wavy-flame gold sun SVG emblem, `fixUtf8` helper for
-  legacy Latin-1 mojibake, and the runner now emits proper UTF-8 for
-  Qwen byte-level BPE (`í`, `ñ`, `¡`, `¿`, emoji) so Spanish output is
-  clean end-to-end;
+  legacy Latin-1 mojibake, and the runner emits proper byte-level UTF-8
+  for Qwen BPE (`í`, `ñ`, `¡`, `¿`, emoji) on both `qwen2`/`qwen3moe` and
+  `qwen35` paths, so Spanish output is clean end-to-end (see the
+  `Qwen3.5` `í → ÃŃ` fix note below);
 - streams the SSE response token-by-token into the transcript, with a
   throttled rich renderer so long answers stay responsive;
 - **collapsible `<think>…</think>` accordion**: reasoning blocks render as
@@ -506,6 +556,24 @@ with zero external CDN, zero modules and zero npm:
   `Truncated` badge when `finish_reason` is `length`;
 - zero external CDN, zero modules, zero npm (only the SVG XML namespace
   URL appears in the markup).
+
+### `Qwen3.5` `í → ÃŃ` UTF-8 fix
+
+`Qwen3.5-9B` rendered `París` as `**ParÃŃs**` while `é/á/ó/ú` were clean
+because the `qwen35` serve path still used `gguf::token_text_decoded` (a
+hardcoded Latin-1 replacement table) instead of the byte-level
+detokenizer. In GPT-2 byte-to-unicode, byte `0xAD` (the second byte of the
+UTF-8 `í` = `0xC3 0xAD`) is a missing printable byte mapped to
+`U+0143` (`Ń`), so the token text is `ÃŃ` (`U+00C3` + `U+0143`). The old
+table only replaced `Ã­` (`U+00C3` + `U+00AD`), which never matched, so
+`ÃŃ` leaked through. `hl/runner.hl` now runs `qwen35` generation through
+the same `detok_token_bytes` / `detok_accumulate` byte-level inverse
+mapping (with pending multi-byte buffering and tail flush) used by
+`qwen2`/`qwen3moe`. Verified on `Qwen3.5-9B` (live server,
+`enable_thinking: false`): `La capital de Francia es → La capital de
+Francia es **París** …`, zero `ÃŃ`; `Qwen2.5-7B` regression: clean
+`París`, P2 completion `154.42 tok/s`, `spec_gamma: 0.7222` (dual-GPU
+`k=6`).
 
 ## Prompt tokenization (runner CLI)
 
@@ -604,6 +672,24 @@ curl -sS -w '\nHTTP_STATUS:%{http_code}\n' \
   -H 'Content-Type: application/json' -d '{bad'
 curl -sS "$H/health"
 ```
+
+## Phase 20 — Synap `:8081` drop-in compatibility verification
+
+Live E2E on `target/hl-server` + `target/hl-runner` built with
+`--runtime-lib /home/cmarin78/Documents/Projects/pi/sourcelang/target/release/libhelios_rt.a`
+(`HELIOS_GPU_BACKEND=vulkan`, ephemeral loopback ports, clean `SIGTERM`):
+
+| Check | Result |
+|---|---|
+| `GET /props` | `200 application/json` with `model_alias`, `model_path`, `default_generation_settings.{n_ctx,n_predict}`, `total_slots: 1`, `engine: "helios-infernus"` |
+| `GET /slots` | `200 application/json` `[{"id":0,"is_processing":false,"n_ctx":16384,"state":"idle"}]` |
+| `GET /metrics` | `200 text/plain; version=0.0.4`, counters grow from real requests (`prompt_tokens_total 75`, `tokens_predicted_total 70`, `requests_total 5` after 5 successful generations) |
+| `POST /v1/completions` `stream:true` | `200 text/event-stream; charset=utf-8` with `choices[0].text` chunks, final `finish_reason` + `usage` + `timings`, trailing `data: [DONE]` |
+| `max_tokens: -1` / `8192` | `200` with `--max-tokens 8192` and `--ctx 16384`; `max_tokens: 0` / `-2` / `1.5` → `400` |
+| Clamp above cap | `--max-tokens 128` + request `max_tokens: 8192` → `200`, `completion_tokens: 128`, `finish_reason: length`; omitted `max_tokens` also uses the cap |
+| `Qwen3.5-9B` `París` | `La capital de Francia es **París**.`, zero `ÃŃ` (`enable_thinking: false`) |
+| `Qwen2.5-7B` regression | clean `París`; P2 completion `154.42 tok/s`, `spec_gamma: 0.7222` (dual-GPU `k=6`); chat SSE ends in `data: [DONE]` |
+| `GET /` inline JS | `node --check` OK |
 
 ## Real-world eval (`benches/real_world_eval.py`)
 

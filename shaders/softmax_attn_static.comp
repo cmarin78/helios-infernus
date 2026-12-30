@@ -29,6 +29,13 @@
 // Split-K keeps all SMs busy when n_head_kv is small (2 on 0.5B, 4 on 7B):
 // pass 1 writes per-(kv head, split, head) partial `(m, l, acc[d])` into the
 // `scores` buffer; pass 2 merges the splits in deterministic split order.
+//
+// `KV_Q8 = 1` path: each 32-element block (word 0 = f16 scale, words 1..8 =
+// 32 packed int8) is decoded with signed `bitfieldExtract`, the block scale is
+// factored out of the 32-element dot product (applied once per block), and
+// the V loop hoists the lane's block/word/bit offset out of the row loop.
+// With no StreamingLLM window (`sink_count == 0`) pages are the identity map,
+// so the page-table load is skipped for every K/V row.
 #version 450
 
 layout(local_size_x = 128) in;
@@ -64,12 +71,6 @@ shared float sm[MAX_GROUP];
 shared float sl[MAX_GROUP];
 shared float salpha[MAX_GROUP];
 
-uint active_logical(uint u, uint sink_count, uint win_start) {
-    if (u < sink_count) {
-        return u;
-    }
-    return win_start + (u - sink_count);
-}
 
 float load_value_idx(uint base_units, uint idx, bool upper) {
     if (KV_F16 != 0u) {
@@ -218,6 +219,9 @@ void main() {
         v_idx = kv * v_half_dim + (d_lane < v_half_dim ? d_lane : d_lane - v_half_dim);
     }
     bool v_upper = d_lane >= v_half_dim;
+    uint q8_lane_blk = (kv * blocks_head + (d_lane >> 5u)) * 9u;
+    uint q8_word = (d_lane & 31u) >> 2u;
+    int q8_shift = int((d_lane & 3u) * 8u);
 
     if (lid < MAX_GROUP) {
         sm[lid] = uintBitsToFloat(0xff800000u);
@@ -248,8 +252,14 @@ void main() {
 
         // Phase A: one K row load feeds all group head dot products.
         if (lid < len) {
-            uint t = active_logical(tile_base + lid, sink_count, win_start);
-            uint page = pages[t];
+            uint t = tile_base + lid;
+            uint page = t;
+            if (sink_count != 0u) {
+                if (t >= sink_count) {
+                    t = win_start + (t - sink_count);
+                }
+                page = pages[t];
+            }
             vec4 d0 = vec4(0.0);
             vec4 d1 = vec4(0.0);
             if (KV_Q8 != 0u) {
@@ -258,17 +268,28 @@ void main() {
                 for (uint b = 0u; b < blocks_head; ++b) {
                     uint blk = kblk + b * 9u;
                     float ks = unpackHalf2x16(keys[blk]).x;
+                    uint wb = blk + 1u;
+                    vec4 s0 = vec4(0.0);
+                    vec4 s1 = vec4(0.0);
+                    uint qb = b * 64u;
                     for (uint w = 0u; w < 8u; ++w) {
-                        uint qw = keys[blk + 1u + w];
-                        uint jbase = b * 32u + w * 4u;
-                        for (uint e = 0u; e < 4u; ++e) {
-                            uint bb = (qw >> (e * 8u)) & 0xffu;
-                            float kval = float(int(bb ^ 128u) - 128) * ks;
-                            uint qb = (jbase + e) * 2u;
-                            d0 += q_sh[qb] * kval;
-                            d1 += q_sh[qb + 1u] * kval;
-                        }
+                        int sv = int(keys[wb + w]);
+                        float v0 = float(bitfieldExtract(sv, 0, 8));
+                        s0 += q_sh[qb + 0u] * v0;
+                        s1 += q_sh[qb + 1u] * v0;
+                        float v1 = float(bitfieldExtract(sv, 8, 8));
+                        s0 += q_sh[qb + 2u] * v1;
+                        s1 += q_sh[qb + 3u] * v1;
+                        float v2 = float(bitfieldExtract(sv, 16, 8));
+                        s0 += q_sh[qb + 4u] * v2;
+                        s1 += q_sh[qb + 5u] * v2;
+                        float v3 = float(bitfieldExtract(sv, 24, 8));
+                        s0 += q_sh[qb + 6u] * v3;
+                        s1 += q_sh[qb + 7u] * v3;
+                        qb += 8u;
                     }
+                    d0 += s0 * ks;
+                    d1 += s1 * ks;
                 }
             } else if (KV_F16 != 0u) {
                 uint half_dim = head_dim >> 1u;
@@ -366,17 +387,20 @@ void main() {
             acc0 *= vec4(salpha[0], salpha[1], salpha[2], salpha[3]);
             acc1 *= vec4(salpha[4], salpha[5], salpha[6], salpha[7]);
             for (uint u = 0u; u < len; ++u) {
-                uint t = active_logical(tile_base + u, sink_count, win_start);
-                uint page = pages[t];
+                uint t = tile_base + u;
+                uint page = t;
+                if (sink_count != 0u) {
+                    if (t >= sink_count) {
+                        t = win_start + (t - sink_count);
+                    }
+                    page = pages[t];
+                }
                 float vv = 0.0;
                 if (KV_Q8 != 0u) {
-                    uint blk = ((p.layer * p.capacity + page) * blocks_page
-                        + kv * blocks_head + (d_lane >> 5u)) * 9u;
+                    uint blk = (p.layer * p.capacity + page) * blocks_page * 9u + q8_lane_blk;
                     float ks = unpackHalf2x16(values[blk]).x;
-                    uint ew = d_lane & 31u;
-                    uint qw = values[blk + 1u + (ew >> 2u)];
-                    uint bb = (qw >> ((ew & 3u) * 8u)) & 0xffu;
-                    vv = float(int(bb ^ 128u) - 128) * ks;
+                    uint qw = values[blk + 1u + q8_word];
+                    vv = float(bitfieldExtract(int(qw), q8_shift, 8)) * ks;
                 } else {
                     uint vbase = (p.layer * p.capacity + page) * (KV_F16 != 0u ? (p.kv_dim >> 1u) : p.kv_dim);
                     vv = load_value_idx(vbase, v_idx, v_upper);
@@ -392,17 +416,20 @@ void main() {
             uint gbase = sub;
             acc0 *= vec4(salpha[gbase], salpha[gbase + 2u], salpha[gbase + 4u], salpha[gbase + 6u]);
             for (uint u = 0u; u < len; ++u) {
-                uint t = active_logical(tile_base + u, sink_count, win_start);
-                uint page = pages[t];
+                uint t = tile_base + u;
+                uint page = t;
+                if (sink_count != 0u) {
+                    if (t >= sink_count) {
+                        t = win_start + (t - sink_count);
+                    }
+                    page = pages[t];
+                }
                 float vv = 0.0;
                 if (KV_Q8 != 0u) {
-                    uint blk = ((p.layer * p.capacity + page) * blocks_page
-                        + kv * blocks_head + (d_lane >> 5u)) * 9u;
+                    uint blk = (p.layer * p.capacity + page) * blocks_page * 9u + q8_lane_blk;
                     float ks = unpackHalf2x16(values[blk]).x;
-                    uint ew = d_lane & 31u;
-                    uint qw = values[blk + 1u + (ew >> 2u)];
-                    uint bb = (qw >> ((ew & 3u) * 8u)) & 0xffu;
-                    vv = float(int(bb ^ 128u) - 128) * ks;
+                    uint qw = values[blk + 1u + q8_word];
+                    vv = float(bitfieldExtract(int(qw), q8_shift, 8)) * ks;
                 } else {
                     uint vbase = (p.layer * p.capacity + page) * (KV_F16 != 0u ? (p.kv_dim >> 1u) : p.kv_dim);
                     vv = load_value_idx(vbase, v_idx, v_upper);

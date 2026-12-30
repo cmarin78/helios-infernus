@@ -1,3 +1,87 @@
+# Pure Helios (`.hl`) Phase 23 — `Q8_0` KV Cache + Real `32k`/`64k` `NEEDLE` Sweep
+
+`--kv-dtype q8_0` stores KV in per-32-element blocks: one `f16` scale plus
+32 signed `int8` values packed as 9 `u32` words (`36 B` per block, 4-byte
+aligned), vs `64 B` for `f16` and `128 B` for `f32`. `q4_k_qkv`/`q8_0_qkv`
+write the QKV projection to their existing f32 staging row and a second
+specialization (`KV_Q8 = 2`) quantizes K/V into 36-byte blocks;
+`softmax_attn_static` dequantizes them in both scoring and value accumulation.
+`f32` and `f16` remain byte-identical (`KV_Q8 = 0` path unchanged).
+
+Long-context KV now allocates one GPU buffer per layer (`kv_keys_layers` /
+`kv_values_layers`) instead of one flat `std::bytes` allocation, lifting the
+`2 GiB` `std::bytes::new` ceiling so `32k`/`64k` contexts fit. `qwen2`
+(`Qwen2.5-7B`/`14B`) is supported; `qwen35`, `gemma4`, `qwen3moe` and
+`head_dim`/`kv_dim` not divisible by 32 fail closed before loading weights.
+`hl/server.hl` accepts `--kv-dtype q8_0` and forwards it to the resident runner.
+
+## What changed (Phase 23)
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | `--kv-dtype q8_0` parsing (`kv_dtype = 2`) and fail-closed architecture/divisibility checks; per-layer KV buffer lists; 36-byte Q8_0 block sizing (`capacity * (kv_dim/32) * 36`); dispatches the `KV_Q8 = 2` QKV quantize pass after QKV; per-layer bindings with `layer = 0`; reports `kv_dtype: q8_0` and exact `kv_bytes_alloc`. |
+| `hl/server.hl` | Accepts `--kv-dtype q8_0`; still rejects unknown dtypes before listening. |
+| `shaders/q4_k_qkv.comp` + `.spv`, `shaders/q8_0_qkv.comp` + `.spv` | `KV_Q8` specialization constant (`id = 2`) and shared-memory `quantize_staging()` writing `f16` scale + 32 signed `int8` into 9-word blocks; `KV_Q8 = 0` f32/f16 store path unchanged. |
+| `shaders/softmax_attn_static.comp` + `.spv` | `KV_Q8` specialization constant (`id = 1`) with Q8_0 dequantization for key scores and values; f32/f16 paths unchanged. |
+| `shaders/batch_rope_kv.spv`, `shaders/batch_attn.spv` | Updated for the `KV_Q8` specialization (batch prefill writes/reads the same 36-byte blocks). |
+| `hl/README.md`, `hl/README_SERVER.md` | Document `q8_0` KV and the real `32k`/`64k` `NEEDLE` sweep. |
+
+## Real `32k`/`64k` `NEEDLE` sweep (`"velvet glacier"` recall)
+
+`--prompt NEEDLE --prompt-len <N> --max-tokens 32 --no-print-prompt
+--kv-dtype <dt>`; greedy, single RTX 4060 Ti (16 GB), all rows `rc=0`.
+`prompt_tokens` is `N + 2` (`32770` / `65546`); `kv_mib = kv_bytes_alloc / 1 MiB`.
+
+### Antes (`f16` KV)
+
+| Model | `prompt_len` | `kv_mib` | `prefill_ms` | `prefill_tok_s` | `decode_ms` | `decode_tok_s` | Recall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Qwen3.5-9B` | `32768` | `1025.50` | `701679.745` | `46.70` | `235.737` | `16.97` | **PASS** (`271, 861, 16612, 90533` → `velvet glacier`) |
+| `Qwen3.5-9B` | `65536` | `2050.00` | `2647758.556` | `24.76` | `382.243` | `10.46` | **PASS** (`271, 861, 16612, 90533` → `velvet glacier`) |
+| `Qwen2.5-7B` | `32768` | `1794.62` | `225721.273` | `145.18` | `940.761` | `34.02` | **PASS** (`The secret passphrase is velvet glacier.`) |
+| `Qwen2.5-14B` | `16384` | `3084.00` | `178985.474` | `91.59` | `1725.844` | `18.54` | **PASS** (`velvet glacier`) |
+| `Qwen2.5-14B` | `32768` | `6153.00` | `554851.987` | `59.06` | `2351.237` | `13.61` | **PASS** (`velvet glacier`) |
+
+`Qwen3.5-9B --kv-dtype q8_0` is **not supported** and fails closed:
+`--kv-dtype q8_0 is not supported for qwen35 models` (exit non-zero before GPU load).
+`Qwen2.5-14B 64k f16` was not run: KV alone is `12300.00 MiB` plus `~8.4 GiB`
+weights, exceeding the 16 GB card.
+
+### Después (`q8_0` KV)
+
+| Model | `prompt_len` | `kv_mib` | `prefill_ms` | `prefill_tok_s` | `decode_ms` | `decode_tok_s` | Recall |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Qwen2.5-7B` | `32768` | `1009.48` | `386923.259` | `84.69` | `1238.488` | `25.84` | **PASS** (`The secret passphrase is velvet glacier.`) |
+| `Qwen2.5-7B` | `65536` | `2017.97` | `1383283.023` | `47.38` | `1919.154` | `16.67` | **PASS** (`The secret passphrase is velvet glacier.`) |
+| `Qwen2.5-14B` | `32768` | `3461.06` | `784501.826` | `41.77` | `3455.261` | `9.26` | **PASS** (`velvet glacier`) |
+| `Qwen2.5-14B` | `65536` | `6918.75` | `2819157.264` | `23.25` | `5841.622` | `5.48` | **PASS** (`velvet glacier`) |
+
+`kv_mib` drops `-43.75%` vs `f16` (`7B 32k`: `1794.62 → 1009.48`;
+`14B 32k`: `6153.00 → 3461.06`). Recall is verbatim PASS at every row.
+
+### `Qwen2.5-14B` exact VRAM fit (16 GB RTX 4060 Ti)
+
+| Resident config | `kv_bytes_alloc` | `kv_mib` | `nvidia-smi memory.used` at load | Fit |
+|---|---:|---:|---:|---|
+| `ctx 16400 f16` | `3224371200` | `3075.00` | `11964 MiB` | PASS |
+| `ctx 32816 f16` | `6451888128` | `6153.00` | `15090 MiB` | PASS |
+| `ctx 32816 q8_0` | `3629187072` | `3461.06` | `12398 MiB` | PASS |
+| `ctx 65584 q8_0` | `7253065728` | `6917.06` | `15943 MiB` | PASS (tight, `~441 MiB` headroom) |
+
+## Regression check (Phase 23)
+
+| Check | Result |
+|---|---|
+| `Qwen2.5-7B + 0.5B` dual-GPU `k=6`, `P2` 64 tok, `f32` | `161.27 tok/s`, `gamma 0.7222`, `generated_ids` byte-identical to HEAD baseline (`diff` empty) |
+| `Qwen2.5-7B + 0.5B` dual-GPU `k=6`, `P2` 64 tok, `f16` | `162.24 tok/s`, `gamma 0.7222`, `generated_ids` byte-identical to HEAD baseline (`diff` empty) |
+| Live `hl-server` `P2` completion (`64` tok, `f16`) | `155.13 / 155.62 / 154.58 tok/s`, `gamma 0.7222` (`>= 150 tok/s`) |
+| Live `hl-server` `P2` completion (`64` tok, `f32`) | `153.20 tok/s`, `gamma 0.7222` (`>= 150 tok/s`) |
+| Live `hl-server` `SOLAR EN` (`491` prompt tokens, 64 tok, `f16`) | `171.11 tok/s`, `gamma 0.8154`, `finish: length`, HTML starts `<!DOCTYPE html>` (`>= 150 tok/s`) |
+| Live `hl-server` `SOLAR EN` (`491` prompt tokens, 64 tok, `f32`) | `167.45 tok/s`, `gamma 0.8154`, `finish: length`, HTML starts `<!DOCTYPE html>` (`>= 150 tok/s`) |
+| Spanish `La capital de Francia es` (`f16`/`f32`) | clean `París`, zero mojibake |
+| `0.5B`/`7B` greedy parity `f32`/`f16`/`q8_0` vs HEAD | `f32`/`f16` byte-identical; `q8_0` coherent and recalls `velvet glacier` |
+| Clean teardown | zero orphan `hl-runner` after `SIGTERM` |
+
 # Pure Helios (`.hl`) Phase 19 — Real `enable_thinking: false` Prefill + `Q5_K` `uvec4` Decode + Dual-GPU Sweeps
 
 `hl/server.hl` now implements real non-thinking assistant prefill

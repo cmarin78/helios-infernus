@@ -1,3 +1,98 @@
+# Pure Helios (`.hl`) Phase 19 — Real `enable_thinking: false` Prefill + `Q5_K` `uvec4` Decode + Dual-GPU Sweeps
+
+`hl/server.hl` now implements real non-thinking assistant prefill
+(`enable_thinking: false` or `chat_template_kwargs.enable_thinking: false`)
+by appending the exact Qwen3.5 non-thinking prefill
+(`<think>\n\n</think>\n\n`) after `<|im_start|>assistant\n`; the built-in UI
+`Fast (no think)` toggle sends `"enable_thinking": false` instead of mutating
+the user message with `/no_think`. `hl/runner.hl` adds `<think>`/`</think>`
+as atomic special-token candidates (GGUF IDs `248068`/`248069` on
+`Qwen3.5-9B`) so the prefill encodes as the real special tokens.
+
+Single-GPU `Qwen3.5-9B` decode gained **`+2.78%`** from a `q5_k_matvec`
+rewrite: 4 blocks per warp via 16-byte aligned `uvec4` loads (`4 x 176 B =
+704 B = 22` full 32-byte sectors) with explicit 4-way unroll. All
+`deltanet_step` experiments were null (`≤ +0.3%`) or broke greedy parity and
+were reverted; `shaders/deltanet_step.{comp,spv}` are byte-unchanged.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/server.hl` | Parses optional boolean `enable_thinking` (default `true`) and `chat_template_kwargs.enable_thinking`; top-level wins; bad types return `400`. When `false`, appends `<think>\n\n</think>\n\n` after `<|im_start|>assistant\n` (single-newline variant left a stray `</think>` token at generation start, so the GGUF chat template's exact two-newline prefill is used). UI `Fast (no think)` payload sends `enable_thinking: false` and no longer appends `/no_think`. |
+| `hl/runner.hl` | `tc_build` special-token candidate list adds `<think>` and `</think>` (ignored when absent from the vocabulary, e.g. `Qwen2.5`). |
+| `shaders/q5_k_matvec.comp` + `.spv` | 256-invocation / 4-rows-per-workgroup / two-warps-per-row mapping unchanged; each warp now handles 4 consecutive blocks at once (`block_sub = lane >> 3`, `s = lane & 7`, `g = s >> 1`, `hf = s & 1`) with aligned `uvec4` weight loads, 16 low + 16 high nibbles per lane and explicit 4-word unroll. Compiled with `glslangValidator -V --target-env vulkan1.0`, validated with `spirv-val --target-env vulkan1.0`. |
+| `hl/README_SERVER.md` | Documents `enable_thinking`, the updated `Fast` toggle, and the Phase 19 Antes vs Después tables for Tracks A/B/C. |
+
+## Verification evidence (Phase 19)
+
+- `HELIOS_GPU_BACKEND=vulkan helios check hl/server.hl` → `ok: hl/server.hl (35 functions, 0 diagnostics)`.
+- `HELIOS_GPU_BACKEND=vulkan helios check hl/runner.hl` → `ok: hl/runner.hl (169 functions, 0 diagnostics)`.
+- `spirv-val --target-env vulkan1.0 shaders/q5_k_matvec.spv`: PASS.
+- Build with matching runtime: `target/hl-runner` `2,786,160 B`, `target/hl-server` `953,472 B`.
+- Inline UI JS from `GET /` passes `node --check`.
+
+### Track A — `Qwen3.5-9B` real `enable_thinking: false` (live `hl-server`, `kv f16`, `ctx 8192`, P1, `max_tokens 1024`)
+
+| Mode | `finish` | tokens | wall | `tok/s` | `prefill_ms` | `<think>` | Starts |
+|---|---|---:|---:|---:|---:|---|---|
+| `enable_thinking: true` (default) | `stop` | `855` | `18.93 s` | `46.73` | `473.2` | yes | `<think>\nThinking Process:…` |
+| `enable_thinking: false` | `stop` | `73` | `1.65 s` | `47.69` | `72.7` | **no** | `The capital of France is **Paris**…` |
+| `chat_template_kwargs.enable_thinking: false` | `stop` | `73` | `1.64 s` | `47.99` | `72.8` | **no** | same |
+
+`855 → 73` tokens (`−91.5%`), `18.93 s → 1.65 s` (`11.5×`). Spanish solar
+HTML prompt starts directly with the answer, zero `<think>`/`</think>`.
+
+### Track B — Single-GPU `Qwen3.5-9B` `tok/s` (64-token decode, `hl-runner`, greedy)
+
+| Prompt | Antes `tok/s` | Después `tok/s` | Δ | Parity |
+|---|---:|---:|---:|---|
+| `P1` 64 tok | `47.45` | `48.79` | **`+2.82%`** | exact 64 IDs |
+| `P2` 64 tok | `47.44` | `48.62` | **`+2.49%`** | exact 64 IDs |
+| `SOLAR` prompt-text 64 tok | `47.40` | `48.72` | **`+2.78%`** | exact 64 IDs |
+| Live server `SOLAR` ES 1024 tok | `45.40 / 45.39` | `46.64 / 46.63` | **`+2.73%`** | byte-identical `sha256` `1c4d4e71f2aeed70` |
+
+Stub profiling (`P1` 64 tok): `q5_k_matvec ≈ 3.56 ms/tok` (~`17%`),
+`deltanet_step` MODE=1 `≈ 0.63 ms/tok` (~`3%`), MODE=0 `≈ 0`.
+
+### Track C — `Qwen3-30B-A3B` dual-GPU split (`--device 0 --split-device 1`, P1 64 tok)
+
+`card1` (RX 6700 XT) `power_dpm_force_performance_level` = **`auto`**
+(non-root cannot force `high`; `pp_dpm_sclk` idles at `500 MHz` and
+oscillates up to `2725 MHz`, so `dev1` varies run to run):
+
+| `--split-layer` | dev0 / dev1 | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` | `decode_ms` | `tok/s` |
+|---|---:|---:|---:|---:|---:|---:|
+| `28` | `28/20` | `5.905` | `12.335` | `0.193` | `1185.701` | `53.98` |
+| `29` (r1) | `29/19` | `6.183` | `9.594` | `0.200` | `1018.279` | `62.85` |
+| `29` (r2) | `29/19` | `6.078` | `11.290` | `0.112` | `1120.989` | `57.09` |
+| `30` (r1, auto) | `30/18` | `6.553` | `12.144` | `0.186` | `1206.583` | `53.04` |
+| `30` (r2, auto) | `30/18` | `6.633` | `12.370` | `0.187` | `1221.416` | `52.40` |
+| `31` | `31/17` | `6.623` | `11.878` | `0.185` | `1191.828` | `53.70` |
+| `32` | `32/16` | `6.972` | `14.600` | `0.190` | `1402.307` | `45.64` |
+
+All runs produced identical `generated_ids` (`sha256` prefix
+`77d240eb845ccb93`). Best measured point: `--split-layer 29`
+(`57.09–62.85 tok/s`). Live server auto split: ES `9` tok `55.76 tok/s`,
+then resident P1 `load_ms: 0` at `55.69 / 57.73 tok/s`.
+
+### Track C — `Qwen2.5-7B` + `0.5B` dual-GPU speculative `--draft-k`
+
+Live server, `--device 0 --draft 0.5B --draft-device 1`, `kv f16`, `ctx 8192`:
+
+| `--draft-k` | P1 (`7` tok) | Spanish (`64` tok) | P2 (`64` tok) | SOLAR ES (`664` tok) | SOLAR EN (`645` tok) |
+|---:|---|---|---|---|---|
+| `4` | `76.44` · `γ 0.500` | `93.30` · `γ 0.571` | `147.80` · `γ 0.787` | `125.51` · `γ 0.718` | `152.27` · `γ 0.843` |
+| `6` | **`83.64`** · `γ 0.500` | `82.78` · `γ 0.417` | **`150.41`** · `γ 0.680` | `125.01` · `γ 0.644` | **`159.84`** · `γ 0.770` (probe `161.35`) |
+| `8` | `66.45` · `γ 0.438` | `74.44` · `γ 0.407` | `136.52` · `γ 0.631` | `110.45` · `γ 0.575` | `150.15` · `γ 0.735` |
+
+`k=6` is best on P2 chat (`150.41`, prior table `134.9`) and on the 645-token
+English solar prompt (`159.84`, above the prior `154.5` baseline → no
+regression); `k=8` regresses everywhere. P1/Spanish/P2/SOLAR ES are
+greedy-identical across `k=4/6/8`.
+
+---
+
 # Pure Helios (`.hl`) Phase 15A — Batched Prefill for `qwen35` & `gemma4`
 
 Chunked batched prefill (`batch <= 16`) now covers both hybrid/native

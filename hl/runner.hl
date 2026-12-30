@@ -47,7 +47,7 @@ struct State {
     vocab: Integer,
     capacity: Integer,
     positions: Integer,
-    kv_f16: Integer,
+    kv_dtype: Integer,
     kv_sinks: Integer,
     kv_window: Integer,
     eps_bits: Integer,
@@ -65,6 +65,9 @@ struct State {
     sh_q4_ffn: Integer,
     sh_q4_qkv0: Integer,
     sh_q4_qkv1: Integer,
+    sh_q4_qkv0_qz: Integer,
+    sh_q4_qkv1_qz: Integer,
+    sh_qkv_qz: Integer,
     sh_rmsnorm: Integer,
     sh_attn: Integer,
     sh_argmax: Integer,
@@ -106,8 +109,8 @@ struct State {
     attn_out_buf: Integer,
     ffn_out_buf: Integer,
     scores: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     kv_staging: Integer,
     pages: Integer,
     out_norm: Integer,
@@ -206,6 +209,9 @@ struct ShaderSet {
     sh_q4_ffn: Integer,
     sh_q4_qkv0: Integer,
     sh_q4_qkv1: Integer,
+    sh_q4_qkv0_qz: Integer,
+    sh_q4_qkv1_qz: Integer,
+    sh_qkv_qz: Integer,
     sh_rmsnorm: Integer,
     sh_attn: Integer,
     sh_argmax: Integer,
@@ -230,6 +236,8 @@ struct Batch {
     mod_q8_mm: Integer,
     sh_rmsnorm: Integer,
     sh_rope: Integer,
+    sh_rope_q8w: Integer,
+    sh_rope_q8q: Integer,
     sh_attn: Integer,
     sh_argmax: Integer,
     sh_swiglu: Integer,
@@ -1084,21 +1092,31 @@ fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>, 
     return Ok(shader);
 }
 
-fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, need_moe: Boolean, kv_f16: Integer, device: Integer) -> Result<ShaderSet, Text> with sys, fs {
+fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, need_moe: Boolean, kv_dtype: Integer, device: Integer) -> Result<ShaderSet, Text> with sys, fs {
     let spec_nv: List<Integer> = [0];
     let spec_vq6: List<Integer> = [1];
     let spec_none: List<Integer> = [];
-    if kv_f16 != 0 {
+    if kv_dtype == 1 {
         spec_nv = [0, 1];
         spec_vq6 = [1, 1];
     }
+    if kv_dtype == 2 {
+        spec_nv = [0, 0, 1];
+        spec_vq6 = [1, 0, 1];
+    }
     let spec_attn: List<Integer> = [];
-    if kv_f16 != 0 {
+    if kv_dtype == 1 {
         spec_attn = [1];
     }
+    if kv_dtype == 2 {
+        spec_attn = [0, 1];
+    }
     let spec_q4qkv0: List<Integer> = [];
-    if kv_f16 != 0 {
+    if kv_dtype == 1 {
         spec_q4qkv0 = [0, 1];
+    }
+    if kv_dtype == 2 {
+        spec_q4qkv0 = [0, 0, 1];
     }
     let sh_matvec = 0;
     let sh_qkv = 0;
@@ -1108,6 +1126,9 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
     let sh_q4_ffn = 0;
     let sh_q4_qkv0 = 0;
     let sh_q4_qkv1 = 0;
+    let sh_q4_qkv0_qz = 0;
+    let sh_q4_qkv1_qz = 0;
+    let sh_qkv_qz = 0;
     let sh_qk_norm = 0;
     let sh_moe_router = 0;
     let sh_moe_q4k = 0;
@@ -1123,6 +1144,11 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_qkv = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_nv, device)?;
         sh_ffn = load_shader(spv_dir, "q8_0_ffn.spv", 16, spec_nv, device)?;
         shader_count = shader_count + 3;
+        if kv_dtype == 2 {
+            let spec_qz: List<Integer> = [0, 0, 2];
+            sh_qkv_qz = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_qz, device)?;
+            shader_count = shader_count + 1;
+        }
     }
     if need_q4 {
         sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none, device)?;
@@ -1130,6 +1156,13 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_q4_qkv0 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_q4qkv0, device)?;
         sh_q4_qkv1 = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_vq6, device)?;
         shader_count = shader_count + 4;
+        if kv_dtype == 2 {
+            let spec_qz0: List<Integer> = [0, 0, 2];
+            let spec_qz1: List<Integer> = [1, 0, 2];
+            sh_q4_qkv0_qz = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_qz0, device)?;
+            sh_q4_qkv1_qz = load_shader(spv_dir, "q4_k_qkv.spv", 32, spec_qz1, device)?;
+            shader_count = shader_count + 2;
+        }
     }
     if need_q6 {
         sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none, device)?;
@@ -1155,6 +1188,9 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_q4_ffn: sh_q4_ffn,
         sh_q4_qkv0: sh_q4_qkv0,
         sh_q4_qkv1: sh_q4_qkv1,
+        sh_q4_qkv0_qz: sh_q4_qkv0_qz,
+        sh_q4_qkv1_qz: sh_q4_qkv1_qz,
+        sh_qkv_qz: sh_qkv_qz,
         sh_rmsnorm: sh_rmsnorm,
         sh_attn: sh_attn,
         sh_argmax: sh_argmax,
@@ -1431,7 +1467,7 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 0, st.n_head)?;
             push::u32_le(st.push32, 4, st.n_head_kv)?;
             push::u32_le(st.push32, 8, st.head_dim)?;
-            push::u32_le(st.push32, 12, layer)?;
+            push::u32_le(st.push32, 12, 0)?;
             push::u32_le(st.push32, 16, st.capacity)?;
             push::u32_le(st.push32, 20, st.kv_dim)?;
             push::f32_le(st.push32, 24, eps)?;
@@ -1445,8 +1481,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                 st.k_norm_w[layer],
                 st.cos_tbl_gpu,
                 st.sin_tbl_gpu,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.kv_staging,
                 st.params_buf
             ], [qk_grid, 1, 1], st.push32)?;
@@ -1455,7 +1491,7 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 0, st.n_embd)?;
             push::u32_le(st.push32, 4, st.kv_dim)?;
             push::u32_le(st.push32, 8, st.head_dim)?;
-            push::u32_le(st.push32, 12, layer)?;
+            push::u32_le(st.push32, 12, 0)?;
             push::u32_le(st.push32, 16, 0)?;
             push::u32_le(st.push32, 20, st.capacity)?;
             push::f32_le(st.push32, 24, eps)?;
@@ -1472,8 +1508,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                     st.act_q,
                     st.cos_buf,
                     st.sin_buf,
-                    st.kv_keys,
-                    st.kv_values,
+                    st.kv_keys_layers[layer],
+                    st.kv_values_layers[layer],
                     st.kv_staging,
                     st.q_b[layer],
                     st.k_b[layer],
@@ -1490,8 +1526,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                     st.act_q,
                     st.cos_buf,
                     st.sin_buf,
-                    st.kv_keys,
-                    st.kv_values,
+                    st.kv_keys_layers[layer],
+                    st.kv_values_layers[layer],
                     st.kv_staging,
                     st.q_b[layer],
                     st.k_b[layer],
@@ -1511,8 +1547,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                     st.act_q,
                     st.cos_buf,
                     st.sin_buf,
-                    st.kv_keys,
-                    st.kv_values,
+                    st.kv_keys_layers[layer],
+                    st.kv_values_layers[layer],
                     st.kv_staging,
                     st.q_b[layer],
                     st.k_b[layer],
@@ -1525,6 +1561,72 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             } else {
                 return Error("runner: unsupported qkv layer mode");
             }
+            if st.kv_dtype == 2 {
+                std::gpu::cmd_barrier(cmd)?;
+                let qz_grid_q4 = (2 * (st.kv_dim / 32) + 3) / 4;
+                let qz_grid_q8 = (2 * (st.kv_dim / 32) + 7) / 8;
+                if qkv_mode == 0 {
+                    std::gpu::cmd_dispatch(cmd, st.sh_qkv_qz, [
+                        st.q_w[layer],
+                        st.k_w[layer],
+                        st.v_w[layer],
+                        st.x_buf,
+                        st.attn_norm[layer],
+                        st.act_q,
+                        st.cos_buf,
+                        st.sin_buf,
+                        st.kv_keys_layers[layer],
+                        st.kv_values_layers[layer],
+                        st.kv_staging,
+                        st.q_b[layer],
+                        st.k_b[layer],
+                        st.v_b[layer],
+                        st.params_buf
+                    ], [qz_grid_q8, 1, 1], st.push32)?;
+                } else if qkv_mode == 1 {
+                    std::gpu::cmd_dispatch(cmd, st.sh_q4_qkv0_qz, [
+                        st.q_w[layer],
+                        st.k_w[layer],
+                        st.v_w[layer],
+                        st.x_buf,
+                        st.attn_norm[layer],
+                        st.act_q,
+                        st.cos_buf,
+                        st.sin_buf,
+                        st.kv_keys_layers[layer],
+                        st.kv_values_layers[layer],
+                        st.kv_staging,
+                        st.q_b[layer],
+                        st.k_b[layer],
+                        st.v_b[layer],
+                        st.params_buf,
+                        st.q_w[layer],
+                        st.k_w[layer],
+                        st.v_w[layer]
+                    ], [qz_grid_q4, 1, 1], st.push32)?;
+                } else {
+                    std::gpu::cmd_dispatch(cmd, st.sh_q4_qkv1_qz, [
+                        st.q_w[layer],
+                        st.k_w[layer],
+                        st.v_w[layer],
+                        st.x_buf,
+                        st.attn_norm[layer],
+                        st.act_q,
+                        st.cos_buf,
+                        st.sin_buf,
+                        st.kv_keys_layers[layer],
+                        st.kv_values_layers[layer],
+                        st.kv_staging,
+                        st.q_b[layer],
+                        st.k_b[layer],
+                        st.v_b[layer],
+                        st.params_buf,
+                        st.q_w[layer],
+                        st.k_w[layer],
+                        st.v_w[layer]
+                    ], [qz_grid_q4, 1, 1], st.push32)?;
+                }
+            }
             std::gpu::cmd_barrier(cmd)?;
         }
 
@@ -1532,15 +1634,15 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
         push::u32_le(st.push32, 4, st.n_head_kv)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
         push::u32_le(st.push32, 12, st.kv_dim)?;
-        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 16, 0)?;
         push::u32_le(st.push32, 20, st.capacity)?;
         push::f32_le(st.push32, 28, scale)?;
         if attn_splits <= 1 {
             push::u32_le(st.push32, 24, 0)?;
             std::gpu::cmd_dispatch(cmd, st.sh_attn, [
                 st.act_q,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.pages,
                 st.scores,
                 st.attn_out_buf,
@@ -1551,8 +1653,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 24, 1 + attn_splits * 65536)?;
             std::gpu::cmd_dispatch(cmd, st.sh_attn, [
                 st.act_q,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.pages,
                 st.scores,
                 st.attn_out_buf,
@@ -1562,8 +1664,8 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 24, 2 + attn_splits * 65536)?;
             std::gpu::cmd_dispatch(cmd, st.sh_attn, [
                 st.act_q,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.pages,
                 st.scores,
                 st.attn_out_buf,
@@ -1900,8 +2002,8 @@ struct Bufs {
     route_w: Integer,
     moe_hidden: Integer,
     scores: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     kv_staging: Integer,
     pages: Integer
 }
@@ -2047,7 +2149,7 @@ fn scan_needs(g: gguf::GgufInfo) -> Needs {
     return record Needs { q8: q8, q4: q4, q6: q6, q5: q5 };
 }
 
-fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, device: Integer) -> Result<Bufs, Text> with sys, fs {
+fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, device: Integer) -> Result<Bufs, Text> with sys, fs {
     let kvn = kv_layers;
     if kvn < 1 {
         kvn = 1;
@@ -2096,11 +2198,21 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     }
     let scores = alloc_gpu_zero(g.n_head * 32 * (g.head_dim + 2) * 4, device)?;
     let kv_elem_bytes = 4;
-    if kv_f16 != 0 {
+    if kv_dtype == 1 {
         kv_elem_bytes = 2;
     }
-    let kv_keys = alloc_gpu_zero(kvn * capacity * g.kv_dim * kv_elem_bytes, device)?;
-    let kv_values = alloc_gpu_zero(kvn * capacity * g.kv_dim * kv_elem_bytes, device)?;
+    let kv_layer_bytes = capacity * g.kv_dim * kv_elem_bytes;
+    if kv_dtype == 2 {
+        kv_layer_bytes = capacity * (g.kv_dim / 32) * 36;
+    }
+    let kv_keys_layers: List<Integer> = [];
+    let kv_values_layers: List<Integer> = [];
+    let kv_li = 0;
+    while kv_li < kvn {
+        std::list::push(kv_keys_layers, alloc_gpu_zero(kv_layer_bytes, device)?);
+        std::list::push(kv_values_layers, alloc_gpu_zero(kv_layer_bytes, device)?);
+        kv_li = kv_li + 1;
+    }
     let kv_staging = alloc_gpu_zero(kvn * 2 * g.kv_dim * 4, device)?;
     let page_slots = capacity;
     if num_positions > page_slots {
@@ -2145,8 +2257,8 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
         route_w: route_w,
         moe_hidden: moe_hidden,
         scores: scores,
-        kv_keys: kv_keys,
-        kv_values: kv_values,
+        kv_keys_layers: kv_keys_layers,
+        kv_values_layers: kv_values_layers,
         kv_staging: kv_staging,
         pages: pages
     });
@@ -2183,7 +2295,7 @@ fn default_moe_data(g: gguf::GgufInfo, bf: Bufs, sh: ShaderSet) -> MoeData {
     };
 }
 
-fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer, device: Integer, er: EmbedRes, md: MoeData) -> State {
+fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer, device: Integer, er: EmbedRes, md: MoeData) -> State {
     return record State {
         device: device,
         n_layer: std::list::len(ld.q_w),
@@ -2202,7 +2314,7 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         vocab: g.vocab,
         capacity: capacity,
         positions: positions,
-        kv_f16: kv_f16,
+        kv_dtype: kv_dtype,
         kv_sinks: kv_sinks,
         kv_window: kv_window,
         eps_bits: g.eps_bits,
@@ -2220,6 +2332,9 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         sh_q4_ffn: sh.sh_q4_ffn,
         sh_q4_qkv0: sh.sh_q4_qkv0,
         sh_q4_qkv1: sh.sh_q4_qkv1,
+        sh_q4_qkv0_qz: sh.sh_q4_qkv0_qz,
+        sh_q4_qkv1_qz: sh.sh_q4_qkv1_qz,
+        sh_qkv_qz: sh.sh_qkv_qz,
         sh_rmsnorm: sh.sh_rmsnorm,
         sh_attn: sh.sh_attn,
         sh_argmax: sh.sh_argmax,
@@ -2252,8 +2367,8 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         attn_out_buf: bf.attn_out_buf,
         ffn_out_buf: bf.ffn_out_buf,
         scores: bf.scores,
-        kv_keys: bf.kv_keys,
-        kv_values: bf.kv_values,
+        kv_keys_layers: bf.kv_keys_layers,
+        kv_values_layers: bf.kv_values_layers,
         kv_staging: bf.kv_staging,
         pages: bf.pages,
         out_norm: out_norm,
@@ -2353,8 +2468,8 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
         std::gpu::buffer_free(st.moe_hidden)?;
     }
     std::gpu::buffer_free(st.scores)?;
-    std::gpu::buffer_free(st.kv_keys)?;
-    std::gpu::buffer_free(st.kv_values)?;
+    free_gpu_list(st.kv_keys_layers)?;
+    free_gpu_list(st.kv_values_layers)?;
     std::gpu::buffer_free(st.kv_staging)?;
     std::gpu::buffer_free(st.pages)?;
     if st.sh_matvec != 0 {
@@ -2380,6 +2495,15 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     }
     if st.sh_q4_qkv1 != 0 {
         std::gpu::shader_free(st.sh_q4_qkv1)?;
+    }
+    if st.sh_q4_qkv0_qz != 0 {
+        std::gpu::shader_free(st.sh_q4_qkv0_qz)?;
+    }
+    if st.sh_q4_qkv1_qz != 0 {
+        std::gpu::shader_free(st.sh_q4_qkv1_qz)?;
+    }
+    if st.sh_qkv_qz != 0 {
+        std::gpu::shader_free(st.sh_qkv_qz)?;
     }
     if st.sh_qk_norm != 0 {
         std::gpu::shader_free(st.sh_qk_norm)?;
@@ -6513,8 +6637,10 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
                 kv_f16 = 0;
             } else if v == "f16" {
                 kv_f16 = 1;
+            } else if v == "q8_0" {
+                kv_f16 = 2;
             } else {
-                return Error(std::text::concat("--kv-dtype must be f32 or f16: ", v));
+                return Error(std::text::concat("--kv-dtype must be f32, f16 or q8_0: ", v));
             }
         } else if a == "--kv-sinks" {
             i = i + 1;
@@ -6973,8 +7099,11 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     let device = st.device;
     let spec_empty: List<Integer> = [];
     let spec_kv: List<Integer> = [];
-    if st.kv_f16 != 0 {
+    if st.kv_dtype == 1 {
         spec_kv = [1];
+    }
+    if st.kv_dtype == 2 {
+        spec_kv = [0, 1];
     }
     let sh_q4_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
     let sh_q6_mm: List<Integer> = std::list::repeat(bmax + 1, 0);
@@ -7016,6 +7145,14 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     }
     let sh_rmsnorm = load_shader(spv_dir, "batch_rmsnorm.spv", 16, spec_empty, device)?;
     let sh_rope = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_kv, device)?;
+    let sh_rope_q8w = 0;
+    let sh_rope_q8q = 0;
+    if st.kv_dtype == 2 {
+        let spec_q8w: List<Integer> = [0, 1];
+        let spec_q8q: List<Integer> = [0, 2];
+        sh_rope_q8w = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_q8w, device)?;
+        sh_rope_q8q = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_q8q, device)?;
+    }
     let sh_attn = load_shader(spv_dir, "batch_attn.spv", 32, spec_kv, device)?;
     let sh_argmax_b = load_shader(spv_dir, "batch_argmax.spv", 16, spec_empty, device)?;
     let spec_none: List<Integer> = [];
@@ -7086,6 +7223,8 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
         mod_q8_mm: mod_q8,
         sh_rmsnorm: sh_rmsnorm,
         sh_rope: sh_rope,
+        sh_rope_q8w: sh_rope_q8w,
+        sh_rope_q8q: sh_rope_q8q,
         sh_attn: sh_attn,
         sh_argmax: sh_argmax_b,
         sh_swiglu: sh_swiglu,
@@ -7187,24 +7326,32 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer, with_head: Boolean) -> 
         push::u32_le(st.push32, 0, st.n_embd)?;
         push::u32_le(st.push32, 4, st.kv_dim)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
-        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 12, 0)?;
         push::u32_le(st.push32, 16, st.capacity)?;
         push::u32_le(st.push32, 20, batch)?;
         push::u32_le(st.push32, 24, 0)?;
         push::u32_le(st.push32, 28, 0)?;
-        std::gpu::cmd_dispatch(cmd, b.sh_rope, [b.q_batch, b.k_batch, b.v_batch, b.cos_gpu, b.sin_gpu, st.kv_keys, st.kv_values, b.bparams_buf], [rope_wg, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
+        if st.kv_dtype == 2 {
+            std::gpu::cmd_dispatch(cmd, b.sh_rope_q8w, [b.q_batch, b.k_batch, b.v_batch, b.cos_gpu, b.sin_gpu, st.kv_keys_layers[layer], st.kv_values_layers[layer], b.bparams_buf], [rope_wg, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            let qz_grid = (batch * 2 * (st.kv_dim / 32) + 3) / 4;
+            std::gpu::cmd_dispatch(cmd, b.sh_rope_q8q, [b.q_batch, b.k_batch, b.v_batch, b.cos_gpu, b.sin_gpu, st.kv_keys_layers[layer], st.kv_values_layers[layer], b.bparams_buf], [qz_grid, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        } else {
+            std::gpu::cmd_dispatch(cmd, b.sh_rope, [b.q_batch, b.k_batch, b.v_batch, b.cos_gpu, b.sin_gpu, st.kv_keys_layers[layer], st.kv_values_layers[layer], b.bparams_buf], [rope_wg, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
 
         // 4. Batched causal GQA attention over the shared KV cache.
         push::u32_le(st.push32, 0, st.n_head)?;
         push::u32_le(st.push32, 4, st.n_head_kv)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
         push::u32_le(st.push32, 12, st.kv_dim)?;
-        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 16, 0)?;
         push::u32_le(st.push32, 20, st.capacity)?;
         push::u32_le(st.push32, 24, st.n_embd)?;
         push::f32_le(st.push32, 28, scale)?;
-        std::gpu::cmd_dispatch(cmd, b.sh_attn, [b.q_batch, st.kv_keys, st.kv_values, st.pages, b.scores_batch, b.attn_batch, b.bparams_buf], [st.n_head_kv, batch, 1], st.push32)?;
+        std::gpu::cmd_dispatch(cmd, b.sh_attn, [b.q_batch, st.kv_keys_layers[layer], st.kv_values_layers[layer], st.pages, b.scores_batch, b.attn_batch, b.bparams_buf], [st.n_head_kv, batch, 1], st.push32)?;
         std::gpu::cmd_barrier(cmd)?;
 
         // 5. Batched attention output projection + residual.
@@ -7306,7 +7453,7 @@ fn record_batch_moe_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, 
         push::u32_le(st.push32, 0, st.n_head)?;
         push::u32_le(st.push32, 4, st.n_head_kv)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
-        push::u32_le(st.push32, 12, layer)?;
+        push::u32_le(st.push32, 12, 0)?;
         push::u32_le(st.push32, 16, st.capacity)?;
         push::u32_le(st.push32, 20, st.kv_dim)?;
         push::f32_le(st.push32, 24, eps)?;
@@ -7320,8 +7467,8 @@ fn record_batch_moe_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, 
             st.k_norm_w[layer],
             st.cos_tbl_gpu,
             st.sin_tbl_gpu,
-            st.kv_keys,
-            st.kv_values,
+            st.kv_keys_layers[layer],
+            st.kv_values_layers[layer],
             st.kv_staging,
             b.bparams_buf
         ], [qk_grid, 1, 1], st.push32)?;
@@ -7331,14 +7478,14 @@ fn record_batch_moe_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, 
         push::u32_le(st.push32, 4, st.n_head_kv)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
         push::u32_le(st.push32, 12, st.kv_dim)?;
-        push::u32_le(st.push32, 16, layer)?;
+        push::u32_le(st.push32, 16, 0)?;
         push::u32_le(st.push32, 20, st.capacity)?;
         push::u32_le(st.push32, 24, st.q_dim)?;
         push::f32_le(st.push32, 28, scale)?;
         std::gpu::cmd_dispatch(cmd, b.sh_attn, [
             b.q_batch,
-            st.kv_keys,
-            st.kv_values,
+            st.kv_keys_layers[layer],
+            st.kv_values_layers[layer],
             st.pages,
             b.scores_batch,
             b.attn_batch,
@@ -7667,6 +7814,12 @@ fn free_batch(b: Batch) -> Result<Boolean, Text> with sys, fs {
     }
     std::gpu::shader_free(b.sh_rmsnorm)?;
     std::gpu::shader_free(b.sh_rope)?;
+    if b.sh_rope_q8w != 0 {
+        std::gpu::shader_free(b.sh_rope_q8w)?;
+    }
+    if b.sh_rope_q8q != 0 {
+        std::gpu::shader_free(b.sh_rope_q8q)?;
+    }
     std::gpu::shader_free(b.sh_attn)?;
     std::gpu::shader_free(b.sh_argmax)?;
     std::gpu::shader_free(b.sh_swiglu)?;
@@ -7730,7 +7883,7 @@ fn free_loaded(lm: LoadedModel) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, use_gpu_embed: Boolean) -> Result<LoadedModel, Text> with sys, fs {
+fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, use_gpu_embed: Boolean) -> Result<LoadedModel, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let argmax_spv = argmax_spv_path();
     let mm = std::bytes::from_mmap(model_path)?;
@@ -7756,9 +7909,9 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
     let i_onorm = require_tensor(g.names, "output_norm.weight")?;
 
     let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, false, kv_f16, device)?;
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, false, kv_dtype, device)?;
     print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(sh.count))));
-    let bf = alloc_bufs(g, g.n_layer, capacity, positions, kv_f16, kv_sinks, kv_window, device)?;
+    let bf = alloc_bufs(g, g.n_layer, capacity, positions, kv_dtype, kv_sinks, kv_window, device)?;
     let ld = upload_layer_range(mm, g, 0, g.n_layer, device)?;
     let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], out_kind, "output.weight", device)?;
     let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
@@ -7793,7 +7946,7 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
             er_ready = record EmbedRes { shader: esh, emb_buf: eb, tok_buf: tb, tok_host: th };
         }
     }
-    let st = make_state(g, meta, mm, capacity, positions, kv_f16, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out, device, er_ready, default_moe_data(g, bf, sh));
+    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out, device, er_ready, default_moe_data(g, bf, sh));
     let fwd_cmd = record_forward(st, true)?;
     std::gpu::cmd_submit_wait(fwd_cmd)?;
     print(std::text::concat(label, "replayable_forward_cmds: 1"));
@@ -7805,7 +7958,7 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
     });
 }
 
-fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integer, layer_end: Integer, with_head: Boolean, capacity: Integer, positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean) -> Result<LoadedModel, Text> with sys, fs {
+fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integer, layer_end: Integer, with_head: Boolean, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean) -> Result<LoadedModel, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let argmax_spv = argmax_spv_path();
     let mm = std::bytes::from_mmap(model_path)?;
@@ -7828,9 +7981,9 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
     let meta = validate_model(g)?;
     let out_kind = meta.out_kind;
     let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, true, kv_f16, device)?;
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, true, kv_dtype, device)?;
     print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(sh.count))));
-    let bf = alloc_bufs(g, layer_end - layer_start, capacity, positions, kv_f16, kv_sinks, kv_window, device)?;
+    let bf = alloc_bufs(g, layer_end - layer_start, capacity, positions, kv_dtype, kv_sinks, kv_window, device)?;
     let ld = upload_layer_range_moe(mm, g, layer_start, layer_end, device)?;
     let out_w = 0;
     let out_norm = 0;
@@ -7897,7 +8050,7 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
         k_kind: ld.k_kind,
         v_kind: ld.v_kind
     };
-    let st = make_state(g, meta, mm, capacity, positions, kv_f16, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, out_logits, out_argmax, device, er, md);
+    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, out_logits, out_argmax, device, er, md);
     let split_head = profile_head && with_head;
     let head_cmd = 0;
     if split_head {
@@ -7918,11 +8071,11 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
     });
 }
 
-fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, split_device: Integer, split_layer: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean) -> Result<LoadedModel, Text> with sys, fs {
+fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, split_device: Integer, split_layer: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean) -> Result<LoadedModel, Text> with sys, fs {
     if is_moe != 0 {
-        return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_f16, kv_sinks, kv_window, profile_head);
+        return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head);
     }
-    return load_model(model_path, "", device, capacity, positions, kv_f16, kv_sinks, kv_window, false);
+    return load_model(model_path, "", device, capacity, positions, kv_dtype, kv_sinks, kv_window, false);
 }
 
 fn q35_reset_state(st: Q35State) -> Result<Boolean, Text> with sys, fs {
@@ -8456,12 +8609,34 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let draft_device = args.draft_device;
     let split_device_arg = args.split_device;
     let split_layer_arg = args.split_layer;
-    let kv_f16 = args.kv_f16;
+    let kv_dtype = args.kv_f16;
     let kv_sinks = args.kv_sinks;
     let kv_window = args.kv_window;
     let profile_head = args.profile_head;
     let probe_mm = std::bytes::from_mmap(model_path)?;
     let probe_g = gguf::parse(probe_mm)?;
+    if kv_dtype == 2 {
+        if probe_g.arch_qwen35 != 0 {
+            std::bytes::free(probe_mm)?;
+            return Error("--kv-dtype q8_0 is not supported for qwen35 models");
+        }
+        if probe_g.arch_gemma4 != 0 {
+            std::bytes::free(probe_mm)?;
+            return Error("--kv-dtype q8_0 is not supported for gemma4 models");
+        }
+        if probe_g.arch_moe != 0 {
+            std::bytes::free(probe_mm)?;
+            return Error("--kv-dtype q8_0 is not supported for qwen3moe models");
+        }
+        if probe_g.head_dim % 32 != 0 {
+            std::bytes::free(probe_mm)?;
+            return Error("--kv-dtype q8_0 requires head_dim to be a multiple of 32");
+        }
+        if probe_g.kv_dim % 32 != 0 {
+            std::bytes::free(probe_mm)?;
+            return Error("--kv-dtype q8_0 requires kv_dim to be a multiple of 32");
+        }
+    }
     if probe_g.arch_qwen35 != 0 {
         std::bytes::free(probe_mm)?;
         return q35_run(args);
@@ -8566,7 +8741,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             // deviate when the sysfs VRAM report says this split would not
             // fit (head + tail layers on split_device, prefix on device).
             let kv_elem_b = 4;
-            if kv_f16 != 0 {
+            if kv_dtype == 1 {
                 kv_elem_b = 2;
             }
             let kv_per_layer = 2 * probe_kv_dim * capacity * kv_elem_b;
@@ -8634,13 +8809,13 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     }
 
     let t_start = std::datetime::monotonic_ns();
-    let main = load_entry(model_path, "d0_", device, is_moe, split_device, split_layer, capacity, positions, kv_f16, kv_sinks, kv_window, profile_head)?;
+    let main = load_entry(model_path, "d0_", device, is_moe, split_device, split_layer, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head)?;
     let st = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
     let s1 = main;
     if is_moe != 0 {
-        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_f16, kv_sinks, kv_window, profile_head)?;
+        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head)?;
     }
 
     let batch = record Batch {
@@ -8652,6 +8827,8 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         mod_q8_mm: 0,
         sh_rmsnorm: 0,
         sh_rope: 0,
+        sh_rope_q8w: 0,
+        sh_rope_q8q: 0,
         sh_attn: 0,
         sh_argmax: 0,
         sh_swiglu: 0,
@@ -8696,7 +8873,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let draft_cmd = fwd_cmd;
     let draft_batch = batch;
     if has_draft {
-        let draft_loaded = load_model(draft_path, "draft_", draft_device, capacity, positions, kv_f16, kv_sinks, kv_window, true)?;
+        let draft_loaded = load_model(draft_path, "draft_", draft_device, capacity, positions, kv_dtype, kv_sinks, kv_window, true)?;
         draft_state = draft_loaded.st;
         draft_cmd = draft_loaded.fwd_cmd;
         let draft_g = draft_loaded.g;
@@ -8753,17 +8930,25 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         }
     }
     let kv_dtype_name = "f32";
-    if st.kv_f16 != 0 {
+    if st.kv_dtype == 1 {
         kv_dtype_name = "f16";
+    }
+    if st.kv_dtype == 2 {
+        kv_dtype_name = "q8_0";
     }
     print(std::text::concat("kv_dtype: ", kv_dtype_name));
     print(std::text::concat("kv_sinks: ", std::text::from_int(kv_sinks)));
     print(std::text::concat("kv_window: ", std::text::from_int(kv_window)));
     let kv_elem_b = 4;
-    if st.kv_f16 != 0 {
+    if st.kv_dtype == 1 {
         kv_elem_b = 2;
     }
-    let kv_bytes_alloc = 2 * n_layer_total * st.kv_dim * capacity * kv_elem_b;
+    let kv_bytes_alloc = 0;
+    if st.kv_dtype == 2 {
+        kv_bytes_alloc = 2 * n_layer_total * (st.kv_dim / 32) * 36 * capacity;
+    } else {
+        kv_bytes_alloc = 2 * n_layer_total * st.kv_dim * capacity * kv_elem_b;
+    }
     print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
     if is_moe != 0 {
         let kv0 = 2 * split_layer * st.kv_dim * capacity * kv_elem_b;

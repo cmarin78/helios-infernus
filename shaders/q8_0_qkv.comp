@@ -20,6 +20,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPLIT = 1u;
 layout(constant_id = 1) const uint KV_F16 = 0u;
+layout(constant_id = 2) const uint KV_Q8 = 0u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
 layout(std430, binding = 1) readonly buffer KWeights { uint words_k[]; };
@@ -31,7 +32,7 @@ layout(std430, binding = 6) readonly buffer Cos { float cosv[]; };
 layout(std430, binding = 7) readonly buffer Sin { float sinv[]; };
 layout(std430, binding = 8) writeonly buffer KeyCache { uint keys[]; };
 layout(std430, binding = 9) writeonly buffer ValueCache { uint values[]; };
-layout(std430, binding = 10) writeonly buffer KvStaging { float staging[]; };
+layout(std430, binding = 10) buffer KvStaging { float staging[]; };
 layout(std430, binding = 11) readonly buffer BiasQ { float bias_q[]; };
 layout(std430, binding = 12) readonly buffer BiasK { float bias_k[]; };
 layout(std430, binding = 13) readonly buffer BiasV { float bias_v[]; };
@@ -50,6 +51,7 @@ layout(push_constant) uniform Params {
 
 shared float partial[512];
 shared float combine[16];
+shared int qsh[256];
 
 vec4 decode_q8(uint qw, float d) {
     return vec4(
@@ -60,7 +62,68 @@ vec4 decode_q8(uint qw, float d) {
     ) * d;
 }
 
+// KV_Q8 == 2: quantize the per-layer f32 staging row written by the compute
+// pass into 36-byte Q8_0 blocks (word 0 = f16 scale, words 1..8 = 32 int8).
+void quantize_staging() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint blocks_one = p.kv_dim >> 5u;
+    uint block_id = gl_WorkGroupID.x * 8u + warp;
+    bool is_v = block_id >= blocks_one;
+    uint b_in = is_v ? block_id - blocks_one : block_id;
+    bool blk_active = block_id < 2u * blocks_one;
+    float x = 0.0;
+    if (blk_active) {
+        uint st = p.layer * 2u * p.kv_dim
+            + (is_v ? p.kv_dim : 0u) + b_in * 32u + lane;
+        x = staging[st];
+    }
+    partial[lid] = abs(x);
+    barrier();
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            partial[warp * 32u + lane] = max(
+                partial[warp * 32u + lane],
+                partial[warp * 32u + lane + off]
+            );
+        }
+        barrier();
+    }
+    float sf = unpackHalf2x16(
+        packHalf2x16(vec2(partial[warp * 32u] / 127.0, 0.0))
+    ).x;
+    int qi = 0;
+    if (sf > 0.0) {
+        qi = int(round(x / sf));
+        if (qi > 127) { qi = 127; }
+        if (qi < -127) { qi = -127; }
+    }
+    qsh[lid] = qi;
+    barrier();
+    if (blk_active) {
+        uint page = params[0];
+        uint wbase = ((p.layer * p.capacity + page) * blocks_one + b_in) * 9u;
+        if (lane == 0u) {
+            if (is_v) { values[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+            else { keys[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+        }
+        if ((lane & 3u) == 0u) {
+            uint word = (uint(qsh[lid]) & 0xffu)
+                | ((uint(qsh[lid + 1u]) & 0xffu) << 8u)
+                | ((uint(qsh[lid + 2u]) & 0xffu) << 16u)
+                | ((uint(qsh[lid + 3u]) & 0xffu) << 24u);
+            if (is_v) { values[wbase + 1u + (lane >> 2u)] = word; }
+            else { keys[wbase + 1u + (lane >> 2u)] = word; }
+        }
+    }
+}
+
 void main() {
+    if (KV_Q8 >= 2u) {
+        quantize_staging();
+        return;
+    }
     uint lid = gl_LocalInvocationID.x;
     uint warp = lid >> 5u;
     uint lane = lid & 31u;
@@ -190,13 +253,15 @@ void main() {
             float s = sinv[i];
             float oa = va * c - vb * s;
             float ob = vb * c + va * s;
-            if (KV_F16 != 0u) {
-                uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
-                keys[base16 + pidx] = packHalf2x16(vec2(oa, ob));
-            } else {
-                uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
-                keys[base + row_a] = floatBitsToUint(oa);
-                keys[base + row_b] = floatBitsToUint(ob);
+            if (KV_Q8 == 0u) {
+                if (KV_F16 != 0u) {
+                    uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
+                    keys[base16 + pidx] = packHalf2x16(vec2(oa, ob));
+                } else {
+                    uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
+                    keys[base + row_a] = floatBitsToUint(oa);
+                    keys[base + row_b] = floatBitsToUint(ob);
+                }
             }
             uint st = p.layer * 2u * p.kv_dim;
             staging[st + row_a] = oa;
@@ -206,13 +271,15 @@ void main() {
                 va += bias_v[row_a];
                 vb += bias_v[row_b];
             }
-            if (KV_F16 != 0u) {
-                uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
-                values[base16 + pidx] = packHalf2x16(vec2(va, vb));
-            } else {
-                uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
-                values[base + row_a] = floatBitsToUint(va);
-                values[base + row_b] = floatBitsToUint(vb);
+            if (KV_Q8 == 0u) {
+                if (KV_F16 != 0u) {
+                    uint base16 = (p.layer * p.capacity + page_here) * (p.kv_dim >> 1u);
+                    values[base16 + pidx] = packHalf2x16(vec2(va, vb));
+                } else {
+                    uint base = (p.layer * p.capacity + page_here) * p.kv_dim;
+                    values[base + row_a] = floatBitsToUint(va);
+                    values[base + row_b] = floatBitsToUint(vb);
+                }
             }
             uint st = p.layer * 2u * p.kv_dim + p.kv_dim;
             staging[st + row_a] = va;

@@ -48,7 +48,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--port` | `18090` | Listener port, fail-closed in `1..=65535`. |
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
-| `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32` or `f16`. |
+| `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32`, `f16` or `q8_0`. `q8_0` is `qwen2`-only (`Qwen2.5-7B`/`14B`); `qwen35`, `gemma4`, `qwen3moe` and non-32-divisible head/kv dims fail closed in the runner. |
 | `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
@@ -686,6 +686,28 @@ curl -sS -w '\nHTTP_STATUS:%{http_code}\n' \
   -H 'Content-Type: application/json' -d '{bad'
 curl -sS "$H/health"
 ```
+
+### Phase 23 — `q8_0` KV cache + `32k`/`64k` `NEEDLE` sweep
+
+`hl/server.hl` now accepts `--kv-dtype q8_0` and forwards it to the resident
+`hl-runner`; `f32` and `f16` server behavior is unchanged. `q8_0` uses
+`36 B` per 32-element block (`f16` scale + 32 `int8`), `-43.75%` KV bytes vs
+`f16`; `qwen2` only (fail-closed otherwise).
+
+| Check | Result |
+|---|---|
+| `Qwen2.5-7B + 0.5B` dual-GPU `k=6`, `P2` 64 tok, `f16` | `162.24 tok/s`, `gamma 0.7222`, `generated_ids` byte-identical to baseline |
+| `Qwen2.5-7B + 0.5B` dual-GPU `k=6`, `P2` 64 tok, `f32` | `161.27 tok/s`, `gamma 0.7222`, `generated_ids` byte-identical to baseline |
+| Live `P2` completion (`64` tok, `f16`/`f32`) | `155.13 / 155.62 / 154.58` (`f16`), `153.20` (`f32`) tok/s, `gamma 0.7222` |
+| `SOLAR EN` (`491` prompt tokens, 64 tok, `f16`) | `171.11 tok/s`, `gamma 0.8154`, `finish: length`, HTML starts `<!DOCTYPE html>` |
+| `SOLAR EN` (`491` prompt tokens, 64 tok, `f32`) | `167.45 tok/s`, `gamma 0.8154`, `finish: length`, HTML starts `<!DOCTYPE html>` |
+| Spanish `La capital de Francia es` | clean `París` (no mojibake) |
+| `SIGTERM` teardown | zero orphan `hl-runner` processes |
+
+Real `32k`/`64k` `NEEDLE` sweep (`"velvet glacier"` recall) tables live in
+`hl/README.md` (Phase 23): `Qwen3.5-9B 32k/64k f16` (`q8_0` fail-closed),
+`Qwen2.5-7B 32k f16 / 32k q8_0 / 64k q8_0`, and `Qwen2.5-14B 16k f16 /
+32k f16 / 32k q8_0 / 64k q8_0` (exact VRAM fit `15,943 MiB` at `64k q8_0`).
 
 ### Phase 22 — True token-by-token SSE streaming (`respond_stream_*`)
 

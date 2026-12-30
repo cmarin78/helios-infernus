@@ -1,7 +1,8 @@
 # `hl/server.hl` — Pure Helios Resident OpenAI-Compatible Server
 
 Standalone HTTP/1.1 server written in pure Helios on top of `std::http`
-(`serve_init`, `serve_step`, `respond_async`, `serve_close`), `std::json`,
+(`serve_init`, `serve_step`, `respond_async`, `respond_stream_begin`,
+`respond_stream_chunk`, `respond_stream_end`, `serve_close`), `std::json`,
 `std::socket`, and `std::eventloop`. It starts **one resident**
 `target/hl-runner` daemon over a Unix socket, so the model is loaded once
 at startup and every later request reports `load_ms: 0`. No C, Python,
@@ -230,13 +231,25 @@ Every error is a controlled JSON response; the server loop stays alive:
 
 ### Streaming SSE (`stream: true`)
 
-Response headers:
+The server now streams with real HTTP/1.1 chunked transfer: the response
+is opened with `std::http::respond_stream_begin`, every token line from
+the resident runner is flushed immediately with
+`std::http::respond_stream_chunk`, and the final `0\r\n\r\n` is written
+with `std::http::respond_stream_end`. Response headers:
 
 ```text
+Transfer-Encoding: chunked
+Connection: close
 Content-Type: text/event-stream; charset=utf-8
 Cache-Control: no-cache
 X-Accel-Buffering: no
 ```
+
+No explicit `Content-Length` or `Transfer-Encoding` header is passed to the
+stream API (it rejects both). `hl/runner.hl` emits each `{"event":"token"}`
+line over the Unix socket during decode, so the HTTP client sees the first
+chunk immediately after prefill (chat also receives the initial role chunk
+as soon as the stream opens).
 
 `POST /v1/chat/completions` frames are OpenAI `chat.completion.chunk`:
 
@@ -322,17 +335,11 @@ Measured on this host (`Qwen2.5-7B-Instruct-Q4_K_M` + `0.5B` draft,
 | Non-speculative (`7B` only) | P2 completion (`64` tok) | `57.1` | `6.6` | — | byte-identical to speculative P2 |
 | Non-speculative (`7B` only) | `tool_calls` (`get_weather`, Madrid) | `56.1` | `0` | — | `finish_reason: tool_calls`, `{"city":"Madrid"}` |
 
-> **Honest `std::http` limitation:** `respond_async` accepts one complete
-> body and writes one complete HTTP response; the module has no
-> `respond_stream` / chunked-flush API. The SSE frames are valid and
-> ordered, and `data: [DONE]` is sent, but the server buffers the whole
-> event-stream body and flushes it after generation finishes (the runner
-> does emit token-by-token events over the Unix socket; the HTTP layer is
-> what buffers). Therefore **wire TTFT equals total generation wall time**
-> under `std::http`, while engine TTFT is exactly `timings.prefill_ms`.
-> True incremental SSE needs a Helios `std::http` streaming response rule
-> (`respond_stream` / `respond_async_chunk`) added to the standard
-> library.
+> **Historical note (pre-Phase 22):** before
+> `std::http::respond_stream_{begin,chunk,end}` existed, `respond_async`
+> buffered the whole event-stream body, so wire TTFT equalled wall time.
+> Phase 22 replaces that path with true chunked flushing; see the
+> Phase 22 Antes vs Después table below.
 
 ### Speed analysis: RTX 4060 Ti memory bandwidth
 
@@ -680,6 +687,37 @@ curl -sS -w '\nHTTP_STATUS:%{http_code}\n' \
 curl -sS "$H/health"
 ```
 
+### Phase 22 — True token-by-token SSE streaming (`respond_stream_*`)
+
+Live proof on ephemeral loopback ports (`Qwen2.5-7B-Instruct-Q4_K_M` on
+Vulkan device 1, `kv-dtype f16`, `ctx 8192`, `max-tokens 512`, greedy,
+`max_tokens: 256`, clean `SIGTERM` teardown, zero orphan runner). Raw
+socket client measured chunk arrival timestamps on the wire:
+
+| Metric | Antes (Phase 21 buffered `respond_async`) | Después (Phase 22 chunked `respond_stream_*`) |
+|---|---|---|
+| Chat client first data (role chunk) | after full generation (`≈ wall_s`) | **`0.2 ms`** |
+| Chat client first content token | `≈ wall_s` (`4.355 s` for 256 tok) | **`159.8 ms`** (`prefill_ms 124.972 ms`) |
+| `/v1/completions` first content token | `≈ wall_s` (`4.263 s` for 256 tok) | **`68.3 ms`** (`prefill_ms 66.273 ms`) |
+| Client last data / `wall_s` | `4.355 s` | `4.355 s` (same generation) |
+| `Transfer-Encoding` / `Content-Length` | complete body (`Content-Length`) | **`chunked` / absent** |
+| Wire chunks | single buffered body | **`259`** chat / **`258`** completions |
+| `finish_reason` / `usage` / `timings` | final SSE chunk | final SSE chunk (`cached_tokens`, `spec_gamma` when active) |
+| `data: [DONE]` | yes | yes (both chat and completions) |
+| Turn-2 prefix cache | `cached_tokens: 0` or prefix | **`cached_tokens: 27`** |
+| `tool_calls` (stream) | `finish_reason: tool_calls` | `finish_reason: tool_calls`, `arguments: {"city":"Madrid"}`, ends `[DONE]` |
+| Spanish UTF-8 | clean `París` | clean `París` on `Qwen2.5-7B` and `Qwen3.5-9B` (zero mojibake) |
+| `stop` streaming vs non-streaming | truncates post-generation | byte-identical truncated text (`equal=True`) |
+| Invalid request | `400` JSON | `400` JSON, not chunked; server stays alive |
+| `GET /` inline JS `node --check` | PASS | PASS |
+
+`Qwen3.5-9B` (`kv f16`, `ctx 8192`, `max_tokens: 256`) on the same live
+setup: chat first data `0.2 ms`, first content token `313.6 ms`
+(`prefill_ms 175.261 ms`), wall `6.376 s`, `259` chunks, `chunked` with no
+`Content-Length`; completions first content token `373.7 ms`, wall
+`6.411 s`, `258` chunks; clean `París`; `tool_calls` valid; `stop`
+stream equals non-stream.
+
 ### Phase 21 — Resident KV prefix cache + bold-colon Markdown fix
 
 `hl/runner.hl` now keeps `prev_prompt_ids` for the resident `--serve-unix`
@@ -774,9 +812,9 @@ Notes:
 - The server handles one HTTP request at a time (single-threaded
   `serve_step` loop) — fine for local UI and sequential clients; it is
   not a concurrent multi-tenant server.
-- `std::http` buffers the complete SSE body before flushing (see the
-  limitation above); `wire_ttft_s` in the eval report therefore equals
-  wall time, while engine TTFT is `timings.prefill_ms`.
+- `std::http::respond_stream_*` flushes each SSE chunk immediately, so
+  `wire_ttft_s` now tracks the first streamed token (`~prefill_ms`) rather
+  than wall time.
 - The built-in UI renders `<think>` blocks collapsed, Markdown prose and
   highlighted fenced/raw HTML code blocks offline; `GET /stats` exposes
   the active split configuration for dual-GPU runs.

@@ -1,3 +1,147 @@
+# Pure Helios (`.hl`) Phase 28 — Batched Prefill Chunking, Shared-Projection Tuning & Tile Study
+
+Phase 28 raises the dense batched-prefill chunk from `16` to `32`/`64` tokens
+with a VRAM-aware fallback, creates batched matmul pipelines lazily, fixes
+`q4_k_matmul`/`q6_k_matmul` batch > 16 specialization, and widens
+`q6_k_matmul` to 4 rows per warp. Track A (`gemma-4-26B-A4B` decode) was
+profile-first: every MoE shader tiling variant tested was neutral or regressive
+and was reverted; the final tree keeps the Phase 27 shaders byte-identical to
+`660e11d`.
+
+## Measured outcome (honest)
+
+- **Track B:** `7B @ 4k q8_0` `329.02 → 343.75 tok/s` (`1.04×`),
+  `7B @ 32k q8_0` `164.53 → 188.09 tok/s` (`1.14×`, verbatim
+  `"velvet glacier"` recall), `14B @ 4k q8_0` `155.52 → 159.05 tok/s`
+  (`1.02×`), `14B @ 32k q8_0` `63.55 → 66.01 tok/s`.
+  The `≥ 2×` prefill target was **not reached**: ablation showed the remaining
+  time is dominated by per-warp activation bandwidth (`ROWS=4` ⇒ 1 MAC/byte,
+  matching L1/shared bandwidth) plus global load latency, and every larger
+  register tile or shared-weight tile regressed occupancy/stalls.
+- **Track A:** final `gemma-4-26B-A4B` decode `P1 51.48 / P2 50.99 tok/s`
+  (`split_layer 18`, `card1` `auto` DPM, exact 64/11 IDs); the `≥ 55 tok/s`
+  target was **not reached** (`moe_ffn_q5_1`/`gemma4_moe_up_q4k` share is only
+  ~1/3 of active weight traffic and all tiling variants regressed).
+
+## What changed (Phase 28)
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Dense batched-prefill chunk selection: non-serve CLI picks `64` (or `32`/`16` for short prompts), computes `batch_scratch_bytes` for the main (+ draft) batch buffers, queries `device_free_vram` (and `split_device` for MoE) after model load, and halves `64→32→16` when free VRAM minus a `512 MiB` margin is insufficient; serve mode keeps `16` with all sizes prewarmed. Non-serve prewarm records only the chunk and remainder sizes actually used. Batched matmul pipelines are created lazily in `ensure_batch_mm_shader` (q4/q6/q8) instead of eagerly loading `bmax` pipelines; q4/q6 batch > 16 now pass `TOK=min(batch,16)` with `FULL=0` for non-16-multiple batches so `wpr=2/4` warps cover the whole chunk (previously broken for batch > 16). `q6_k_matmul` grid updated for 4 rows per warp (`rows_per_wg = 4 * (8 / wpr)`). Prints `prefill_chunk`. |
+| `shaders/q6_k_matmul.comp` + `.spv` | Each 32-lane warp now computes 4 consecutive rows (was 2) for `TOK` tokens, loading each activation vec4 once for all 4 rows and reducing 4 row partials per shared pass. Same lane/block mapping, FP order and `TOK`/`FULL` specialization; isolated `q6` ablation on `7B @ 4k` `4.40 → 4.18 s` total (`q6` compute `~-11%`). Compiled with `glslangValidator -V --target-env vulkan1.0`, `spirv-val --target-env vulkan1.0` PASS. |
+| `hl/README.md` | This Phase 28 section. |
+
+`gemma4_moe_up_q4k` and `moe_ffn_q5_1` are byte-identical to `660e11d`;
+`q4_k_matmul` was reverted to `660e11d` after tile experiments regressed.
+
+### Reverted / rejected experiments (all measured on the final host)
+
+- **`gemma4_moe_up_q4k` + `moe_ffn_q5_1` 4-row-per-warp fused tiles**
+  (shared weight dequant + `x`/hidden reuse): `gemma-4-26B P1`
+  `50.21 → 44.6–47.5 tok/s`, and 2-row variants `46.5–47.9 tok/s`; reverted
+  (fewer workgroups / register pressure).
+- **2-barrier tree reduction** in both gemma4 MoE shaders: neutral/regressive
+  (`~50.9 → 44.6–50.9` noisy, no consistent win); reverted.
+- **Warm keepalive cadence `reps 4 → 1`**: `xfer` unchanged (`~0.55–0.60 ms`),
+  throughput unchanged (`50.98 / 49.88 / 50.47`); reverted to `reps 4`.
+- **`q4_k_matmul` shared-x tile (`ROWS=4/TOK=16`, 16 KB shared)**: `7B @ 4k`
+  q4-only `9.45 → 8.95 s` (5%), but shared memory + barrier cost prevented
+  further scaling; not retained.
+- **`q4_k_matmul` shared-weight tiles (`ROWS=4/8`, `TOK=8`, 8-row warp tiles)**:
+  `7B @ 4k` q4-only `9.45 → 10.8–11.2 s`; reverted.
+- **`q4_k_matmul` `ROWS=2` / `ROWS=8` / `TOK=8` occupancy sweeps and explicit
+  `fma()` dot chains**: `ROWS=2` `325 → 283 tok/s` (x traffic doubled),
+  `TOK=8` `268 tok/s` (weight/dequant traffic doubled), `fma()` neutral
+  (`323–325 tok/s`); reverted.
+- **`q4_k_matmul` weight-load hoisting / 4-token x prefetch / 4-token
+  reduction**: neutral or slower (`9.42–10.6 s` vs `9.45 s`); reverted.
+- **`prefill_chunk` without lazy pipelines / selective prewarm**: chunked
+  prefill with eager 64-pipeline load was too slow to load; lazy creation and
+  prewarming only used sizes kept load time at `~13–21 ms` (`load_ms`).
+
+## Commands
+
+```sh
+for s in q6_k_matmul; do
+  glslangValidator -V --target-env vulkan1.0 shaders/$s.comp -o shaders/$s.spv
+  spirv-val --target-env vulkan1.0 shaders/$s.spv
+done
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M7=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
+M14=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-14B-Instruct-Q4_K_M.gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M7 --prompt P1 --prompt-len 4096 --max-tokens 1 --no-print-prompt --kv-dtype q8_0
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M7 --prompt NEEDLE --prompt-len 32768 --max-tokens 32 --no-print-prompt --kv-dtype q8_0
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M14 --prompt P1 --prompt-len 4096 --max-tokens 1 --no-print-prompt --kv-dtype q8_0
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M14 --prompt NEEDLE --prompt-len 32768 --max-tokens 32 --no-print-prompt --kv-dtype q8_0
+```
+
+## Antes (`660e11d`) vs Después (Phase 28) — Track B prefill
+
+All runs greedy on the single RTX 4060 Ti, `kv-dtype q8_0`, `--no-print-prompt`.
+`Antes` used the baseline runner/shaders built from `660e11d` (same machine,
+same model files); `7B @ 32k` Antes was P1, `7B @ 32k` Después was NEEDLE
+(same 32768-token prompt length; recall verified). `14B @ 32k` Antes is the
+Phase 27/spec measured baseline `63.55 tok/s`; Después measured below.
+
+| Model / Prompt | Engine | prefill_tok_s | decode_tok_s | recall |
+|---|---|---:|---:|---|
+| `7B` `4k q8_0` | Antes | 329.02 | 57.14 | n/a |
+| `7B` `4k q8_0` | Después | **343.75** (`1.04×`) | 59.58 | n/a |
+| `7B` `32k q8_0` | Antes | 164.53 | — | PASS (`"velvet glacier"` verbatim, baseline) |
+| `7B` `32k q8_0` | Después | **188.09** (`1.14×`) | — | **PASS** (`"velvet glacier"` verbatim, 32/32 IDs) |
+| `14B` `4k q8_0` | Antes | 155.52 | 29.77 | n/a |
+| `14B` `4k q8_0` | Después | **159.05** (`1.02×`) | 31.06 | n/a |
+| `14B` `32k q8_0` | Antes | 63.55 | — | PASS (`"velvet glacier"`, baseline) |
+| `14B` `32k q8_0` | Después | **66.01** (`1.04×`) | — | **PASS** (`"velvet glacier"` verbatim, 32/32 IDs) |
+
+`prefill_chunk: 64` was selected for every row above; `7B @ 32k` scratch
+required `~0.75 GiB` (fits the `16 GB` card), `14B @ 32k` `~1.3 GiB` (fits
+with the VRAM margin). Single-token decode path is untouched; `generated_ids`
+`6722` (`7B`/`14B` `4k P1`) and `9625` (`7B` `32k P1`) match baseline.
+
+## Antes (`660e11d`) vs Después (Phase 28) — Track A `gemma-4-26B-A4B`
+
+`card1 power_dpm_force_performance_level = auto` for every row; greedy
+`--device 0 --split-device 1`; no shader difference is retained in the final
+tree (baseline and final shaders are byte-identical).
+
+| Run | `split_layer` | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` | `tok/s` | IDs |
+|---|---:|---:|---:|---:|---:|---|
+| Antes `P1` (11 tok) | `18` | `9.36` | `9.55` | `0.57` | `50.21` | baseline 11 |
+| Después `P1` (11 tok) | `18` | `9.12` | `9.37` | `0.54` | **`51.48`** | exact 11 |
+| Antes `P2` (64 tok) | `19` | `9.76` | `9.68` | `0.65` | `48.77` (Phase 27 best `50.29`, `split 19`) | baseline 64 |
+| Después `P2` (64 tok) | `18` | `9.22` | `9.79` | `0.53` | **`50.99`** | exact 64 |
+
+All Track A shader experiments were reverted (see list above), so the final
+`P1`/`P2` spread is baseline run-to-run variance of the `auto` DPM keepalive
+(`split_layer` auto varies `18/19` with `card1` desktop free VRAM). Target
+`≥ 55 tok/s` was not reached.
+
+## Regression (final binary, greedy)
+
+| Check | Result |
+|---|---|
+| `Qwen2.5-0.5B Q8_0` `P1` 16 tok | exact 16 IDs `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879`, `380.71 tok/s` |
+| `Qwen2.5-7B + 0.5B` dual-GPU `--draft --draft-k 6`, `f16`, `P2` 64 tok | **`162.87 tok/s`** (`>= 160`), `gamma 0.7222` (`52/72`), `generated_ids` unchanged |
+| `Qwen2.5-14B + 0.5B` dual-GPU `--draft --draft-k 6`, `f16`, `P1` 64 tok | **`87.84 tok/s`** (`>= 85`), `gamma 0.7879`, coherent IDs |
+| `Qwen3-30B-A3B-Instruct-2507 Q4_K_M` dual-GPU `P1` / `P2` 64 tok | **`80.73` / `80.60 tok/s`** (`>= 77`), `split_layer 40` |
+| `gemma-4-12b-it` `P1` 16 max | exact 13 IDs `496, 100, 45518, 107, 101, 818, 5279, 529, 7001, 563, 5213, 50429, 84750`, `33.66 tok/s` |
+| `gemma-4-26B-A4B` `P1` / `P2` 64 tok | exact `11` / `64` IDs, `51.48` / `50.99 tok/s` |
+| Clean teardown | `hl/.helios` removed; zero orphan `hl-runner` processes |
+
+## Verification evidence (Phase 28)
+
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (181 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `target/hl-runner` built and used for every table above.
+- `spirv-val --target-env vulkan1.0 shaders/q6_k_matmul.spv`: PASS.
+- `spirv-val --target-env vulkan1.0` PASS on the unmodified allowlisted
+  `gemma4_moe_up_q4k.spv`, `moe_ffn_q5_1.spv`, `q4_k_matmul.spv`.
+- `hl/.helios` deleted before final `git status --porcelain -uall`.
+
 # Pure Helios (`.hl`) Phase 27 — Async Dual-GPU MoE Pipeline & Split-Device Keepalive
 
 Pure Helios (`.hl`) closes most of the remaining MoE decode gap on the two

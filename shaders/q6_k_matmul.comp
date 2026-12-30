@@ -170,31 +170,35 @@ void main() {
     uint lane = lid & 31u;
     uint wpr = p.batch <= 16u ? 1u : (p.batch <= 32u ? 2u : 4u);
     uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
-    uint row_base = (wg * (8u / wpr) + (warp / wpr)) * 2u;
+    uint row_base = (wg * (8u / wpr) + (warp / wpr)) * 4u;
     uint token_start = (warp % wpr) * 16u;
     uint x4s = p.x_stride >> 2u;
-    vec2 a0 = vec2(0.0);
-    vec2 a1 = vec2(0.0);
-    vec2 a2 = vec2(0.0);
-    vec2 a3 = vec2(0.0);
-    vec2 a4 = vec2(0.0);
-    vec2 a5 = vec2(0.0);
-    vec2 a6 = vec2(0.0);
-    vec2 a7 = vec2(0.0);
-    vec2 a8 = vec2(0.0);
-    vec2 a9 = vec2(0.0);
-    vec2 a10 = vec2(0.0);
-    vec2 a11 = vec2(0.0);
-    vec2 a12 = vec2(0.0);
-    vec2 a13 = vec2(0.0);
-    vec2 a14 = vec2(0.0);
-    vec2 a15 = vec2(0.0);
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    vec4 a2 = vec4(0.0);
+    vec4 a3 = vec4(0.0);
+    vec4 a4 = vec4(0.0);
+    vec4 a5 = vec4(0.0);
+    vec4 a6 = vec4(0.0);
+    vec4 a7 = vec4(0.0);
+    vec4 a8 = vec4(0.0);
+    vec4 a9 = vec4(0.0);
+    vec4 a10 = vec4(0.0);
+    vec4 a11 = vec4(0.0);
+    vec4 a12 = vec4(0.0);
+    vec4 a13 = vec4(0.0);
+    vec4 a14 = vec4(0.0);
+    vec4 a15 = vec4(0.0);
     if (row_base < p.rows && token_start < p.batch) {
         uint blocks = p.cols >> 8u;
         uint row_stride = blocks * 53u;
         uint base_row0 = row_base * row_stride;
         uint base_row1 = (row_base + 1u) * row_stride;
+        uint base_row2 = (row_base + 2u) * row_stride;
+        uint base_row3 = (row_base + 3u) * row_stride;
         uint row1_ok = row_base + 1u < p.rows ? 1u : 0u;
+        uint row2_ok = row_base + 2u < p.rows ? 1u : 0u;
+        uint row3_ok = row_base + 3u < p.rows ? 1u : 0u;
         uint sub = lane >> 4u;
         uint task = lane & 15u;
         uint hf = task >> 3u;
@@ -245,6 +249,46 @@ void main() {
                         w4_1
                     );
                 }
+                vec4 w1_2 = vec4(0.0);
+                vec4 w2_2 = vec4(0.0);
+                vec4 w3_2 = vec4(0.0);
+                vec4 w4_2 = vec4(0.0);
+                if (row2_ok != 0u) {
+                    uint base2 = base_row2 + off;
+                    block_weights(
+                        w,
+                        words[base2 + ql0_off],
+                        words[base2 + ql1_off],
+                        words[base2 + word_part],
+                        words[base2 + sw_off],
+                        words[base2 + sw_off + 1u],
+                        unpackHalf2x16(words[base2 + 52u]).x,
+                        w1_2,
+                        w2_2,
+                        w3_2,
+                        w4_2
+                    );
+                }
+                vec4 w1_3 = vec4(0.0);
+                vec4 w2_3 = vec4(0.0);
+                vec4 w3_3 = vec4(0.0);
+                vec4 w4_3 = vec4(0.0);
+                if (row3_ok != 0u) {
+                    uint base3 = base_row3 + off;
+                    block_weights(
+                        w,
+                        words[base3 + ql0_off],
+                        words[base3 + ql1_off],
+                        words[base3 + word_part],
+                        words[base3 + sw_off],
+                        words[base3 + sw_off + 1u],
+                        unpackHalf2x16(words[base3 + 52u]).x,
+                        w1_3,
+                        w2_3,
+                        w3_3,
+                        w4_3
+                    );
+                }
                 uint xb = b * 64u + hf * 32u + w;
                 if (TOK >= 1u) {
                     if (FULL >= 1u || token_start + 0u < p.batch) {
@@ -255,6 +299,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a0.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a0.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a0.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a0.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 2u) {
@@ -266,6 +312,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a1.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a1.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a1.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a1.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 3u) {
@@ -277,6 +325,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a2.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a2.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a2.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a2.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 4u) {
@@ -288,6 +338,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a3.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a3.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a3.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a3.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 5u) {
@@ -299,6 +351,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a4.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a4.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a4.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a4.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 6u) {
@@ -310,6 +364,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a5.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a5.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a5.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a5.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 7u) {
@@ -321,6 +377,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a6.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a6.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a6.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a6.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 8u) {
@@ -332,6 +390,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a7.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a7.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a7.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a7.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 9u) {
@@ -343,6 +403,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a8.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a8.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a8.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a8.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 10u) {
@@ -354,6 +416,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a9.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a9.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a9.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a9.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 11u) {
@@ -365,6 +429,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a10.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a10.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a10.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a10.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 12u) {
@@ -376,6 +442,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a11.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a11.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a11.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a11.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 13u) {
@@ -387,6 +455,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a12.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a12.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a12.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a12.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 14u) {
@@ -398,6 +468,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a13.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a13.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a13.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a13.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 15u) {
@@ -409,6 +481,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a14.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a14.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a14.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a14.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
                 if (TOK >= 16u) {
@@ -420,6 +494,8 @@ void main() {
                         vec4 xv4 = x4[xoff + 24u];
                         a15.x += dot(w1_0, x1) + dot(w2_0, x2) + dot(w3_0, x3) + dot(w4_0, xv4);
                         a15.y += dot(w1_1, x1) + dot(w2_1, x2) + dot(w3_1, x3) + dot(w4_1, xv4);
+                        a15.z += dot(w1_2, x1) + dot(w2_2, x2) + dot(w3_2, x3) + dot(w4_2, xv4);
+                        a15.w += dot(w1_3, x1) + dot(w2_3, x2) + dot(w3_3, x3) + dot(w4_3, xv4);
                     }
                 }
             }
@@ -432,5 +508,13 @@ void main() {
     reduce_pass(warp, lane, row_base + 1u, token_start, a0.y, a1.y, a2.y, a3.y, a4.y, a5.y, a6.y, a7.y);
     if (TOK >= 9u) {
         reduce_pass(warp, lane, row_base + 1u, token_start + 8u, a8.y, a9.y, a10.y, a11.y, a12.y, a13.y, a14.y, a15.y);
+    }
+    reduce_pass(warp, lane, row_base + 2u, token_start, a0.z, a1.z, a2.z, a3.z, a4.z, a5.z, a6.z, a7.z);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base + 2u, token_start + 8u, a8.z, a9.z, a10.z, a11.z, a12.z, a13.z, a14.z, a15.z);
+    }
+    reduce_pass(warp, lane, row_base + 3u, token_start, a0.w, a1.w, a2.w, a3.w, a4.w, a5.w, a6.w, a7.w);
+    if (TOK >= 9u) {
+        reduce_pass(warp, lane, row_base + 3u, token_start + 8u, a8.w, a9.w, a10.w, a11.w, a12.w, a13.w, a14.w, a15.w);
     }
 }

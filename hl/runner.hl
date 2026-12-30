@@ -1243,7 +1243,7 @@ fn batch_matmul_grid(kind: Integer, batch: Integer, rows: Integer) -> List<Integ
         }
         rows_per_wg = r * (8 / wpr);
     } else if kind == 14 {
-        rows_per_wg = 2 * (8 / wpr);
+        rows_per_wg = 4 * (8 / wpr);
     } else {
         let qwpr = 1;
         if batch > 8 {
@@ -8215,11 +8215,63 @@ fn batch_matmul_shader(b: Batch, kind: Integer, batch: Integer) -> Integer {
     return 0;
 }
 
-fn dispatch_batch_matmul(st: State, b: Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, bias: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+fn ensure_batch_mm_shader(st: State, b: Batch, kind: Integer, batch: Integer) -> Result<Integer, Text> with sys, fs {
     let sh = batch_matmul_shader(b, kind, batch);
-    if sh == 0 {
-        return Error("batch: missing specialized matmul shader");
+    if sh != 0 {
+        return Ok(sh);
     }
+    if batch < 1 || batch >= std::list::len(b.sh_q4_mm) {
+        return Error("batch: matmul batch outside prepared range");
+    }
+    let device = st.device;
+    let tok = batch;
+    if tok > 16 {
+        tok = 16;
+    }
+    let full = 1;
+    if batch > 16 && batch % 16 != 0 {
+        full = 0;
+    }
+    if kind == 12 {
+        if b.mod_q4_mm == 0 {
+            return Error("batch: missing q4_k_matmul module");
+        }
+        let rows = 2;
+        if batch > 8 {
+            rows = 4;
+        }
+        let big_full = 1;
+        if batch > 16 && batch % 16 != 0 {
+            big_full = 0;
+        }
+        let spec: List<Integer> = [tok, rows, big_full];
+        let s = std::gpu::shader_load_spirv_ext(b.mod_q4_mm, device, 32, spec)?;
+        std::list::set(b.sh_q4_mm, batch, s);
+        return Ok(s);
+    }
+    if kind == 14 {
+        if b.mod_q6_mm == 0 {
+            return Error("batch: missing q6_k_matmul module");
+        }
+        let spec: List<Integer> = [tok, 0, full];
+        let s = std::gpu::shader_load_spirv_ext(b.mod_q6_mm, device, 32, spec)?;
+        std::list::set(b.sh_q6_mm, batch, s);
+        return Ok(s);
+    }
+    if kind == 8 {
+        if b.mod_q8_mm == 0 {
+            return Error("batch: missing q8_0_matmul module");
+        }
+        let spec: List<Integer> = [];
+        let s = std::gpu::shader_load_spirv_ext(b.mod_q8_mm, device, 32, spec)?;
+        std::list::set(b.sh_q8_mm, batch, s);
+        return Ok(s);
+    }
+    return Error("batch: unsupported matmul tensor type");
+}
+
+fn dispatch_batch_matmul(st: State, b: Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, bias: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
+    let sh = ensure_batch_mm_shader(st, b, kind, batch)?;
     push::u32_le(st.push32, 0, rows)?;
     push::u32_le(st.push32, 4, cols)?;
     push::u32_le(st.push32, 8, flags)?;
@@ -8265,29 +8317,6 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     }
     if need_q8 {
         mod_q8 = std::bytes::from_mmap(std::text::concat(spv_dir, "q8_0_matmul.spv"))?;
-    }
-    let bi = 1;
-    while bi <= bmax {
-        if need_q4 {
-            let rows = 2;
-            if bi > 8 {
-                rows = 4;
-            }
-            let spec: List<Integer> = [bi, rows, 1];
-            let sh = std::gpu::shader_load_spirv_ext(mod_q4, device, 32, spec)?;
-            std::list::set(sh_q4_mm, bi, sh);
-        }
-        if need_q6 {
-            let spec: List<Integer> = [bi, 0, 1];
-            let sh = std::gpu::shader_load_spirv_ext(mod_q6, device, 32, spec)?;
-            std::list::set(sh_q6_mm, bi, sh);
-        }
-        if need_q8 {
-            let spec: List<Integer> = [];
-            let sh = std::gpu::shader_load_spirv_ext(mod_q8, device, 32, spec)?;
-            std::list::set(sh_q8_mm, bi, sh);
-        }
-        bi = bi + 1;
     }
     let sh_rmsnorm = load_shader(spv_dir, "batch_rmsnorm.spv", 16, spec_empty, device)?;
     let sh_rope = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_kv, device)?;
@@ -9772,6 +9801,24 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     return Ok("done");
 }
 
+fn batch_scratch_bytes(st: State, chunk: Integer, capacity: Integer) -> Integer {
+    let q_elems = st.n_embd;
+    if st.q_dim > q_elems {
+        q_elems = st.q_dim;
+    }
+    let per = (2 * st.n_embd + 2 * q_elems + 2 * st.kv_dim + 2 * st.n_ff + st.vocab + st.n_head * capacity + 1) * 4;
+    let total = per * chunk;
+    if st.is_moe != 0 {
+        let moe_per = (st.top_k * st.expert_ff + 2 * st.top_k) * 4;
+        total = total + moe_per * chunk;
+    }
+    if st.emb_kind == 12 {
+        total = total + st.vocab * st.token_embd_row_bytes;
+    }
+    total = total + 2 * st.positions * (st.head_dim / 2) * 4 + 1048576;
+    return total;
+}
+
 fn run() -> Result<Text, Text> with sys, fs, time, net {
     let args = parse_args()?;
     let model_path = args.model_path;
@@ -10057,15 +10104,52 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let draft_state = st;
     let draft_cmd = fwd_cmd;
     let draft_batch = batch;
+    let draft_g_need = record Needs { q8: false, q4: false, q6: false, q5: false };
     if has_draft {
         let draft_loaded = load_model(draft_path, "draft_", draft_device, capacity, positions, kv_dtype, kv_sinks, kv_window, true)?;
         draft_state = draft_loaded.st;
         draft_cmd = draft_loaded.fwd_cmd;
-        let draft_g = draft_loaded.g;
-        if batched_prefill {
-            let dneed = scan_needs(draft_g);
-            draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, dneed.q8, dneed.q4, dneed.q6, true)?;
+        draft_g_need = scan_needs(draft_loaded.g);
+    }
+    if batched_prefill && !serve_mode {
+        let total_pre = prompt_len - 1;
+        let cand = 16;
+        if total_pre >= 64 {
+            cand = 64;
+        } else if total_pre >= 32 {
+            cand = 32;
         }
+        let free = device_free_vram(device);
+        if is_moe != 0 {
+            let free_split = device_free_vram(split_device);
+            if free_split > 0 && (free <= 0 || free_split < free) {
+                free = free_split;
+            }
+        }
+        if free > 0 {
+            let margin = 536870912;
+            let again = true;
+            while cand > 16 && again {
+                let need_b = batch_scratch_bytes(st, cand, capacity);
+                if has_draft {
+                    need_b = need_b + batch_scratch_bytes(draft_state, cand, capacity);
+                }
+                if need_b + margin > free {
+                    cand = cand / 2;
+                } else {
+                    again = false;
+                }
+            }
+        } else {
+            cand = 16;
+        }
+        prefill_chunk = cand;
+    }
+    if batched_prefill {
+        print(std::text::concat("prefill_chunk: ", std::text::from_int(prefill_chunk)));
+    }
+    if has_draft && batched_prefill {
+        draft_batch = create_batch(draft_state, spv_dir, prefill_chunk, capacity, draft_g_need.q8, draft_g_need.q4, draft_g_need.q6, true)?;
     }
     let main_bmax = 0;
     if has_draft {
@@ -10101,18 +10185,49 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 moe_batch1 = create_batch(s1.st, spv_dir, prefill_chunk, capacity, need1.q8, need1.q4, need1.q6, false)?;
                 print(std::text::concat("moe_batch_prefill_cmds: ", std::text::from_int(main_bmax)));
             }
-            let ps = 1;
-            while ps <= prefill_chunk {
+            if serve_mode {
+                let ps = 1;
+                while ps <= prefill_chunk {
+                    if is_moe != 0 {
+                        prewarm_moe_prefill(st, batch, ps)?;
+                        prewarm_moe_prefill(s1.st, moe_batch1, ps)?;
+                    } else {
+                        prewarm_prefill(st, batch, ps)?;
+                    }
+                    if has_draft {
+                        prewarm_prefill(draft_state, draft_batch, ps)?;
+                    }
+                    ps = ps + 1;
+                }
+            } else {
+                let prefill_total = prompt_len - 1;
+                let prefill_rem = prefill_total % prefill_chunk;
+                let want_chunk = prefill_total >= prefill_chunk;
                 if is_moe != 0 {
-                    prewarm_moe_prefill(st, batch, ps)?;
-                    prewarm_moe_prefill(s1.st, moe_batch1, ps)?;
+                    if want_chunk {
+                        prewarm_moe_prefill(st, batch, prefill_chunk)?;
+                        prewarm_moe_prefill(s1.st, moe_batch1, prefill_chunk)?;
+                    }
+                    if prefill_rem > 0 {
+                        prewarm_moe_prefill(st, batch, prefill_rem)?;
+                        prewarm_moe_prefill(s1.st, moe_batch1, prefill_rem)?;
+                    }
                 } else {
-                    prewarm_prefill(st, batch, ps)?;
+                    if want_chunk {
+                        prewarm_prefill(st, batch, prefill_chunk)?;
+                    }
+                    if prefill_rem > 0 {
+                        prewarm_prefill(st, batch, prefill_rem)?;
+                    }
                 }
                 if has_draft {
-                    prewarm_prefill(draft_state, draft_batch, ps)?;
+                    if want_chunk {
+                        prewarm_prefill(draft_state, draft_batch, prefill_chunk)?;
+                    }
+                    if prefill_rem > 0 {
+                        prewarm_prefill(draft_state, draft_batch, prefill_rem)?;
+                    }
                 }
-                ps = ps + 1;
             }
         }
     }

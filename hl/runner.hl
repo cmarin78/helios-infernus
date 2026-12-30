@@ -318,7 +318,7 @@ fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
 }
 
 fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
-    if gtype != 8 && gtype != 12 && gtype != 13 && gtype != 14 {
+    if gtype != 7 && gtype != 8 && gtype != 12 && gtype != 13 && gtype != 14 {
         return Error(std::text::concat("unsupported tensor type for: ", name));
     }
     if cols != want_cols {
@@ -327,9 +327,9 @@ fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer,
     if rows != want_rows {
         return Error(std::text::concat("unexpected rows for tensor: ", name));
     }
-    if gtype == 8 {
+    if gtype == 7 || gtype == 8 {
         if cols % 32 != 0 {
-            return Error(std::text::concat("Q8_0 cols are not a multiple of 32: ", name));
+            return Error(std::text::concat("Q8_0/Q5_1 cols are not a multiple of 32: ", name));
         }
     } else {
         if cols % 256 != 0 {
@@ -595,6 +595,12 @@ fn upload_q5_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Intege
 }
 
 fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
+    if gtype == 7 {
+        let blocks = (cols / 32) * rows;
+        let dev_bytes = blocks * 24;
+        let handle = std::gpu::buffer_upload_bytes(mm, abs_off, dev_bytes, device)?;
+        return Ok(handle);
+    }
     if gtype == 8 {
         let h = upload_q8_matrix(mm, abs_off, cols, rows, device)?;
         return Ok(h);
@@ -836,6 +842,9 @@ fn check_f32_2d(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer
 }
 
 fn quant_dev_bytes(gtype: Integer, cols: Integer, rows: Integer) -> Integer {
+    if gtype == 7 {
+        return (cols / 32) * rows * 24;
+    }
     if gtype == 8 {
         return (cols / 32) * rows * 36;
     }
@@ -2052,12 +2061,14 @@ fn split_stats(g: gguf::GgufInfo) -> SplitStats {
         let t = g.types[i];
         let b = g.byte_sizes[i];
         let dev_b = b;
-        if t == 8 || t == 12 || t == 14 {
+        if t == 7 || t == 8 || t == 12 || t == 14 {
             dev_b = quant_dev_bytes(t, g.cols[i], g.rows[i]);
         }
         if std::text::starts_with(nm, "blk.") {
             blk_total = blk_total + dev_b;
         } else if nm == "output.weight" || nm == "output_norm.weight" {
+            head_total = head_total + dev_b;
+        } else if nm == "token_embd.weight" && g.arch_gemma4 != 0 && gguf::find_tensor(g.names, "output.weight") < 0 {
             head_total = head_total + dev_b;
         }
         i = i + 1;
@@ -4176,9 +4187,22 @@ struct G4LayerData {
     k_kind: List<Integer>,
     v_kind: List<Integer>,
     o_kind: List<Integer>,
+    gate_kind: List<Integer>,
+    up_kind: List<Integer>,
     down_kind: List<Integer>,
+    pre_ffw_norm_2: List<Integer>,
+    post_ffw_norm_1: List<Integer>,
+    post_ffw_norm_2: List<Integer>,
+    router_w: List<Integer>,
+    router_scale_w: List<Integer>,
+    per_expert_scale_w: List<Integer>,
+    gate_up_exps: List<Integer>,
+    down_exps: List<Integer>,
+    down_exps_kind: List<Integer>,
+    q8_count: Integer,
     q4_count: Integer,
     q6_count: Integer,
+    q5_count: Integer,
     f32_count: Integer
 }
 
@@ -4216,11 +4240,22 @@ struct G4Bufs {
     cos_table_full: Integer,
     sin_table_full: Integer,
     out_logits: Integer,
-    out_argmax: Integer
+    out_argmax: Integer,
+    moe_m_buf: Integer,
+    moe_e_buf: Integer,
+    route_idx: Integer,
+    route_w: Integer,
+    moe_hidden: Integer
 }
 
 struct G4State {
     device: Integer,
+    layer_start: Integer,
+    with_head: Integer,
+    is_moe: Integer,
+    n_experts: Integer,
+    top_k: Integer,
+    expert_ff: Integer,
     n_layer: Integer,
     n_embd: Integer,
     n_ff: Integer,
@@ -4245,10 +4280,15 @@ struct G4State {
     sh_argmax: Integer,
     sh_q4_matvec: Integer,
     sh_q6_matvec: Integer,
+    sh_q8_matvec: Integer,
     sh_geglu: Integer,
     sh_qk_norm: Integer,
     sh_post_norm: Integer,
     sh_attn: Integer,
+    sh_moe_router: Integer,
+    sh_moe_up: Integer,
+    sh_moe_down_q5: Integer,
+    sh_moe_down_q8: Integer,
     push4: Integer,
     push8: Integer,
     push16: Integer,
@@ -4285,6 +4325,11 @@ struct G4State {
     out_w: Integer,
     out_logits: Integer,
     out_argmax: Integer,
+    moe_m_buf: Integer,
+    moe_e_buf: Integer,
+    route_idx: Integer,
+    route_w: Integer,
+    moe_hidden: Integer,
     swa_l: List<Integer>,
     head_dim_l: List<Integer>,
     kv_dim_l: List<Integer>,
@@ -4308,7 +4353,18 @@ struct G4State {
     k_kind: List<Integer>,
     v_kind: List<Integer>,
     o_kind: List<Integer>,
-    down_kind: List<Integer>
+    gate_kind: List<Integer>,
+    up_kind: List<Integer>,
+    down_kind: List<Integer>,
+    pre_ffw_norm_2: List<Integer>,
+    post_ffw_norm_1: List<Integer>,
+    post_ffw_norm_2: List<Integer>,
+    router_w: List<Integer>,
+    router_scale_w: List<Integer>,
+    per_expert_scale_w: List<Integer>,
+    gate_up_exps: List<Integer>,
+    down_exps: List<Integer>,
+    down_exps_kind: List<Integer>
 }
 
 struct G4Loaded {
@@ -4347,7 +4403,7 @@ fn fill_rope_tables_g4(theta_bits: Integer, head_dim: Integer, active_pairs: Int
     return Ok(true);
 }
 
-fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Result<G4LayerData, Text> with sys, fs {
+fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: Integer, device: Integer) -> Result<G4LayerData, Text> with sys, fs {
     let attn_norm: List<Integer> = [];
     let post_attn_norm: List<Integer> = [];
     let ffn_norm: List<Integer> = [];
@@ -4366,13 +4422,36 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Res
     let k_kind: List<Integer> = [];
     let v_kind: List<Integer> = [];
     let o_kind: List<Integer> = [];
+    let gate_kind: List<Integer> = [];
+    let up_kind: List<Integer> = [];
     let down_kind: List<Integer> = [];
+    let pre_ffw_norm_2: List<Integer> = [];
+    let post_ffw_norm_1: List<Integer> = [];
+    let post_ffw_norm_2: List<Integer> = [];
+    let router_w: List<Integer> = [];
+    let router_scale_w: List<Integer> = [];
+    let per_expert_scale_w: List<Integer> = [];
+    let gate_up_exps: List<Integer> = [];
+    let down_exps: List<Integer> = [];
+    let down_exps_kind: List<Integer> = [];
+    let q8_count = 0;
     let q4_count = 0;
     let q6_count = 0;
+    let q5_count = 0;
     let f32_count = 0;
 
-    let layer = 0;
-    while layer < g.n_layer {
+    let is_moe = 0;
+    if g.n_experts > 0 {
+        is_moe = 1;
+    }
+    if is_moe != 0 && g.n_embd / 4 > 768 {
+        return Error("runner: gemma4 MoE router supports at most 3072 embedding length");
+    }
+    let exps_rows = g.expert_ff * 2 * g.n_experts;
+    let down_rows = g.n_embd * g.n_experts;
+
+    let layer = start;
+    while layer < finish {
         let prefix = std::text::concat("blk.", std::text::from_int(layer));
         let swa = 0;
         if gguf::gemma4_is_swa(g, layer) {
@@ -4416,35 +4495,35 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Res
         let nq = std::text::concat(prefix, ".attn_q.weight");
         let iq = require_tensor(g.names, nq)?;
         let tq = g.types[iq];
-        if tq != 12 && tq != 14 {
+        if tq != 8 && tq != 12 && tq != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", nq));
         }
         check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, qd, nq)?;
         std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?);
-        if tq == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        if tq == 8 { q8_count = q8_count + 1; } else if tq == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
         std::list::push(q_kind, tq);
 
         let nk = std::text::concat(prefix, ".attn_k.weight");
         let ik = require_tensor(g.names, nk)?;
         let tk = g.types[ik];
-        if tk != 12 && tk != 14 {
+        if tk != 8 && tk != 12 && tk != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", nk));
         }
         check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, kvd, nk)?;
         std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?);
-        if tk == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        if tk == 8 { q8_count = q8_count + 1; } else if tk == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
         std::list::push(k_kind, tk);
 
         if swa != 0 {
             let nv = std::text::concat(prefix, ".attn_v.weight");
             let iv = require_tensor(g.names, nv)?;
             let tv = g.types[iv];
-            if tv != 12 && tv != 14 {
+            if tv != 8 && tv != 12 && tv != 14 {
                 return Error(std::text::concat("runner: gemma4 unsupported quant for ", nv));
             }
             check_quant(tv, g.cols[iv], g.rows[iv], g.n_embd, kvd, nv)?;
             std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv, device)?);
-            if tv == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+            if tv == 8 { q8_count = q8_count + 1; } else if tv == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
             std::list::push(v_kind, tv);
         } else {
             std::list::push(v_w, 0);
@@ -4454,12 +4533,12 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Res
         let no = std::text::concat(prefix, ".attn_output.weight");
         let i_o = require_tensor(g.names, no)?;
         let to = g.types[i_o];
-        if to != 12 && to != 14 {
+        if to != 8 && to != 12 && to != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", no));
         }
         check_quant(to, g.cols[i_o], g.rows[i_o], qd, g.n_embd, no)?;
         std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[i_o], g.cols[i_o], g.rows[i_o], to, no, device)?);
-        if to == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        if to == 8 { q8_count = q8_count + 1; } else if to == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
         std::list::push(o_kind, to);
 
         let nqn = std::text::concat(prefix, ".attn_q_norm.weight");
@@ -4477,33 +4556,94 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Res
         let ng = std::text::concat(prefix, ".ffn_gate.weight");
         let ig = require_tensor(g.names, ng)?;
         let tg = g.types[ig];
-        if tg != 12 && tg != 14 {
+        if tg != 8 && tg != 12 && tg != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", ng));
         }
         check_quant(tg, g.cols[ig], g.rows[ig], g.n_embd, g.n_ff, ng)?;
         std::list::push(gate_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ig], g.cols[ig], g.rows[ig], tg, ng, device)?);
-        if tg == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        std::list::push(gate_kind, tg);
+        if tg == 8 { q8_count = q8_count + 1; } else if tg == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
 
         let nu = std::text::concat(prefix, ".ffn_up.weight");
         let iu = require_tensor(g.names, nu)?;
         let tu = g.types[iu];
-        if tu != 12 && tu != 14 {
+        if tu != 8 && tu != 12 && tu != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", nu));
         }
         check_quant(tu, g.cols[iu], g.rows[iu], g.n_embd, g.n_ff, nu)?;
         std::list::push(up_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iu], g.cols[iu], g.rows[iu], tu, nu, device)?);
-        if tu == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        std::list::push(up_kind, tu);
+        if tu == 8 { q8_count = q8_count + 1; } else if tu == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
 
         let nd = std::text::concat(prefix, ".ffn_down.weight");
         let id = require_tensor(g.names, nd)?;
         let td = g.types[id];
-        if td != 12 && td != 14 {
+        if td != 8 && td != 12 && td != 14 {
             return Error(std::text::concat("runner: gemma4 unsupported quant for ", nd));
         }
         check_quant(td, g.cols[id], g.rows[id], g.n_ff, g.n_embd, nd)?;
         std::list::push(down_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[id], g.cols[id], g.rows[id], td, nd, device)?);
         std::list::push(down_kind, td);
-        if td == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+        if td == 8 { q8_count = q8_count + 1; } else if td == 12 { q4_count = q4_count + 1; } else { q6_count = q6_count + 1; }
+
+        if is_moe != 0 {
+            let np2 = std::text::concat(prefix, ".pre_ffw_norm_2.weight");
+            let ip2 = require_tensor(g.names, np2)?;
+            check_f32(g.types[ip2], g.cols[ip2], g.rows[ip2], g.n_embd, np2)?;
+            std::list::push(pre_ffw_norm_2, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ip2], g.byte_sizes[ip2], device)?);
+            f32_count = f32_count + 1;
+
+            let npo1 = std::text::concat(prefix, ".post_ffw_norm_1.weight");
+            let ipo1 = require_tensor(g.names, npo1)?;
+            check_f32(g.types[ipo1], g.cols[ipo1], g.rows[ipo1], g.n_embd, npo1)?;
+            std::list::push(post_ffw_norm_1, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ipo1], g.byte_sizes[ipo1], device)?);
+            f32_count = f32_count + 1;
+
+            let npo2 = std::text::concat(prefix, ".post_ffw_norm_2.weight");
+            let ipo2 = require_tensor(g.names, npo2)?;
+            check_f32(g.types[ipo2], g.cols[ipo2], g.rows[ipo2], g.n_embd, npo2)?;
+            std::list::push(post_ffw_norm_2, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ipo2], g.byte_sizes[ipo2], device)?);
+            f32_count = f32_count + 1;
+
+            let nrt = std::text::concat(prefix, ".ffn_gate_inp.weight");
+            let irt = require_tensor(g.names, nrt)?;
+            check_f32_2d(g.types[irt], g.cols[irt], g.rows[irt], g.n_embd, g.n_experts, nrt)?;
+            std::list::push(router_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[irt], g.byte_sizes[irt], device)?);
+            f32_count = f32_count + 1;
+
+            let nrs = std::text::concat(prefix, ".ffn_gate_inp.scale");
+            let irs = require_tensor(g.names, nrs)?;
+            check_f32(g.types[irs], g.cols[irs], g.rows[irs], g.n_embd, nrs)?;
+            std::list::push(router_scale_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[irs], g.byte_sizes[irs], device)?);
+            f32_count = f32_count + 1;
+
+            let nes = std::text::concat(prefix, ".ffn_down_exps.scale");
+            let ies = require_tensor(g.names, nes)?;
+            check_f32(g.types[ies], g.cols[ies], g.rows[ies], g.n_experts, nes)?;
+            std::list::push(per_expert_scale_w, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ies], g.byte_sizes[ies], device)?);
+            f32_count = f32_count + 1;
+
+            let ngue = std::text::concat(prefix, ".ffn_gate_up_exps.weight");
+            let igue = require_tensor(g.names, ngue)?;
+            let tgue = g.types[igue];
+            if tgue != 12 {
+                return Error(std::text::concat("runner: gemma4 ffn_gate_up_exps must be Q4_K: ", ngue));
+            }
+            check_quant(tgue, g.cols[igue], g.rows[igue], g.n_embd, exps_rows, ngue)?;
+            std::list::push(gate_up_exps, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[igue], g.cols[igue], g.rows[igue], tgue, ngue, device)?);
+            q4_count = q4_count + 1;
+
+            let nde = std::text::concat(prefix, ".ffn_down_exps.weight");
+            let ide = require_tensor(g.names, nde)?;
+            let tde = g.types[ide];
+            if tde != 7 && tde != 8 {
+                return Error(std::text::concat("runner: gemma4 ffn_down_exps must be Q5_1 or Q8_0: ", nde));
+            }
+            check_quant(tde, g.cols[ide], g.rows[ide], g.expert_ff, down_rows, nde)?;
+            std::list::push(down_exps, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ide], g.cols[ide], g.rows[ide], tde, nde, device)?);
+            std::list::push(down_exps_kind, tde);
+            if tde == 7 { q5_count = q5_count + 1; } else { q8_count = q8_count + 1; }
+        }
 
         layer = layer + 1;
     }
@@ -4527,14 +4667,27 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, device: Integer) -> Res
         k_kind: k_kind,
         v_kind: v_kind,
         o_kind: o_kind,
+        gate_kind: gate_kind,
+        up_kind: up_kind,
         down_kind: down_kind,
+        pre_ffw_norm_2: pre_ffw_norm_2,
+        post_ffw_norm_1: post_ffw_norm_1,
+        post_ffw_norm_2: post_ffw_norm_2,
+        router_w: router_w,
+        router_scale_w: router_scale_w,
+        per_expert_scale_w: per_expert_scale_w,
+        gate_up_exps: gate_up_exps,
+        down_exps: down_exps,
+        down_exps_kind: down_exps_kind,
+        q8_count: q8_count,
         q4_count: q4_count,
         q6_count: q6_count,
+        q5_count: q5_count,
         f32_count: f32_count
     });
 }
 
-fn g4_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, kv_f16: Integer, active_full: Integer, device: Integer) -> Result<G4Bufs, Text> with sys, fs {
+fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, active_full: Integer, device: Integer) -> Result<G4Bufs, Text> with sys, fs {
     let push4 = std::bytes::new(4, 0)?;
     let push8 = std::bytes::new(8, 0)?;
     let push16 = std::bytes::new(16, 0)?;
@@ -4545,10 +4698,14 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, kv_f1
     let params_buf = alloc_gpu_zero(16, device)?;
     let params_host = std::bytes::new(16, 0)?;
     let idx_host = std::bytes::new(4, 0)?;
-    let q_buf = alloc_gpu_zero(g.q_dim * 4, device)?;
+    let qd_max = g.q_dim;
+    if g.n_embd > qd_max {
+        qd_max = g.n_embd;
+    }
+    let q_buf = alloc_gpu_zero(qd_max * 4, device)?;
     let k_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
     let v_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
-    let attn_out_buf = alloc_gpu_zero(g.q_dim * 4, device)?;
+    let attn_out_buf = alloc_gpu_zero(qd_max * 4, device)?;
     let gate_buf = alloc_gpu_zero(g.n_ff * 4, device)?;
     let up_buf = alloc_gpu_zero(g.n_ff * 4, device)?;
     let scores_buf = alloc_gpu_zero(g.n_head * capacity * 4, device)?;
@@ -4558,11 +4715,13 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, kv_f1
     let words_total = 0;
     let swa_words = 0;
     let full_words = 0;
+    let n_local = layer_end - layer_start;
     let li = 0;
-    while li < g.n_layer {
-        let swa = gguf::gemma4_is_swa(g, li);
-        let hd = gguf::gemma4_head_dim(g, li);
-        let nkv = gguf::gemma4_head_count_kv(g, li);
+    while li < n_local {
+        let gl = layer_start + li;
+        let swa = gguf::gemma4_is_swa(g, gl);
+        let hd = gguf::gemma4_head_dim(g, gl);
+        let nkv = gguf::gemma4_head_count_kv(g, gl);
         let kvd = nkv * hd;
         let stride = capacity;
         if swa {
@@ -4609,6 +4768,18 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, kv_f1
 
     let out_logits = alloc_gpu_zero(g.vocab * 4, device)?;
     let out_argmax = alloc_gpu_zero(4, device)?;
+    let moe_m_buf = 0;
+    let moe_e_buf = 0;
+    let route_idx = 0;
+    let route_w = 0;
+    let moe_hidden = 0;
+    if g.n_experts > 0 {
+        moe_m_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+        moe_e_buf = alloc_gpu_zero(g.n_embd * 4, device)?;
+        route_idx = alloc_gpu_zero(g.top_k * 4, device)?;
+        route_w = alloc_gpu_zero(g.top_k * 4, device)?;
+        moe_hidden = alloc_gpu_zero(g.top_k * g.expert_ff * 4, device)?;
+    }
     return Ok(record G4Bufs {
         push4: push4,
         push8: push8,
@@ -4643,7 +4814,12 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, kv_f1
         cos_table_full: cos_table_full,
         sin_table_full: sin_table_full,
         out_logits: out_logits,
-        out_argmax: out_argmax
+        out_argmax: out_argmax,
+        moe_m_buf: moe_m_buf,
+        moe_e_buf: moe_e_buf,
+        route_idx: route_idx,
+        route_w: route_w,
+        moe_hidden: moe_hidden
     });
 }
 
@@ -4652,15 +4828,22 @@ fn g4_dispatch_matvec(st: G4State, cmd: Integer, kind: Integer, weight: Integer,
     push::u32_le(st.push16, 4, cols)?;
     push::u32_le(st.push16, 8, 0)?;
     push::u32_le(st.push16, 12, 0)?;
-    if kind != 12 && kind != 14 {
+    if kind != 8 && kind != 12 && kind != 14 {
         return Error("runner: unsupported gemma4 matvec tensor type");
     }
     let grid = (rows + 3) / 4;
+    if kind == 8 {
+        grid = (rows + 7) / 8;
+    }
     let gx = grid;
     let gy = 1;
     if grid > 65535 {
         gy = (grid + 65534) / 65535;
         gx = (grid + gy - 1) / gy;
+    }
+    if kind == 8 {
+        std::gpu::cmd_dispatch(cmd, st.sh_q8_matvec, [weight, x, y, y, y], [gx, gy, 1], st.push16)?;
+        return Ok(true);
     }
     if kind == 12 {
         std::gpu::cmd_dispatch(cmd, st.sh_q4_matvec, [weight, x, y, y, y, weight], [gx, gy, 1], st.push16)?;
@@ -4778,67 +4961,224 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
         std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.ffn_norm[layer], st.norm_buf], [1, 1, 1], st.push8)?;
         std::gpu::cmd_barrier(cmd)?;
 
-        g4_dispatch_matvec(st, cmd, 12, st.gate_w[layer], st.norm_buf, st.gate_buf, st.n_ff, st.n_embd)?;
-        g4_dispatch_matvec(st, cmd, 12, st.up_w[layer], st.norm_buf, st.up_buf, st.n_ff, st.n_embd)?;
-        std::gpu::cmd_barrier(cmd)?;
+        if st.is_moe != 0 {
+            g4_dispatch_matvec(st, cmd, st.gate_kind[layer], st.gate_w[layer], st.norm_buf, st.gate_buf, st.n_ff, st.n_embd)?;
+            g4_dispatch_matvec(st, cmd, st.up_kind[layer], st.up_w[layer], st.norm_buf, st.up_buf, st.n_ff, st.n_embd)?;
+            std::gpu::cmd_barrier(cmd)?;
 
-        push::u32_le(st.push4, 0, st.n_ff)?;
-        let geglu_grid = (st.n_ff + 63) / 64;
-        std::gpu::cmd_dispatch(cmd, st.sh_geglu, [st.gate_buf, st.up_buf], [geglu_grid, 1, 1], st.push4)?;
-        std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(st.push4, 0, st.n_ff)?;
+            let geglu_grid = (st.n_ff + 63) / 64;
+            std::gpu::cmd_dispatch(cmd, st.sh_geglu, [st.gate_buf, st.up_buf], [geglu_grid, 1, 1], st.push4)?;
+            std::gpu::cmd_barrier(cmd)?;
 
-        g4_dispatch_matvec(st, cmd, st.down_kind[layer], st.down_w[layer], st.gate_buf, st.norm_buf, st.n_embd, st.n_ff)?;
-        std::gpu::cmd_barrier(cmd)?;
+            g4_dispatch_matvec(st, cmd, st.down_kind[layer], st.down_w[layer], st.gate_buf, st.attn_out_buf, st.n_embd, st.n_ff)?;
+            std::gpu::cmd_barrier(cmd)?;
 
-        push::u32_le(st.push32, 0, st.n_embd)?;
-        push::u32_le(st.push32, 4, 0)?;
-        push::u32_le(st.push32, 8, 0)?;
-        push::u32_le(st.push32, 12, 0)?;
-        push::u32_le(st.push32, 16, 0)?;
-        push::u32_le(st.push32, 20, 0)?;
-        push::f32_le(st.push32, 24, st.layer_scale[layer])?;
-        push::u32_le(st.push32, 28, st.eps_bits)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_post_norm, [
-            st.norm_buf,
-            st.k_buf,
-            vsrc,
-            st.q_norm_w[layer],
-            st.k_norm_w[layer],
-            cos_buf,
-            sin_buf,
-            st.kv_keys,
-            st.kv_values,
-            st.params_buf,
-            st.x_buf,
-            st.post_ffw_norm[layer]
-        ], [1, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
+            // M = rmsnorm(shared dense FFN output, post_ffw_norm_1)
+            push::u32_le(st.push8, 0, st.n_embd)?;
+            push::f32_le(st.push8, 4, eps)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.attn_out_buf, st.post_ffw_norm_1[layer], st.moe_m_buf], [1, 1, 1], st.push8)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            // E_in = rmsnorm(attn_out, pre_ffw_norm_2)
+            std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.pre_ffw_norm_2[layer], st.moe_e_buf], [1, 1, 1], st.push8)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            // Router on attn_out with router scale and per-expert scale.
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.n_experts)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, 0)?;
+            push::f32_le(st.push32, 16, eps)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_moe_router, [
+                st.x_buf,
+                st.router_w[layer],
+                st.router_scale_w[layer],
+                st.per_expert_scale_w[layer],
+                st.route_idx,
+                st.route_w
+            ], [1, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            // Fused gate_up Q4_K + GeGLU into hidden[top_k * expert_ff].
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.expert_ff)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, st.n_experts * 2 * st.expert_ff)?;
+            push::u32_le(st.push32, 16, 1)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
+            let moe_up_grid = (st.top_k * st.expert_ff + 3) / 4;
+            std::gpu::cmd_dispatch(cmd, st.sh_moe_up, [
+                st.gate_up_exps[layer],
+                st.gate_up_exps[layer],
+                st.moe_e_buf,
+                st.route_idx,
+                st.moe_hidden
+            ], [moe_up_grid, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, st.expert_ff)?;
+            push::u32_le(st.push32, 8, st.top_k)?;
+            push::u32_le(st.push32, 12, 1)?;
+            push::u32_le(st.push32, 16, 0)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::u32_le(st.push32, 24, 0)?;
+            push::u32_le(st.push32, 28, 0)?;
+            let moe_down_grid = (st.n_embd + 3) / 4;
+            let dk = st.down_exps_kind[layer];
+            if dk == 7 {
+                std::gpu::cmd_dispatch(cmd, st.sh_moe_down_q5, [
+                    st.down_exps[layer],
+                    st.moe_hidden,
+                    st.route_idx,
+                    st.route_w,
+                    st.moe_e_buf
+                ], [moe_down_grid, 1, 1], st.push32)?;
+            } else if dk == 8 {
+                std::gpu::cmd_dispatch(cmd, st.sh_moe_down_q8, [
+                    st.down_exps[layer],
+                    st.moe_hidden,
+                    st.route_idx,
+                    st.route_w,
+                    st.moe_e_buf
+                ], [moe_down_grid, 1, 1], st.push32)?;
+            } else {
+                return Error("runner: unsupported gemma4 moe down_exps type");
+            }
+            std::gpu::cmd_barrier(cmd)?;
+
+            // C = M + rmsnorm(raw_moe, post_ffw_norm_2) stored in moe_m_buf.
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, 0)?;
+            push::u32_le(st.push32, 8, 0)?;
+            push::u32_le(st.push32, 12, 0)?;
+            push::u32_le(st.push32, 16, 0)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::f32_le(st.push32, 24, 1.0)?;
+            push::u32_le(st.push32, 28, st.eps_bits)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_post_norm, [
+                st.moe_e_buf,
+                st.k_buf,
+                vsrc,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                cos_buf,
+                sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.params_buf,
+                st.moe_m_buf,
+                st.post_ffw_norm_2[layer]
+            ], [1, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            // out = (residual + rmsnorm(C, post_ffw_norm)) * layer_scale.
+            push::f32_le(st.push32, 24, st.layer_scale[layer])?;
+            std::gpu::cmd_dispatch(cmd, st.sh_post_norm, [
+                st.moe_m_buf,
+                st.k_buf,
+                vsrc,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                cos_buf,
+                sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.params_buf,
+                st.x_buf,
+                st.post_ffw_norm[layer]
+            ], [1, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        } else {
+            g4_dispatch_matvec(st, cmd, st.gate_kind[layer], st.gate_w[layer], st.norm_buf, st.gate_buf, st.n_ff, st.n_embd)?;
+            g4_dispatch_matvec(st, cmd, st.up_kind[layer], st.up_w[layer], st.norm_buf, st.up_buf, st.n_ff, st.n_embd)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(st.push4, 0, st.n_ff)?;
+            let geglu_grid = (st.n_ff + 63) / 64;
+            std::gpu::cmd_dispatch(cmd, st.sh_geglu, [st.gate_buf, st.up_buf], [geglu_grid, 1, 1], st.push4)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            g4_dispatch_matvec(st, cmd, st.down_kind[layer], st.down_w[layer], st.gate_buf, st.norm_buf, st.n_embd, st.n_ff)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(st.push32, 0, st.n_embd)?;
+            push::u32_le(st.push32, 4, 0)?;
+            push::u32_le(st.push32, 8, 0)?;
+            push::u32_le(st.push32, 12, 0)?;
+            push::u32_le(st.push32, 16, 0)?;
+            push::u32_le(st.push32, 20, 0)?;
+            push::f32_le(st.push32, 24, st.layer_scale[layer])?;
+            push::u32_le(st.push32, 28, st.eps_bits)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_post_norm, [
+                st.norm_buf,
+                st.k_buf,
+                vsrc,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                cos_buf,
+                sin_buf,
+                st.kv_keys,
+                st.kv_values,
+                st.params_buf,
+                st.x_buf,
+                st.post_ffw_norm[layer]
+            ], [1, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
 
         layer = layer + 1;
     }
 
-    push::u32_le(st.push8, 0, st.n_embd)?;
-    push::f32_le(st.push8, 4, eps)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.out_norm, st.norm_buf], [1, 1, 1], st.push8)?;
-    std::gpu::cmd_barrier(cmd)?;
+    if st.with_head != 0 {
+        push::u32_le(st.push8, 0, st.n_embd)?;
+        push::f32_le(st.push8, 4, eps)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [st.x_buf, st.out_norm, st.norm_buf], [1, 1, 1], st.push8)?;
+        std::gpu::cmd_barrier(cmd)?;
 
-    g4_dispatch_matvec(st, cmd, st.out_kind, st.out_w, st.norm_buf, st.out_logits, st.vocab, st.n_embd)?;
-    std::gpu::cmd_barrier(cmd)?;
+        g4_dispatch_matvec(st, cmd, st.out_kind, st.out_w, st.norm_buf, st.out_logits, st.vocab, st.n_embd)?;
+        std::gpu::cmd_barrier(cmd)?;
 
-    push::u32_le(st.push8, 0, st.vocab)?;
-    push::u32_le(st.push8, 4, 0)?;
-    std::gpu::cmd_dispatch(cmd, st.sh_argmax, [st.out_logits, st.out_argmax], [1, 1, 1], st.push8)?;
-    std::gpu::cmd_barrier(cmd)?;
+        push::u32_le(st.push8, 0, st.vocab)?;
+        push::u32_le(st.push8, 4, 0)?;
+        std::gpu::cmd_dispatch(cmd, st.sh_argmax, [st.out_logits, st.out_argmax], [1, 1, 1], st.push8)?;
+        std::gpu::cmd_barrier(cmd)?;
+    }
     return Ok(cmd);
 }
 
 fn g4_dequant_embedding_into(st: G4State, token_id: Integer, dst: Integer, dst_offset: Integer) -> Result<Boolean, Text> {
-    if st.emb_kind != 12 {
+    if st.emb_kind != 8 && st.emb_kind != 12 {
         return Error("runner: gemma4 unsupported token_embd tensor type");
     }
     let row_off = st.token_embd_abs + token_id * st.token_embd_row_bytes;
     let emb_scale = std::math::sqrt(std::math::to_real(st.n_embd));
     let out_i = 0;
+    if st.emb_kind == 8 {
+        let blocks = st.n_embd / 32;
+        let b = 0;
+        while b < blocks {
+            let s = row_off + b * 34;
+            let d = f32_round(std::bytes::read_f16(st.mm, s)?);
+            let l = 0;
+            while l < 32 {
+                let qb = std::bytes::get(st.mm, s + 2 + l)?;
+                let q = signed_byte(qb);
+                let v = f32_round(f32_round(d * std::math::to_real(q)) * emb_scale);
+                std::bytes::write_f32(dst, dst_offset + (out_i + l) * 4, v)?;
+                l = l + 1;
+            }
+            out_i = out_i + 32;
+            b = b + 1;
+        }
+        return Ok(true);
+    }
     let blocks = st.n_embd / 256;
     let b = 0;
     while b < blocks {
@@ -4879,9 +5219,11 @@ fn g4_dequant_embedding(st: G4State, token_id: Integer) -> Result<Boolean, Text>
     return g4_dequant_embedding_into(st, token_id, st.x_host, 0);
 }
 
-fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
-    g4_dequant_embedding(st, token_id)?;
-    std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+fn g4_prepare_token(st: G4State, token_id: Integer, pos: Integer, do_embed: Boolean) -> Result<Boolean, Text> with sys, fs {
+    if do_embed {
+        g4_dequant_embedding(st, token_id)?;
+        std::gpu::buffer_write_bytes(st.x_buf, 0, st.x_host, 0, st.n_embd * 4)?;
+    }
     push::u32_le(st.params_host, 0, pos)?;
     push::u32_le(st.params_host, 4, 0)?;
     push::u32_le(st.params_host, 8, 0)?;
@@ -4893,6 +5235,11 @@ fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, 
     let full_off = pos * st.full_rope_len;
     std::gpu::buffer_write_bytes(st.cos_full_buf, 0, st.cos_table_full, full_off, st.full_rope_len)?;
     std::gpu::buffer_write_bytes(st.sin_full_buf, 0, st.sin_table_full, full_off, st.full_rope_len)?;
+    return Ok(true);
+}
+
+fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
+    g4_prepare_token(st, token_id, pos, true)?;
     std::gpu::cmd_submit_wait(fwd_cmd)?;
     let idx = -1;
     if want_index {
@@ -4902,11 +5249,43 @@ fn g4_run_token(st: G4State, fwd_cmd: Integer, token_id: Integer, pos: Integer, 
     return Ok(idx);
 }
 
+struct G4SplitStep {
+    idx: Integer,
+    dev0_s: Real,
+    xfer_s: Real,
+    dev1_s: Real
+}
+
+fn g4_run_token_split(st0: G4State, cmd0: Integer, st1: G4State, cmd1: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<G4SplitStep, Text> with sys, fs, time {
+    g4_prepare_token(st0, token_id, pos, true)?;
+    g4_prepare_token(st1, token_id, pos, false)?;
+    let t0 = std::datetime::monotonic_ns();
+    std::gpu::cmd_submit_wait(cmd0)?;
+    let t1 = std::datetime::monotonic_ns();
+    std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    let t2 = std::datetime::monotonic_ns();
+    std::gpu::cmd_submit_wait(cmd1)?;
+    let t3 = std::datetime::monotonic_ns();
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st1.out_argmax, 0, st1.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st1.idx_host, 0)?;
+    }
+    return Ok(record G4SplitStep {
+        idx: idx,
+        dev0_s: std::math::to_real(t1 - t0) / 1000000000.0,
+        xfer_s: std::math::to_real(t2 - t1) / 1000000000.0,
+        dev1_s: std::math::to_real(t3 - t2) / 1000000000.0
+    });
+}
+
 
 struct G4Batch {
     sh_rmsnorm: Integer,
     sh_q4_mm: List<Integer>,
     sh_q6_mm: List<Integer>,
+    sh_q8_mm: Integer,
     x_batch: Integer,
     norm_batch: Integer,
     q_batch: Integer,
@@ -4915,6 +5294,11 @@ struct G4Batch {
     attn_batch: Integer,
     gate_batch: Integer,
     up_batch: Integer,
+    moe_hidden_batch: Integer,
+    moe_route_idx: Integer,
+    moe_route_w: Integer,
+    moe_m_batch: Integer,
+    moe_e_batch: Integer,
     params_buf: Integer,
     params_host: Integer,
     cos_swa_buf: Integer,
@@ -4938,7 +5322,9 @@ struct G4Batch {
 
 fn g4_dispatch_batch_mm(st: G4State, gb: G4Batch, cmd: Integer, kind: Integer, weight: Integer, x: Integer, y: Integer, rows: Integer, cols: Integer, flags: Integer, batch: Integer, x_stride: Integer, y_stride: Integer) -> Result<Boolean, Text> with sys, fs {
     let sh = 0;
-    if kind == 12 {
+    if kind == 8 {
+        sh = gb.sh_q8_mm;
+    } else if kind == 12 {
         sh = gb.sh_q4_mm[batch];
     } else if kind == 14 {
         sh = gb.sh_q6_mm[batch];
@@ -4983,6 +5369,7 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
         bi = bi + 1;
     }
     let sh_rmsnorm = load_shader(spv_dir, "batch_rmsnorm.spv", 16, spec_none, device)?;
+    let sh_q8_mm = load_shader(spv_dir, "q8_0_matmul.spv", 32, spec_none, device)?;
     let qmax = 0;
     let kvmax = 0;
     let li = 0;
@@ -5011,6 +5398,18 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
     let attn_batch = alloc_gpu_zero(bmax * qmax * 4, device)?;
     let gate_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
     let up_batch = alloc_gpu_zero(bmax * n_ff * 4, device)?;
+    let moe_hidden_batch = 0;
+    let moe_route_idx = 0;
+    let moe_route_w = 0;
+    let moe_m_batch = 0;
+    let moe_e_batch = 0;
+    if st.is_moe != 0 {
+        moe_hidden_batch = alloc_gpu_zero(bmax * st.top_k * st.expert_ff * 4, device)?;
+        moe_route_idx = alloc_gpu_zero(bmax * st.top_k * 4, device)?;
+        moe_route_w = alloc_gpu_zero(bmax * st.top_k * 4, device)?;
+        moe_m_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+        moe_e_batch = alloc_gpu_zero(bmax * n_embd * 4, device)?;
+    }
     let params_buf = alloc_gpu_zero(bmax * 256, device)?;
     let params_host = std::bytes::new(bmax * 256, 0)?;
     let swa_bytes = bmax * st.swa_rope_len;
@@ -5033,6 +5432,7 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
         sh_rmsnorm: sh_rmsnorm,
         sh_q4_mm: sh_q4_mm,
         sh_q6_mm: sh_q6_mm,
+        sh_q8_mm: sh_q8_mm,
         x_batch: x_batch,
         norm_batch: norm_batch,
         q_batch: q_batch,
@@ -5041,6 +5441,11 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
         attn_batch: attn_batch,
         gate_batch: gate_batch,
         up_batch: up_batch,
+        moe_hidden_batch: moe_hidden_batch,
+        moe_route_idx: moe_route_idx,
+        moe_route_w: moe_route_w,
+        moe_m_batch: moe_m_batch,
+        moe_e_batch: moe_e_batch,
         params_buf: params_buf,
         params_host: params_host,
         cos_swa_buf: cos_swa_buf,
@@ -5196,37 +5601,159 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
         push::u32_le(gb.push16, 12, 0)?;
         std::gpu::cmd_dispatch(cmd, gb.sh_rmsnorm, [gb.x_batch, st.ffn_norm[layer], gb.norm_batch], [batch, 1, 1], gb.push16)?;
         std::gpu::cmd_barrier(cmd)?;
-        g4_dispatch_batch_mm(st, gb, cmd, 12, st.gate_w[layer], gb.norm_batch, gb.gate_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
-        g4_dispatch_batch_mm(st, gb, cmd, 12, st.up_w[layer], gb.norm_batch, gb.up_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        g4_dispatch_batch_mm(st, gb, cmd, st.gate_kind[layer], st.gate_w[layer], gb.norm_batch, gb.gate_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
+        g4_dispatch_batch_mm(st, gb, cmd, st.up_kind[layer], st.up_w[layer], gb.norm_batch, gb.up_batch, n_ff, n_embd, 0, batch, n_embd, n_ff)?;
         std::gpu::cmd_barrier(cmd)?;
         push::u32_le(gb.push4, 0, batch * n_ff)?;
         let geglu_grid = (batch * n_ff + 63) / 64;
         std::gpu::cmd_dispatch(cmd, st.sh_geglu, [gb.gate_batch, gb.up_batch], [geglu_grid, 1, 1], gb.push4)?;
         std::gpu::cmd_barrier(cmd)?;
-        g4_dispatch_batch_mm(st, gb, cmd, st.down_kind[layer], st.down_w[layer], gb.gate_batch, gb.norm_batch, n_embd, n_ff, 0, batch, n_ff, n_embd)?;
-        std::gpu::cmd_barrier(cmd)?;
-        push::u32_le(gb.push32, 0, n_embd)?;
-        push::u32_le(gb.push32, 4, 0)?;
-        push::u32_le(gb.push32, 8, 0)?;
-        push::u32_le(gb.push32, 12, 0)?;
-        push::u32_le(gb.push32, 16, 0)?;
-        push::u32_le(gb.push32, 20, 0)?;
-        push::f32_le(gb.push32, 24, st.layer_scale[layer])?;
-        push::u32_le(gb.push32, 28, st.eps_bits)?;
-        t = 0;
-        while t < batch {
-            let x_off = t * x_stride_b;
-            std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
-                gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
-            ], [
-                x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
-            ], [
-                x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
-            ], [1, 1, 1], gb.push32)?;
+        if st.is_moe != 0 {
+            g4_dispatch_batch_mm(st, gb, cmd, st.down_kind[layer], st.down_w[layer], gb.gate_batch, gb.attn_batch, n_embd, n_ff, 0, batch, n_ff, n_embd)?;
             std::gpu::cmd_barrier(cmd)?;
-            t = t + 1;
+
+            push::u32_le(gb.push16, 0, n_embd)?;
+            push::u32_le(gb.push16, 4, batch)?;
+            push::f32_le(gb.push16, 8, eps)?;
+            push::u32_le(gb.push16, 12, 0)?;
+            std::gpu::cmd_dispatch(cmd, gb.sh_rmsnorm, [gb.attn_batch, st.post_ffw_norm_1[layer], gb.moe_m_batch], [batch, 1, 1], gb.push16)?;
+            std::gpu::cmd_barrier(cmd)?;
+            std::gpu::cmd_dispatch(cmd, gb.sh_rmsnorm, [gb.x_batch, st.pre_ffw_norm_2[layer], gb.moe_e_batch], [batch, 1, 1], gb.push16)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(gb.push32, 0, n_embd)?;
+            push::u32_le(gb.push32, 4, st.n_experts)?;
+            push::u32_le(gb.push32, 8, st.top_k)?;
+            push::u32_le(gb.push32, 12, 0)?;
+            push::f32_le(gb.push32, 16, eps)?;
+            push::u32_le(gb.push32, 20, 0)?;
+            push::u32_le(gb.push32, 24, 0)?;
+            push::u32_le(gb.push32, 28, 0)?;
+            std::gpu::cmd_dispatch(cmd, st.sh_moe_router, [
+                gb.x_batch,
+                st.router_w[layer],
+                st.router_scale_w[layer],
+                st.per_expert_scale_w[layer],
+                gb.moe_route_idx,
+                gb.moe_route_w
+            ], [batch, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(gb.push32, 0, n_embd)?;
+            push::u32_le(gb.push32, 4, st.expert_ff)?;
+            push::u32_le(gb.push32, 8, st.top_k)?;
+            push::u32_le(gb.push32, 12, st.n_experts * 2 * st.expert_ff)?;
+            push::u32_le(gb.push32, 16, batch)?;
+            push::u32_le(gb.push32, 20, 0)?;
+            push::u32_le(gb.push32, 24, 0)?;
+            push::u32_le(gb.push32, 28, 0)?;
+            let moe_up_grid_b = (batch * st.top_k * st.expert_ff + 3) / 4;
+            std::gpu::cmd_dispatch(cmd, st.sh_moe_up, [
+                st.gate_up_exps[layer],
+                st.gate_up_exps[layer],
+                gb.moe_e_batch,
+                gb.moe_route_idx,
+                gb.moe_hidden_batch
+            ], [moe_up_grid_b, 1, 1], gb.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(gb.push32, 0, n_embd)?;
+            push::u32_le(gb.push32, 4, st.expert_ff)?;
+            push::u32_le(gb.push32, 8, st.top_k)?;
+            push::u32_le(gb.push32, 12, batch)?;
+            push::u32_le(gb.push32, 16, 0)?;
+            push::u32_le(gb.push32, 20, 0)?;
+            push::u32_le(gb.push32, 24, 0)?;
+            push::u32_le(gb.push32, 28, 0)?;
+            let moe_down_grid_b = (batch * n_embd + 3) / 4;
+            let dkb = st.down_exps_kind[layer];
+            if dkb == 7 {
+                std::gpu::cmd_dispatch(cmd, st.sh_moe_down_q5, [
+                    st.down_exps[layer],
+                    gb.moe_hidden_batch,
+                    gb.moe_route_idx,
+                    gb.moe_route_w,
+                    gb.moe_e_batch
+                ], [moe_down_grid_b, 1, 1], gb.push32)?;
+            } else if dkb == 8 {
+                std::gpu::cmd_dispatch(cmd, st.sh_moe_down_q8, [
+                    st.down_exps[layer],
+                    gb.moe_hidden_batch,
+                    gb.moe_route_idx,
+                    gb.moe_route_w,
+                    gb.moe_e_batch
+                ], [moe_down_grid_b, 1, 1], gb.push32)?;
+            } else {
+                return Error("runner: unsupported gemma4 moe down_exps type");
+            }
+            std::gpu::cmd_barrier(cmd)?;
+
+            push::u32_le(gb.push32, 0, n_embd)?;
+            push::u32_le(gb.push32, 4, 0)?;
+            push::u32_le(gb.push32, 8, 0)?;
+            push::u32_le(gb.push32, 12, 0)?;
+            push::u32_le(gb.push32, 16, 0)?;
+            push::u32_le(gb.push32, 20, 0)?;
+            push::f32_le(gb.push32, 24, 1.0)?;
+            push::u32_le(gb.push32, 28, st.eps_bits)?;
+            t = 0;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
+                    gb.moe_e_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.moe_m_batch, st.post_ffw_norm_2[layer]
+                ], [
+                    x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
+                ], [
+                    x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                ], [1, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+
+            push::f32_le(gb.push32, 24, st.layer_scale[layer])?;
+            t = 0;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
+                    gb.moe_m_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
+                ], [
+                    x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
+                ], [
+                    x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                ], [1, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+        } else {
+            g4_dispatch_batch_mm(st, gb, cmd, st.down_kind[layer], st.down_w[layer], gb.gate_batch, gb.norm_batch, n_embd, n_ff, 0, batch, n_ff, n_embd)?;
+            std::gpu::cmd_barrier(cmd)?;
+            push::u32_le(gb.push32, 0, n_embd)?;
+            push::u32_le(gb.push32, 4, 0)?;
+            push::u32_le(gb.push32, 8, 0)?;
+            push::u32_le(gb.push32, 12, 0)?;
+            push::u32_le(gb.push32, 16, 0)?;
+            push::u32_le(gb.push32, 20, 0)?;
+            push::f32_le(gb.push32, 24, st.layer_scale[layer])?;
+            push::u32_le(gb.push32, 28, st.eps_bits)?;
+            t = 0;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
+                    gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
+                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
+                ], [
+                    x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
+                ], [
+                    x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                ], [1, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
         }
         layer = layer + 1;
     }
@@ -5246,7 +5773,7 @@ fn g4_prewarm_batch_prefill(st: G4State, gb: G4Batch, batch: Integer) -> Result<
     return Ok(true);
 }
 
-fn g4_run_batch_prefill(st: G4State, gb: G4Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
+fn g4_batch_prepare(st: G4State, gb: G4Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer, do_embed: Boolean) -> Result<Boolean, Text> with sys, fs {
     if batch < 1 || batch > gb.bmax {
         return Error("gemma4 prefill: chunk size outside prepared range");
     }
@@ -5257,13 +5784,15 @@ fn g4_run_batch_prefill(st: G4State, gb: G4Batch, tokens: List<Integer>, token_s
         }
         g = g + 1;
     }
-    let t = 0;
-    while t < batch {
-        g4_dequant_embedding_into(st, tokens[token_start + t], gb.x_host, t * st.n_embd * 4)?;
-        t = t + 1;
+    if do_embed {
+        let t = 0;
+        while t < batch {
+            g4_dequant_embedding_into(st, tokens[token_start + t], gb.x_host, t * st.n_embd * 4)?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(gb.x_batch, 0, gb.x_host, 0, batch * st.n_embd * 4)?;
     }
-    std::gpu::buffer_write_bytes(gb.x_batch, 0, gb.x_host, 0, batch * st.n_embd * 4)?;
-    t = 0;
+    let t = 0;
     while t < batch {
         push::u32_le(gb.params_host, t * 256 + 0, start_pos + t)?;
         push::u32_le(gb.params_host, t * 256 + 4, 0)?;
@@ -5282,12 +5811,49 @@ fn g4_run_batch_prefill(st: G4State, gb: G4Batch, tokens: List<Integer>, token_s
     std::bytes::copy_range(gb.sin_full_host, 0, st.sin_table_full, start_pos * st.full_rope_len, full_len)?;
     std::gpu::buffer_write_bytes(gb.cos_full_buf, 0, gb.cos_full_host, 0, full_len)?;
     std::gpu::buffer_write_bytes(gb.sin_full_buf, 0, gb.sin_full_host, 0, full_len)?;
+    return Ok(true);
+}
+
+fn g4_run_batch_prefill(st: G4State, gb: G4Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
+    g4_batch_prepare(st, gb, tokens, token_start, batch, start_pos, true)?;
     let g = 0;
     while g < gb.groups {
         std::gpu::cmd_submit_wait(gb.prefill_cmds[batch * gb.groups + g])?;
         g = g + 1;
     }
     return Ok(true);
+}
+
+struct G4BatchTime {
+    dev0_s: Real,
+    xfer_s: Real,
+    dev1_s: Real
+}
+
+fn g4_run_batch_chunk_split(st0: G4State, gb0: G4Batch, st1: G4State, gb1: G4Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<G4BatchTime, Text> with sys, fs, time {
+    g4_batch_prepare(st0, gb0, tokens, token_start, batch, start_pos, true)?;
+    g4_batch_prepare(st1, gb1, tokens, token_start, batch, start_pos, false)?;
+    let t0 = std::datetime::monotonic_ns();
+    let g = 0;
+    while g < gb0.groups {
+        std::gpu::cmd_submit_wait(gb0.prefill_cmds[batch * gb0.groups + g])?;
+        g = g + 1;
+    }
+    let t1 = std::datetime::monotonic_ns();
+    std::gpu::buffer_download_bytes_into(gb0.x_batch, 0, gb0.x_host, 0, batch * st0.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(gb1.x_batch, 0, gb0.x_host, 0, batch * st1.n_embd * 4)?;
+    let t2 = std::datetime::monotonic_ns();
+    g = 0;
+    while g < gb1.groups {
+        std::gpu::cmd_submit_wait(gb1.prefill_cmds[batch * gb1.groups + g])?;
+        g = g + 1;
+    }
+    let t3 = std::datetime::monotonic_ns();
+    return Ok(record G4BatchTime {
+        dev0_s: std::math::to_real(t1 - t0) / 1000000000.0,
+        xfer_s: std::math::to_real(t2 - t1) / 1000000000.0,
+        dev1_s: std::math::to_real(t3 - t2) / 1000000000.0
+    });
 }
 
 fn g4_free_batch(gb: G4Batch) -> Result<Boolean, Text> with sys, fs {
@@ -5309,6 +5875,7 @@ fn g4_free_batch(gb: G4Batch) -> Result<Boolean, Text> with sys, fs {
         bi = bi + 1;
     }
     std::gpu::shader_free(gb.sh_rmsnorm)?;
+    std::gpu::shader_free(gb.sh_q8_mm)?;
     std::gpu::buffer_free(gb.x_batch)?;
     std::gpu::buffer_free(gb.norm_batch)?;
     std::gpu::buffer_free(gb.q_batch)?;
@@ -5317,6 +5884,13 @@ fn g4_free_batch(gb: G4Batch) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(gb.attn_batch)?;
     std::gpu::buffer_free(gb.gate_batch)?;
     std::gpu::buffer_free(gb.up_batch)?;
+    if gb.moe_hidden_batch != 0 {
+        std::gpu::buffer_free(gb.moe_hidden_batch)?;
+        std::gpu::buffer_free(gb.moe_route_idx)?;
+        std::gpu::buffer_free(gb.moe_route_w)?;
+        std::gpu::buffer_free(gb.moe_m_batch)?;
+        std::gpu::buffer_free(gb.moe_e_batch)?;
+    }
     std::gpu::buffer_free(gb.params_buf)?;
     std::gpu::buffer_free(gb.cos_swa_buf)?;
     std::gpu::buffer_free(gb.sin_swa_buf)?;
@@ -5360,6 +5934,21 @@ fn g4_free_state(st: G4State) -> Result<Boolean, Text> with sys, fs {
     g4_free_list(st.gate_w)?;
     g4_free_list(st.up_w)?;
     g4_free_list(st.down_w)?;
+    g4_free_list(st.pre_ffw_norm_2)?;
+    g4_free_list(st.post_ffw_norm_1)?;
+    g4_free_list(st.post_ffw_norm_2)?;
+    g4_free_list(st.router_w)?;
+    g4_free_list(st.router_scale_w)?;
+    g4_free_list(st.per_expert_scale_w)?;
+    g4_free_list(st.gate_up_exps)?;
+    g4_free_list(st.down_exps)?;
+    if st.moe_m_buf != 0 {
+        std::gpu::buffer_free(st.moe_m_buf)?;
+        std::gpu::buffer_free(st.moe_e_buf)?;
+        std::gpu::buffer_free(st.route_idx)?;
+        std::gpu::buffer_free(st.route_w)?;
+        std::gpu::buffer_free(st.moe_hidden)?;
+    }
     std::gpu::buffer_free(st.x_buf)?;
     std::gpu::buffer_free(st.norm_buf)?;
     std::gpu::buffer_free(st.params_buf)?;
@@ -5376,18 +5965,33 @@ fn g4_free_state(st: G4State) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(st.sin_swa_buf)?;
     std::gpu::buffer_free(st.cos_full_buf)?;
     std::gpu::buffer_free(st.sin_full_buf)?;
-    std::gpu::buffer_free(st.out_w)?;
-    std::gpu::buffer_free(st.out_norm)?;
-    std::gpu::buffer_free(st.out_logits)?;
-    std::gpu::buffer_free(st.out_argmax)?;
+    if st.out_w != 0 {
+        std::gpu::buffer_free(st.out_w)?;
+    }
+    if st.out_norm != 0 {
+        std::gpu::buffer_free(st.out_norm)?;
+    }
+    if st.out_logits != 0 {
+        std::gpu::buffer_free(st.out_logits)?;
+    }
+    if st.out_argmax != 0 {
+        std::gpu::buffer_free(st.out_argmax)?;
+    }
     std::gpu::shader_free(st.sh_rmsnorm)?;
     std::gpu::shader_free(st.sh_argmax)?;
     std::gpu::shader_free(st.sh_q4_matvec)?;
     std::gpu::shader_free(st.sh_q6_matvec)?;
+    std::gpu::shader_free(st.sh_q8_matvec)?;
     std::gpu::shader_free(st.sh_geglu)?;
     std::gpu::shader_free(st.sh_qk_norm)?;
     std::gpu::shader_free(st.sh_post_norm)?;
     std::gpu::shader_free(st.sh_attn)?;
+    if st.sh_moe_router != 0 {
+        std::gpu::shader_free(st.sh_moe_router)?;
+        std::gpu::shader_free(st.sh_moe_up)?;
+        std::gpu::shader_free(st.sh_moe_down_q5)?;
+        std::gpu::shader_free(st.sh_moe_down_q8)?;
+    }
     std::bytes::free(st.x_host)?;
     std::bytes::free(st.params_host)?;
     std::bytes::free(st.idx_host)?;
@@ -5403,10 +6007,14 @@ fn g4_free_state(st: G4State) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, kv_f16: Integer) -> Result<G4Loaded, Text> with sys, fs {
+fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integer, layer_end: Integer, with_head: Integer, capacity: Integer, positions: Integer, kv_f16: Integer) -> Result<G4Loaded, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let mm = std::bytes::from_mmap(model_path)?;
     let g = gguf::parse(mm)?;
+    let is_moe = 0;
+    if g.n_experts > 0 {
+        is_moe = 1;
+    }
     print(std::text::concat(label, std::text::concat("gguf_magic: ", std::text::from_int(g.magic))));
     print(std::text::concat(label, std::text::concat("gguf_version: ", std::text::from_int(g.version))));
     print(std::text::concat(label, std::text::concat("gguf_tensors: ", std::text::from_int(g.tensor_count))));
@@ -5419,6 +6027,9 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
     print(std::text::concat(label, std::text::concat("model_head_dim: ", std::text::from_int(g.head_dim))));
     print(std::text::concat(label, std::text::concat("model_kv_dim: ", std::text::from_int(g.kv_dim))));
     print(std::text::concat(label, std::text::concat("model_q_dim: ", std::text::from_int(g.q_dim))));
+    print(std::text::concat(label, std::text::concat("model_n_experts: ", std::text::from_int(g.n_experts))));
+    print(std::text::concat(label, std::text::concat("model_top_k: ", std::text::from_int(g.top_k))));
+    print(std::text::concat(label, std::text::concat("model_expert_ff: ", std::text::from_int(g.expert_ff))));
     print(std::text::concat(label, std::text::concat("model_vocab: ", std::text::from_int(g.vocab))));
     print(std::text::concat(label, "model_arch_gemma4: 1"));
     print(std::text::concat(label, std::text::concat("model_swa_window: ", std::text::from_int(g.swa_window))));
@@ -5428,15 +6039,20 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
     print(std::text::concat(label, std::text::concat("model_final_logit_softcap_bits: ", std::text::from_int(g.final_logit_softcap_bits))));
     print(std::text::concat(label, std::text::concat("model_bos_token_id: ", std::text::from_int(g.bos_token_id))));
     print(std::text::concat(label, std::text::concat("model_eos_token_id: ", std::text::from_int(g.eos_token_id))));
+    print(std::text::concat(label, std::text::concat("shard_layer_start: ", std::text::from_int(layer_start))));
+    print(std::text::concat(label, std::text::concat("shard_layer_end: ", std::text::from_int(layer_end))));
     print(std::text::concat(label, std::text::concat("model_path: ", model_path)));
 
     let i_tok = require_tensor(g.names, "token_embd.weight")?;
     let emb_kind = g.types[i_tok];
     check_quant(emb_kind, g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
-    if emb_kind != 12 {
-        return Error("runner: gemma4 token_embd must be Q4_K");
+    if emb_kind != 8 && emb_kind != 12 {
+        return Error("runner: gemma4 token_embd must be Q8_0 or Q4_K");
     }
     let token_embd_row_bytes = (g.n_embd / 256) * 144;
+    if emb_kind == 8 {
+        token_embd_row_bytes = (g.n_embd / 32) * 34;
+    }
     if g.byte_sizes[i_tok] != token_embd_row_bytes * g.vocab {
         return Error("gguf: token_embd byte size does not match row layout");
     }
@@ -5450,8 +6066,8 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
         out_idx = i_out;
         out_kind = g.types[i_out];
         check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
-        if out_kind != 12 && out_kind != 14 {
-            return Error("runner: gemma4 output head must be Q4_K or Q6_K");
+        if out_kind != 8 && out_kind != 12 && out_kind != 14 {
+            return Error("runner: gemma4 output head must be Q8_0, Q4_K or Q6_K");
         }
     }
 
@@ -5473,11 +6089,14 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
     }
 
     let spec_none: List<Integer> = [];
+    let spec_q8mv: List<Integer> = [0];
     let spec_qk_f32: List<Integer> = [0, 0];
     let spec_qk_f16: List<Integer> = [0, 1];
     let spec_post: List<Integer> = [1, 0];
     let spec_attn_f32: List<Integer> = [0];
     let spec_attn_f16: List<Integer> = [1];
+    let spec_q5: List<Integer> = [0];
+    let spec_q8d: List<Integer> = [1];
     let spec_qk = spec_qk_f32;
     let spec_attn = spec_attn_f32;
     if kv_f16 != 0 {
@@ -5488,24 +6107,53 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
     let sh_argmax = load_shader("", argmax_spv_path(), 8, spec_none, device)?;
     let sh_q4_matvec = load_shader(spv_dir, "q4_k_matvec.spv", 16, spec_none, device)?;
     let sh_q6_matvec = load_shader(spv_dir, "q6_k_matvec.spv", 16, spec_none, device)?;
+    let sh_q8_matvec = load_shader(spv_dir, "q8_0_matvec.spv", 16, spec_q8mv, device)?;
     let sh_geglu = load_shader(spv_dir, "geglu.spv", 4, spec_none, device)?;
     let sh_qk_norm = load_shader(spv_dir, "gemma4_qk_norm.spv", 32, spec_qk, device)?;
     let sh_post_norm = load_shader(spv_dir, "gemma4_qk_norm.spv", 32, spec_post, device)?;
     let sh_attn = load_shader(spv_dir, "gemma4_attn.spv", 32, spec_attn, device)?;
-    print(std::text::concat(label, "shaders_loaded: 8"));
+    let shader_count = 9;
+    let sh_moe_router = 0;
+    let sh_moe_up = 0;
+    let sh_moe_down_q5 = 0;
+    let sh_moe_down_q8 = 0;
+    if is_moe != 0 {
+        sh_moe_router = load_shader(spv_dir, "gemma4_moe_router.spv", 32, spec_none, device)?;
+        sh_moe_up = load_shader(spv_dir, "gemma4_moe_up_q4k.spv", 32, spec_none, device)?;
+        sh_moe_down_q5 = load_shader(spv_dir, "moe_ffn_q5_1.spv", 32, spec_q5, device)?;
+        sh_moe_down_q8 = load_shader(spv_dir, "moe_ffn_q5_1.spv", 32, spec_q8d, device)?;
+        shader_count = shader_count + 4;
+    }
+    print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(shader_count))));
 
-    let ld = g4_upload_layer_range(mm, g, device)?;
-    let out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[out_idx], g.cols[out_idx], g.rows[out_idx], out_kind, "output.head", device)?;
-    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
-    let q4_count = ld.q4_count + 1;
+    let ld = g4_upload_layer_range(mm, g, layer_start, layer_end, device)?;
+    let out_w = 0;
+    let out_norm = 0;
+    let q8_count = ld.q8_count;
+    let q4_count = ld.q4_count;
     let q6_count = ld.q6_count;
-    let f32_count = ld.f32_count + 1;
-    print(std::text::concat(label, std::text::concat("vram_upload_ok: ", std::text::from_int(q4_count + q6_count + f32_count))));
+    let q5_count = ld.q5_count;
+    let f32_count = ld.f32_count;
+    if with_head != 0 {
+        out_w = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[out_idx], g.cols[out_idx], g.rows[out_idx], out_kind, "output.head", device)?;
+        out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
+        if out_kind == 8 {
+            q8_count = q8_count + 1;
+        } else if out_kind == 12 {
+            q4_count = q4_count + 1;
+        } else {
+            q6_count = q6_count + 1;
+        }
+        f32_count = f32_count + 1;
+    }
+    print(std::text::concat(label, std::text::concat("vram_upload_ok: ", std::text::from_int(q8_count + q4_count + q5_count + q6_count + f32_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q8_0: ", std::text::from_int(q8_count))));
     print(std::text::concat(label, std::text::concat("vram_weights_q4_k: ", std::text::from_int(q4_count))));
+    print(std::text::concat(label, std::text::concat("vram_weights_q5_1: ", std::text::from_int(q5_count))));
     print(std::text::concat(label, std::text::concat("vram_weights_q6_k: ", std::text::from_int(q6_count))));
     print(std::text::concat(label, std::text::concat("vram_weights_f32: ", std::text::from_int(f32_count))));
 
-    let bf = g4_alloc_bufs(g, capacity, positions, kv_f16, active_full, device)?;
+    let bf = g4_alloc_bufs(g, layer_start, layer_end, capacity, positions, kv_f16, active_full, device)?;
 
     let swa_l: List<Integer> = [];
     let head_dim_l: List<Integer> = [];
@@ -5513,13 +6161,15 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
     let q_dim_l: List<Integer> = [];
     let n_kv_l: List<Integer> = [];
     let li = 0;
-    while li < g.n_layer {
+    let n_local = layer_end - layer_start;
+    while li < n_local {
+        let gl = layer_start + li;
         let swa = 0;
-        if gguf::gemma4_is_swa(g, li) {
+        if gguf::gemma4_is_swa(g, gl) {
             swa = 1;
         }
-        let hd = gguf::gemma4_head_dim(g, li);
-        let nkv = gguf::gemma4_head_count_kv(g, li);
+        let hd = gguf::gemma4_head_dim(g, gl);
+        let nkv = gguf::gemma4_head_count_kv(g, gl);
         std::list::push(swa_l, swa);
         std::list::push(head_dim_l, hd);
         std::list::push(kv_dim_l, nkv * hd);
@@ -5530,7 +6180,13 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
 
     let st = record G4State {
         device: device,
-        n_layer: g.n_layer,
+        layer_start: layer_start,
+        with_head: with_head,
+        is_moe: is_moe,
+        n_experts: g.n_experts,
+        top_k: g.top_k,
+        expert_ff: g.expert_ff,
+        n_layer: n_local,
         n_embd: g.n_embd,
         n_ff: g.n_ff,
         n_head: g.n_head,
@@ -5554,10 +6210,15 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
         sh_argmax: sh_argmax,
         sh_q4_matvec: sh_q4_matvec,
         sh_q6_matvec: sh_q6_matvec,
+        sh_q8_matvec: sh_q8_matvec,
         sh_geglu: sh_geglu,
         sh_qk_norm: sh_qk_norm,
         sh_post_norm: sh_post_norm,
         sh_attn: sh_attn,
+        sh_moe_router: sh_moe_router,
+        sh_moe_up: sh_moe_up,
+        sh_moe_down_q5: sh_moe_down_q5,
+        sh_moe_down_q8: sh_moe_down_q8,
         push4: bf.push4,
         push8: bf.push8,
         push16: bf.push16,
@@ -5594,6 +6255,11 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
         out_w: out_w,
         out_logits: bf.out_logits,
         out_argmax: bf.out_argmax,
+        moe_m_buf: bf.moe_m_buf,
+        moe_e_buf: bf.moe_e_buf,
+        route_idx: bf.route_idx,
+        route_w: bf.route_w,
+        moe_hidden: bf.moe_hidden,
         swa_l: swa_l,
         head_dim_l: head_dim_l,
         kv_dim_l: kv_dim_l,
@@ -5617,7 +6283,18 @@ fn g4_load_model(model_path: Text, label: Text, device: Integer, capacity: Integ
         k_kind: ld.k_kind,
         v_kind: ld.v_kind,
         o_kind: ld.o_kind,
-        down_kind: ld.down_kind
+        gate_kind: ld.gate_kind,
+        up_kind: ld.up_kind,
+        down_kind: ld.down_kind,
+        pre_ffw_norm_2: ld.pre_ffw_norm_2,
+        post_ffw_norm_1: ld.post_ffw_norm_1,
+        post_ffw_norm_2: ld.post_ffw_norm_2,
+        router_w: ld.router_w,
+        router_scale_w: ld.router_scale_w,
+        per_expert_scale_w: ld.per_expert_scale_w,
+        gate_up_exps: ld.gate_up_exps,
+        down_exps: ld.down_exps,
+        down_exps_kind: ld.down_exps_kind
     };
     let fwd_cmd = g4_record_forward(st)?;
     print(std::text::concat(label, "replayable_forward_cmds: 1"));
@@ -5814,12 +6491,6 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     if args.draft_path != "" {
         return Error("--draft is not supported with gemma4");
     }
-    if args.split_device >= 0 {
-        return Error("--split-device is not supported for gemma4 models");
-    }
-    if args.split_layer > 0 {
-        return Error("--split-layer is not supported for gemma4 models");
-    }
     if args.kv_sinks > 0 || args.kv_window > 0 {
         return Error("--kv-sinks/--kv-window are not supported for gemma4 models");
     }
@@ -5853,6 +6524,90 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let kv_f16 = args.kv_f16;
     let spv_dir = spv_dir_path();
 
+    let probe_mm = std::bytes::from_mmap(model_path)?;
+    let probe_g = gguf::parse(probe_mm)?;
+    let is_moe = 0;
+    if probe_g.n_experts > 0 {
+        is_moe = 1;
+    }
+    let n_layer_total = probe_g.n_layer;
+    let probe_kv_dim = probe_g.kv_dim;
+    let ss = split_stats(probe_g);
+    std::bytes::free(probe_mm)?;
+
+    let split_device = args.split_device;
+    let split_layer = args.split_layer;
+    let is_split = 0;
+    let auto_vram_guard = 0;
+    if is_moe != 0 {
+        if split_device < 0 {
+            if device == 0 {
+                split_device = 1;
+            } else {
+                split_device = 0;
+            }
+        }
+        if split_device == device {
+            return Error("--split-device must differ from --device");
+        }
+        is_split = 1;
+        if split_layer == 0 {
+            split_layer = (n_layer_total * 5) / 8;
+            let kv_elem_b = 4;
+            if kv_f16 == 1 {
+                kv_elem_b = 2;
+            }
+            let kv_per_layer = 2 * probe_kv_dim * capacity * kv_elem_b;
+            let stride = ss.layer_bytes + kv_per_layer;
+            if stride > 0 {
+                let reserve = 1610612736;
+                let free_split = device_free_vram(split_device);
+                if free_split > 0 {
+                    auto_vram_guard = 1;
+                    let usable = free_split - reserve - ss.head_bytes;
+                    let max_layers = usable / stride;
+                    if usable < 0 || max_layers < 1 {
+                        max_layers = 1;
+                    }
+                    let needed = n_layer_total - split_layer;
+                    if needed > max_layers {
+                        split_layer = n_layer_total - max_layers;
+                    }
+                }
+                let free_primary = device_free_vram(device);
+                if free_primary > 0 {
+                    auto_vram_guard = 1;
+                    let usable0 = free_primary - reserve;
+                    let max0 = usable0 / stride;
+                    if usable0 < 0 || max0 < 1 {
+                        max0 = 1;
+                    }
+                    if split_layer > max0 {
+                        split_layer = max0;
+                    }
+                }
+            }
+            if split_layer < 1 {
+                split_layer = 1;
+            }
+            if split_layer >= n_layer_total {
+                split_layer = n_layer_total - 1;
+            }
+        }
+        if split_layer < 1 || split_layer >= n_layer_total {
+            return Error(std::text::concat("--split-layer is out of range (1..", std::text::from_int(n_layer_total - 1)));
+        }
+    } else {
+        if args.split_device >= 0 {
+            return Error("--split-device is not supported for dense gemma4 models");
+        }
+        if args.split_layer > 0 {
+            return Error("--split-layer is not supported for dense gemma4 models");
+        }
+        split_device = -1;
+        split_layer = 0;
+    }
+
     print(std::text::concat("main_device: ", std::text::from_int(device)));
     let dinfo = std::gpu::device_info();
     let di = 0;
@@ -5864,58 +6619,108 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     }
 
     let t_start = std::datetime::monotonic_ns();
-    let main = g4_load_model(model_path, "", device, capacity, positions, kv_f16)?;
-    let st = main.st;
+    let n_dev0_layers = n_layer_total;
+    let with_head0 = 1;
+    if is_split != 0 {
+        n_dev0_layers = split_layer;
+        with_head0 = 0;
+    }
+    let main = g4_load_shard(model_path, "", device, 0, n_dev0_layers, with_head0, capacity, positions, kv_f16)?;
+    let st0 = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
+    let sh1 = main;
+    if is_split != 0 {
+        sh1 = g4_load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, 1, capacity, positions, kv_f16)?;
+    }
     let batched_prefill = prompt_len > 16;
     let prefill_chunk = 16;
     let prefill_total = prompt_len - 1;
     let prefill_rem = prefill_total % prefill_chunk;
-    let g4b = create_g4_batch(st, spv_dir, prefill_chunk)?;
+    let g4b0 = create_g4_batch(st0, spv_dir, prefill_chunk)?;
+    let g4b1 = g4b0;
+    if is_split != 0 {
+        g4b1 = create_g4_batch(sh1.st, spv_dir, prefill_chunk)?;
+    }
     if batched_prefill {
-        g4_prewarm_batch_prefill(st, g4b, prefill_chunk)?;
+        g4_prewarm_batch_prefill(st0, g4b0, prefill_chunk)?;
         if prefill_rem > 0 {
-            g4_prewarm_batch_prefill(st, g4b, prefill_rem)?;
+            g4_prewarm_batch_prefill(st0, g4b0, prefill_rem)?;
+        }
+        if is_split != 0 {
+            g4_prewarm_batch_prefill(sh1.st, g4b1, prefill_chunk)?;
+            if prefill_rem > 0 {
+                g4_prewarm_batch_prefill(sh1.st, g4b1, prefill_rem)?;
+            }
         }
     }
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
     print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+    if is_split != 0 {
+        print(std::text::concat("split_device: ", std::text::from_int(split_device)));
+        print(std::text::concat("split_layer: ", std::text::from_int(split_layer)));
+        print(std::text::concat("split_dev0_layers: ", std::text::from_int(split_layer)));
+        print(std::text::concat("split_dev1_layers: ", std::text::from_int(n_layer_total - split_layer)));
+        if auto_vram_guard != 0 {
+            print("split_auto_vram_guard: 1");
+        }
+    }
     let kv_dtype_name = "f32";
-    if st.kv_f16 != 0 {
+    if st0.kv_f16 != 0 {
         kv_dtype_name = "f16";
     }
     print(std::text::concat("kv_dtype: ", kv_dtype_name));
     print("kv_sinks: 0");
     print("kv_window: 0");
-    let kv_bytes_alloc = 2 * st.kv_words * 4;
+    let total_kv_words = st0.kv_words;
+    let total_kv_swa = st0.kv_swa_words;
+    let total_kv_full = st0.kv_full_words;
+    if is_split != 0 {
+        total_kv_words = total_kv_words + sh1.st.kv_words;
+        total_kv_swa = total_kv_swa + sh1.st.kv_swa_words;
+        total_kv_full = total_kv_full + sh1.st.kv_full_words;
+    }
+    let kv_bytes_alloc = 2 * total_kv_words * 4;
+    let kv_mib = std::math::round((std::math::to_real(kv_bytes_alloc) / 1048576.0) * 100.0) / 100.0;
     print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
-    print(std::text::concat("kv_swa_bytes: ", std::text::from_int(2 * st.kv_swa_words * 4)));
-    print(std::text::concat("kv_full_bytes: ", std::text::from_int(2 * st.kv_full_words * 4)));
+    print(std::text::concat("kv_mib: ", std::text::from_real(kv_mib)));
+    print(std::text::concat("kv_swa_bytes: ", std::text::from_int(2 * total_kv_swa * 4)));
+    print(std::text::concat("kv_full_bytes: ", std::text::from_int(2 * total_kv_full * 4)));
     let n_swa = 0;
     let n_full = 0;
     let si = 0;
-    while si < st.n_layer {
-        if st.swa_l[si] != 0 {
+    while si < st0.n_layer {
+        if st0.swa_l[si] != 0 {
             n_swa = n_swa + 1;
         } else {
             n_full = n_full + 1;
         }
         si = si + 1;
     }
+    if is_split != 0 {
+        si = 0;
+        while si < sh1.st.n_layer {
+            if sh1.st.swa_l[si] != 0 {
+                n_swa = n_swa + 1;
+            } else {
+                n_full = n_full + 1;
+            }
+            si = si + 1;
+        }
+    }
     print(std::text::concat("gemma4_swa_layers: ", std::text::from_int(n_swa)));
     print(std::text::concat("gemma4_full_attn_layers: ", std::text::from_int(n_full)));
-    print(std::text::concat("gemma4_swa_window: ", std::text::from_int(st.swa_window)));
-    print(std::text::concat("gemma4_active_full_rope_pairs: ", std::text::from_int(st.active_full_pairs)));
+    print(std::text::concat("gemma4_swa_window: ", std::text::from_int(st0.swa_window)));
+    print(std::text::concat("gemma4_active_full_rope_pairs: ", std::text::from_int(st0.active_full_pairs)));
 
     let print_prompt = !args.no_print_prompt && prompt_len <= 64;
     if print_prompt {
         let prompt_text = "";
         let pi = 0;
         while pi < prompt_len {
-            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, prompt[pi])?;
+            let piece = gguf::token_text_decoded(st0.mm, g.token_offsets, prompt[pi])?;
             prompt_text = std::text::concat(prompt_text, piece);
             pi = pi + 1;
         }
@@ -5926,23 +6731,57 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
 
     let t_prefill_start = std::datetime::monotonic_ns();
     let first_index = -1;
+    let pre_dev0_s = 0.0;
+    let pre_xfer_s = 0.0;
+    let pre_dev1_s = 0.0;
     if batched_prefill {
         let off = 0;
         while off + prefill_chunk <= prefill_total {
-            g4_run_batch_prefill(st, g4b, prompt, off, prefill_chunk, off)?;
+            if is_split != 0 {
+                let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, prefill_chunk, off)?;
+                pre_dev0_s = pre_dev0_s + bt.dev0_s;
+                pre_xfer_s = pre_xfer_s + bt.xfer_s;
+                pre_dev1_s = pre_dev1_s + bt.dev1_s;
+            } else {
+                g4_run_batch_prefill(st0, g4b0, prompt, off, prefill_chunk, off)?;
+            }
             off = off + prefill_chunk;
         }
         let rem = prefill_total - off;
         if rem > 0 {
-            g4_run_batch_prefill(st, g4b, prompt, off, rem, off)?;
+            if is_split != 0 {
+                let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, rem, off)?;
+                pre_dev0_s = pre_dev0_s + bt.dev0_s;
+                pre_xfer_s = pre_xfer_s + bt.xfer_s;
+                pre_dev1_s = pre_dev1_s + bt.dev1_s;
+            } else {
+                g4_run_batch_prefill(st0, g4b0, prompt, off, rem, off)?;
+            }
         }
         let last_pos = prompt_len - 1;
-        first_index = g4_run_token(st, fwd_cmd, prompt[last_pos], last_pos, true)?;
+        if is_split != 0 {
+            let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, prompt[last_pos], last_pos, true)?;
+            first_index = sp.idx;
+            pre_dev0_s = pre_dev0_s + sp.dev0_s;
+            pre_xfer_s = pre_xfer_s + sp.xfer_s;
+            pre_dev1_s = pre_dev1_s + sp.dev1_s;
+        } else {
+            first_index = g4_run_token(st0, fwd_cmd, prompt[last_pos], last_pos, true)?;
+        }
     } else {
         let ppos = 0;
         while ppos < prompt_len {
             let want = ppos == prompt_len - 1;
-            let produced = g4_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+            let produced = -1;
+            if is_split != 0 {
+                let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, prompt[ppos], ppos, want)?;
+                produced = sp.idx;
+                pre_dev0_s = pre_dev0_s + sp.dev0_s;
+                pre_xfer_s = pre_xfer_s + sp.xfer_s;
+                pre_dev1_s = pre_dev1_s + sp.dev1_s;
+            } else {
+                produced = g4_run_token(st0, fwd_cmd, prompt[ppos], ppos, want)?;
+            }
             if want {
                 first_index = produced;
             }
@@ -5958,18 +6797,32 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let step = 0;
     let running = true;
     let current_index = first_index;
+    let dec_dev0_s = 0.0;
+    let dec_xfer_s = 0.0;
+    let dec_dev1_s = 0.0;
+    let dec_forwards = 0;
     while step < max_tokens && running {
         let tok = current_index;
-        let is_stop = tok == st.eos_token_id || tok == 1;
+        let is_stop = tok == st0.eos_token_id || tok == 1;
         if is_stop {
             running = false;
         } else {
             std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(st.mm, g.token_offsets, tok)?;
+            let piece = gguf::token_text_decoded(st0.mm, g.token_offsets, tok)?;
             gen_text = std::text::concat(gen_text, piece);
             step = step + 1;
             if step < max_tokens {
-                let next_index = g4_run_token(st, fwd_cmd, tok, pos, true)?;
+                let next_index = -1;
+                if is_split != 0 {
+                    let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, tok, pos, true)?;
+                    next_index = sp.idx;
+                    dec_dev0_s = dec_dev0_s + sp.dev0_s;
+                    dec_xfer_s = dec_xfer_s + sp.xfer_s;
+                    dec_dev1_s = dec_dev1_s + sp.dev1_s;
+                    dec_forwards = dec_forwards + 1;
+                } else {
+                    next_index = g4_run_token(st0, fwd_cmd, tok, pos, true)?;
+                }
                 current_index = next_index;
                 pos = pos + 1;
             }
@@ -6002,10 +6855,38 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+    if is_split != 0 {
+        let dev0_ms = std::math::round(dec_dev0_s * 1000000.0) / 1000.0;
+        let dev1_ms = std::math::round(dec_dev1_s * 1000000.0) / 1000.0;
+        let xfer_ms = std::math::round(dec_xfer_s * 1000000.0) / 1000.0;
+        let pre00_ms = std::math::round(pre_dev0_s * 1000000.0) / 1000.0;
+        let pre11_ms = std::math::round(pre_dev1_s * 1000000.0) / 1000.0;
+        let prex_ms = std::math::round(pre_xfer_s * 1000000.0) / 1000.0;
+        print(std::text::concat("dev0_ms: ", std::text::from_real(dev0_ms)));
+        print(std::text::concat("dev1_ms: ", std::text::from_real(dev1_ms)));
+        print(std::text::concat("xfer_ms: ", std::text::from_real(xfer_ms)));
+        print(std::text::concat("prefill_dev0_ms: ", std::text::from_real(pre00_ms)));
+        print(std::text::concat("prefill_dev1_ms: ", std::text::from_real(pre11_ms)));
+        print(std::text::concat("prefill_xfer_ms: ", std::text::from_real(prex_ms)));
+        if dec_forwards > 0 {
+            let d0pt = std::math::round((dec_dev0_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            let d1pt = std::math::round((dec_dev1_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            let xfpt = std::math::round((dec_xfer_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+            print(std::text::concat("dev0_ms_per_tok: ", std::text::from_real(d0pt)));
+            print(std::text::concat("dev1_ms_per_tok: ", std::text::from_real(d1pt)));
+            print(std::text::concat("xfer_ms_per_tok: ", std::text::from_real(xfpt)));
+        }
+        print(std::text::concat("decode_forwards: ", std::text::from_int(dec_forwards)));
+    }
 
-    g4_free_batch(g4b)?;
+    g4_free_batch(g4b0)?;
+    if is_split != 0 {
+        g4_free_batch(g4b1)?;
+        std::gpu::cmd_free(sh1.fwd_cmd)?;
+        g4_free_state(sh1.st)?;
+    }
     std::gpu::cmd_free(fwd_cmd)?;
-    g4_free_state(st)?;
+    g4_free_state(st0)?;
     return Ok("done");
 }
 

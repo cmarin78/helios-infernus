@@ -1,3 +1,123 @@
+# Pure Helios (`.hl`) Phase 25 — `gemma-4-26B-A4B` (`gemma4` MoE Dual-GPU Split)
+
+Pure Helios (`.hl`) now runs **`gemma-4-26B-A4B-it-UD-Q4_K_M.gguf`** (`15.78 GiB`,
+`gemma4` MoE: `30` layers, `128` experts / `8` active, `25` SWA `1024` layers +
+`5` global layers with `head_kv=2`/`head_dim=512`, shared dense `Q8_0` GeGLU FFN,
+fused `Q4_K` `ffn_gate_up_exps` + **`Q5_1`** `ffn_down_exps` + `Q8_0` on
+`blk.29`) on **dual-GPU** (`--device 0 --split-device 1`) with exact coherent
+output and `~34` tok/s decode (`P1`/`P2`) / verbatim `"velvet glacier"` NEEDLE
+recall at `3072` (`f16`).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | Parses `gemma4.expert_count`, `gemma4.expert_used_count`, `gemma4.expert_feed_forward_length`; adds `Q5_1` (`type 7`, `24 B` / `32`-element block) tensor sizing; relaxes `gemma4` kernel divisibility from `256` to `32` (dense `n_ff = 2112`, `expert_ff = 704`) and validates the MoE metadata ranges. |
+| `hl/runner.hl` | Detects `gemma4` MoE (`expert_count > 0`) vs dense `gemma-4-12b-it`; adds `g4_load_shard` with a layer range and VRAM-aware dual-GPU split (`--split-device`, optional `--split-layer`, 1.5 GiB `card1` headroom guard); adds `Q8_0` matvec/batch-matmul/embedding dequant and raw `Q5_1` upload; implements Gemma4 MoE forward (router norm × `ffn_gate_inp.scale` × `1/sqrt(n_embd)`, softmax top-k renorm × `ffn_down_exps.scale`, shared dense GeGLU → `post_ffw_norm_1`, experts `pre_ffw_norm_2` → fused `Q4_K` gate_up GeGLU → `Q5_1`/`Q8_0` down → `post_ffw_norm_2`, sum → `post_ffw_norm`, residual, `layer_output_scale`); adds batched prefill MoE + split hidden transfer; fail-closed `--draft`, `--kv-dtype q8_0`, `--serve-unix`; reports `split_layer`, `dev0_ms`, `dev1_ms`, `xfer_ms`, `kv_mib`, `load_ms`. |
+| `shaders/gemma4_moe_router.{comp,spv}` | New per-token router: parameterless RMSNorm × router scale × `1/sqrt(n_embd)`, F32 router logits, softmax, deterministic top-k renorm, per-expert weight scale. |
+| `shaders/gemma4_moe_up_q4k.{comp,spv}` | New Q4_K fused `ffn_gate_up_exps` kernel: gate rows `[0..F)` and up rows `[F..2F)` per expert with `gelu_tanh(gate) * up`, single-token and batched. |
+| `shaders/moe_ffn_q5_1.{comp,spv}` | New weighted down-expert kernel for `Q5_1` (`TYPE=0`) and `Q8_0` (`TYPE=1`) expert matrices, no residual, single-token and batched. |
+
+## Metadata verified from the GGUF (`gemma-4-26B-A4B-it-UD-Q4_K_M.gguf`)
+
+- `general.architecture = "gemma4"`, `block_count = 30`, `embedding_length = 2816`,
+  `feed_forward_length = 2112`, `expert_count = 128`, `expert_used_count = 8`,
+  `expert_feed_forward_length = 704`, `head_count = 16`, `vocab = 262144`,
+  `bos = 2`, `eos = 106`, `sliding_window = 1024`, `shared_kv_layers = 0`,
+  `rope_freq_base = 1e6`, `rope_freq_base_swa = 1e4`, `final_logit_softcapping = 30.0`.
+- Attention `Q/K/V/O`: `Q8_0`; SWA layers (`25`): `head_kv = 8`, `head_dim = 256`;
+  global layers (`5, 11, 17, 23, 29`): `head_kv = 2`, `head_dim = 512`, no `attn_v.weight`
+  (K-as-V tied).
+- Shared dense FFN `ffn_gate`/`ffn_up`/`ffn_down` (`n_ff = 2112`): `Q8_0`.
+- MoE: `ffn_gate_inp.weight` `[2816, 128]` `F32` + `ffn_gate_inp.scale` `[2816]` `F32`;
+  `ffn_gate_up_exps.weight` `[2816, 1408, 128]` `Q4_K`;
+  `ffn_down_exps.weight` `[704, 2816, 128]` `Q5_1` (29 layers) / `Q8_0` (`blk.29`);
+  `ffn_down_exps.scale` `[128]` `F32`; extra norms `pre_ffw_norm_2`,
+  `post_ffw_norm_1`, `post_ffw_norm_2`, `post_ffw_norm`, `layer_output_scale`.
+- `token_embd.weight` `[2816, 262144]` `Q8_0` (tied output head); `rope_freqs.weight`
+  `[256]` with `64` active proportional pairs.
+- Tokenizer/vocab is identical to `gemma-4-12b-it` (P1/P2/NEEDLE pre-tokenized IDs
+  and `"velvet glacier" = 49757, 80394` verified byte-identical).
+
+## Commands
+
+```sh
+M=/home/cmarin78/Documents/Projects/pi/models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P1 --max-tokens 16 \
+  --no-print-prompt --device 0 --split-device 1
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt P2 --max-tokens 64 \
+  --no-print-prompt --device 0 --split-device 1
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M --prompt NEEDLE --prompt-len 3072 \
+  --max-tokens 32 --kv-dtype f16 --no-print-prompt --device 0 --split-device 1
+```
+
+## Verification evidence (Phase 25)
+
+- `spirv-val --target-env vulkan1.0`: PASS on `shaders/gemma4_moe_router.spv`,
+  `shaders/gemma4_moe_up_q4k.spv`, `shaders/moe_ffn_q5_1.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (174 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `3,061,960 B`.
+- Fail-closed: `--kv-dtype q8_0` → `--kv-dtype q8_0 is not supported for gemma4 models`;
+  `--draft` → `--draft is not supported with gemma4`.
+
+### Live E2E on `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` (dual-GPU, greedy, `card1` DPM `auto`)
+
+| Run | `split_layer` (dev0/dev1) | `kv_mib` | `load_ms` | `prefill_ms` / tok/s | `decode_ms` | `tok/s` | `dev0_ms` | `dev1_ms` | `xfer_ms` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `P1` (16 max, f32) | `20` (`20/10`) | `13.75` | `26040.936` | `394.771` / `15.20` | `317.776` | `34.62` | `109.128` | `202.774` | `2.464` |
+| `P2` (64, f32) | `20` (`20/10`) | `41.25` | `23117.642` | `739.909` / `21.62` | `1895.718` | `33.76` | `654.438` | `1204.865` | `14.782` |
+| `NEEDLE 3072` (32, f16) | `21` (`21/9`) | `260.94` | `24689.129` | `53379.024` / `57.48` | `536.210` | `20.51` | `174.068` | `355.242` | `2.681` |
+
+Per-token decode breakdown: `P1` `dev0 9.921 / dev1 18.434 / xfer 0.224 ms`;
+`P2` `dev0 10.388 / dev1 19.125 / xfer 0.235 ms`; `NEEDLE 3072 f16`
+`dev0 15.824 / dev1 32.295 / xfer 0.244 ms` (`prefill_dev0_ms 19779.172`,
+`prefill_dev1_ms 32256.216`, `prefill_xfer_ms 634.232`).
+
+Literal `generated_text`:
+
+- `P1` (stopped at EOS after 11 tokens):
+  ```
+  thought
+  <channel|>The capital of France is **Paris**.
+  ```
+  (`generated_ids: 45518, 107, 101, 818, 5279, 529, 7001, 563, 5213, 50429, 84750`)
+- `P2` (64 tokens, coherent Rust):
+  ```
+
+      if n <= 1 {
+          return n;
+      }
+      let mut a = 0;
+      let mut b = 1;
+      // We use a loop to calculate the Fibonacci sequence up to n.
+      // This approach is O(n) time complexity and O
+  ```
+- `NEEDLE 3072 f16` (`generated_ids: 49757, 80394, 236761, 108, 818, 6789, 8918,
+  563, 49757, 80394, 236761`):
+  ```
+   velvet glacier.
+
+  The secret password is velvet glacier.
+  ```
+
+Auto-split guard: `split_auto_vram_guard: 1`; the guard keeps `1.5 GiB` free on
+`split_device` (a `12 GiB` `RX 6700 XT` with desktop use). An unguarded
+`split_layer = 18` measured `dev1_ms_per_tok 146.4` from VRAM pressure; the
+guarded split picks `20` (`P1`/`P2`) or `21` (`NEEDLE f16`) and runs at
+`34`/`20` tok/s. `card1` `power_dpm_force_performance_level` = **`auto`**.
+
+### Zero regression (final binary, greedy)
+
+| Model / Prompt | Run | Result |
+|---|---|---|
+| `gemma-4-12b-it` `P1` | 16 max | coherent `The capital of France is **Paris**.`, exact IDs `496, 100, 45518, 107, 101, 818, 5279, 529, 7001, 563, 5213, 50429, 84750`, `33.67 tok/s` |
+| `Qwen2.5-0.5B Q8_0` `P1` | 16 max | exact 16 IDs `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879`, `401.55 tok/s` |
+| `Qwen2.5-7B + 0.5B` `P2` | dual `k=6`, `f16`, 64 tok | `162.84 tok/s` (`>= 155`), `gamma 0.7222`, `52/72` accepted |
+
+---
+
 # Pure Helios (`.hl`) Phase 24 — Vectorized `Q8_0` KV Attention & Prefill
 
 Phase 23's `--kv-dtype q8_0` KV cache saved `43.75%` VRAM but decoded and

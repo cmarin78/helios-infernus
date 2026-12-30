@@ -1,0 +1,162 @@
+// Gemma4 MoE router: one workgroup per token.
+//
+//   tmp = rmsnorm_no_weight(x) * router_scale * (1 / sqrt(n_embd))
+//   logits = ffn_gate_inp @ tmp
+//   probs = softmax(logits)
+//   top_k = topk(probs)
+//   weights = top_k / sum(top_k) * per_expert_scale[top_k]
+//
+// Bindings:
+//   0 x            (f32[batch * n_embd] viewed as vec4, residual attn_out)
+//   1 router_w     (f32[n_experts * n_embd] viewed as vec4)
+//   2 router_scale (f32[n_embd] viewed as vec4, ffn_gate_inp.scale)
+//   3 exp_scale    (f32[n_experts], ffn_down_exps.scale)
+//   4 out_idx      (u32[batch * top_k])
+//   5 out_w        (f32[batch * top_k])
+//
+// Push constants: n_embd, n_experts, top_k, pad, eps, pad, pad, pad (32 B).
+#version 450
+
+layout(local_size_x = 512) in;
+
+layout(std430, binding = 0) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 1) readonly buffer Router { vec4 w4[]; };
+layout(std430, binding = 2) readonly buffer RouterScale { vec4 s4[]; };
+layout(std430, binding = 3) readonly buffer ExpScale { float es[]; };
+layout(std430, binding = 4) writeonly buffer OutIdx { uint idx[]; };
+layout(std430, binding = 5) writeonly buffer OutW { float wts[]; };
+
+layout(push_constant) uniform Params {
+    uint n_embd;
+    uint n_experts;
+    uint top_k;
+    uint pad;
+    float eps;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+} p;
+
+shared vec4 norm_s[768];
+shared float partial[512];
+shared float logits[256];
+shared float probs[256];
+shared float red_val[256];
+shared uint red_idx[256];
+shared uint sel_idx[16];
+shared float sel_value[16];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.x;
+    uint n4 = p.n_embd >> 2u;
+    uint xoff = token * n4;
+
+    float sq = 0.0;
+    for (uint i = lid; i < n4; i += 512u) {
+        vec4 v = x4[xoff + i];
+        sq += dot(v, v);
+    }
+    partial[lid] = sq;
+    barrier();
+    for (uint off = 256u; off > 0u; off >>= 1u) {
+        if (lid < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    float inv = 1.0 / sqrt(partial[0] / float(p.n_embd) + p.eps);
+    float root = 1.0 / sqrt(float(p.n_embd));
+    for (uint i = lid; i < n4; i += 512u) {
+        norm_s[i] = x4[xoff + i] * (inv * root) * s4[i];
+    }
+    barrier();
+
+    bool wide = p.n_experts <= 128u;
+    uint tpe = wide ? 4u : 2u;
+    uint e = wide ? (lid >> 2u) : (lid >> 1u);
+    uint sub = wide ? (lid & 3u) : (lid & 1u);
+    float acc = 0.0;
+    if (e < p.n_experts) {
+        uint row = e * n4;
+        for (uint i = sub; i < n4; i += tpe) {
+            acc += dot(w4[row + i], norm_s[i]);
+        }
+    }
+    partial[lid] = acc;
+    barrier();
+    if (sub == 0u && e < p.n_experts) {
+        float s = partial[lid];
+        if (wide) {
+            s += partial[lid + 1u];
+            s += partial[lid + 2u];
+            s += partial[lid + 3u];
+        } else {
+            s += partial[lid + 1u];
+        }
+        logits[e] = s;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float maxv = logits[0];
+        for (uint i = 1u; i < p.n_experts; ++i) {
+            float v = logits[i];
+            if (v > maxv) {
+                maxv = v;
+            }
+        }
+        for (uint i = 0u; i < p.n_experts; ++i) {
+            probs[i] = exp(logits[i] - maxv);
+        }
+    }
+    barrier();
+
+    float my_val = -1.0;
+    if (lid < p.n_experts) {
+        my_val = probs[lid];
+    }
+    for (uint k = 0u; k < p.top_k; ++k) {
+        if (lid < 256u) {
+            red_val[lid] = my_val;
+            red_idx[lid] = (lid < p.n_experts) ? lid : 0xffffffffu;
+        }
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                float v1 = red_val[lid];
+                float v2 = red_val[lid + off];
+                uint i1 = red_idx[lid];
+                uint i2 = red_idx[lid + off];
+                if (v2 > v1 || (v2 == v1 && i2 < i1)) {
+                    red_val[lid] = v2;
+                    red_idx[lid] = i2;
+                }
+            }
+            barrier();
+        }
+        uint winner = red_idx[0];
+        float winval = red_val[0];
+        if (lid == 0u) {
+            sel_idx[k] = winner;
+            sel_value[k] = winval;
+        }
+        if (lid == winner) {
+            my_val = -1.0;
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float sum_sel = 0.0;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            sum_sel += sel_value[k];
+        }
+        uint base = token * p.top_k;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint ei = sel_idx[k];
+            idx[base + k] = ei;
+            wts[base + k] = (sel_value[k] / sum_sel) * es[ei];
+        }
+    }
+}

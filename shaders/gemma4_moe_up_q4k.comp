@@ -1,0 +1,165 @@
+// Gemma4 MoE fused gate_up expert kernel (Q4_K, GeGLU).
+//
+// For every (token, top_k slot, r):
+//   hidden[token, k, r] = gelu_tanh(dot(gate_row, x)) * dot(up_row, x)
+// where the per-expert fused matrix stores gate rows [0..F) and up rows
+// [F..2F) inside each expert's 2F rows (GGUF ffn_gate_up_exps layout).
+//
+// Weight layout: the compact two-plane Q4_K device layout (128-byte qs +
+// 16-byte meta per 256-weight block) uploaded with rows = n_experts * 2 * F.
+//
+// Bindings:
+//   0 weights (u32 words), 1 meta (uvec4), 2 x (f32 viewed as vec4),
+//   3 route idx (u32), 4 hidden out (f32).
+//
+// Push constants: n_embd, expert_ff, top_k, total_rows, batch, pad, pad, pad.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer Meta { uvec4 meta4[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) readonly buffer RouteIdx { uint idx[]; };
+layout(std430, binding = 4) writeonly buffer Out { float outv[]; };
+
+layout(push_constant) uniform Params {
+    uint n_embd;
+    uint expert_ff;
+    uint top_k;
+    uint total_rows;
+    uint batch;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+} p;
+
+shared float partial[256];
+
+void q4_k_group_scales(
+    uint g,
+    uint m1,
+    uint m2,
+    uint m3,
+    out uint s0,
+    out uint s1,
+    out uint mn0,
+    out uint mn1
+) {
+    uint byte_off = g * 3u;
+    uint word_index = byte_off >> 2u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint rel = word_index == 0u ? m1 : (word_index == 1u ? m2 : m3);
+    uint next = word_index == 0u ? m2 : m3;
+    uint hi = shift == 0u ? 0u : (next << (32u - shift));
+    uint bits = ((rel >> shift) | hi) & 0xffffffu;
+    s0 = bits & 63u;
+    s1 = (bits >> 6u) & 63u;
+    mn0 = (bits >> 12u) & 63u;
+    mn1 = (bits >> 18u) & 63u;
+}
+
+void scales_to_weights(
+    uint qw,
+    uvec4 m,
+    uint g,
+    out vec4 wlo,
+    out vec4 whi
+) {
+    float d = unpackHalf2x16(m.x).x;
+    float dmin = unpackHalf2x16(m.x).y;
+    uint s0;
+    uint s1;
+    uint mn0;
+    uint mn1;
+    q4_k_group_scales(g, m.y, m.z, m.w, s0, s1, mn0, mn1);
+    float d1 = d * float(s0);
+    float d2 = d * float(s1);
+    float m1f = dmin * float(mn0);
+    float m2f = dmin * float(mn1);
+    vec4 qlo = vec4(
+        float(qw & 15u),
+        float((qw >> 8u) & 15u),
+        float((qw >> 16u) & 15u),
+        float((qw >> 24u) & 15u)
+    );
+    vec4 qhi = vec4(
+        float((qw >> 4u) & 15u),
+        float((qw >> 12u) & 15u),
+        float((qw >> 20u) & 15u),
+        float(qw >> 28u)
+    );
+    wlo = qlo * d1 - vec4(m1f);
+    whi = qhi * d2 - vec4(m2f);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint g = lane >> 3u;
+    uint w = lane & 7u;
+    uint blocks = p.n_embd >> 8u;
+    uint meta_base = p.total_rows * blocks * 8u;
+    uint task = gl_WorkGroupID.x * 4u + warp;
+    uint total_tasks = p.batch * p.top_k * p.expert_ff;
+    bool keep = task < total_tasks;
+    uint tok = 0u;
+    uint k = 0u;
+    uint r = 0u;
+    uint route_pos = 0u;
+    uint out_pos = 0u;
+    uint gate_row = 0u;
+    uint up_row = 0u;
+    if (keep) {
+        uint tok_stride = p.top_k * p.expert_ff;
+        tok = task / tok_stride;
+        uint rem = task - tok * tok_stride;
+        k = rem / p.expert_ff;
+        r = rem - k * p.expert_ff;
+        route_pos = tok * p.top_k + k;
+        out_pos = route_pos * p.expert_ff + r;
+        uint expert = idx[route_pos];
+        gate_row = expert * (2u * p.expert_ff) + r;
+        up_row = gate_row + p.expert_ff;
+    }
+    uint gate_block = gate_row * blocks;
+    uint gate_qs = gate_block * 32u;
+    uint gate_meta = meta_base + gate_block;
+    uint up_block = up_row * blocks;
+    uint up_qs = up_block * 32u;
+    uint up_meta = meta_base + up_block;
+    uint x_token4 = tok * (p.n_embd >> 2u);
+    float acc_g = 0.0;
+    float acc_u = 0.0;
+    if (keep) {
+        for (uint b = 0u; b < blocks; ++b) {
+            uint xbase4 = x_token4 + b * 64u + g * 16u + w;
+            vec4 x0 = x4[xbase4];
+            vec4 x1 = x4[xbase4 + 8u];
+            vec4 wlo;
+            vec4 whi;
+            scales_to_weights(words[gate_qs + b * 32u + lane], meta4[gate_meta + b], g, wlo, whi);
+            acc_g += dot(wlo, x0) + dot(whi, x1);
+            scales_to_weights(words[up_qs + b * 32u + lane], meta4[up_meta + b], g, wlo, whi);
+            acc_u += dot(wlo, x0) + dot(whi, x1);
+        }
+    }
+    partial[lid] = acc_g;
+    partial[128u + lid] = acc_u;
+    barrier();
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            partial[lid] += partial[lid + off];
+            partial[128u + lid] += partial[128u + lid + off];
+        }
+        barrier();
+    }
+    if (lane == 0u && keep) {
+        float gv = partial[lid];
+        float uv = partial[128u + lid];
+        float inner = 0.7978845608028654 * (gv + 0.044715 * gv * gv * gv);
+        float gelu = 0.5 * gv * (1.0 + tanh(inner));
+        outv[out_pos] = gelu * uv;
+    }
+}

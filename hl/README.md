@@ -1,3 +1,120 @@
+# Pure Helios (`.hl`) Phase 27 — Async Dual-GPU MoE Pipeline & Split-Device Keepalive
+
+Pure Helios (`.hl`) closes most of the remaining MoE decode gap on the two
+dual-GPU models by keeping the `split_device` (`RX 6700 XT`, `card1`, `auto`
+DPM) busy while the prefix device runs and by overlapping the inter-GPU
+hidden-state transfer with that keepalive work. No shaders or `.spv` files
+changed in the final tree; all work is in `hl/runner.hl`.
+
+- **`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`** (`P1`/`P2`, 64 tok greedy):
+  `50.28 / 49.62 tok/s` → **`78.12 / 78.68 tok/s`** (`1.55× / 1.59×`,
+  vs `llama.cpp b12284` CUDA `73.7 tok/s` → `1.06× / 1.07×`).
+- **`gemma-4-26B-A4B-it-UD-Q4_K_M`** (`P1`/`P2`, greedy):
+  `33.00 / 33.67 tok/s` → **`51.19 / 50.29 tok/s`** (`1.55× / 1.49×`,
+  vs `llama.cpp` CUDA `54.9 tok/s` → `0.93× / 0.92×`; Phase 25's
+  forbidden-`high` DPM ceiling was `52.65 tok/s` = `0.96×`).
+- `card1` `power_dpm_force_performance_level` was **`auto`** for every row
+  below (never forced to `high`); sampled `pp_dpm_sclk` reaches the
+  `2625 MHz` state during decode while the keepalive is active.
+- Exact greedy ID parity for every `P1`/`P2` run (byte-identical
+  `generated_ids` vs the `36a0e94` baseline).
+
+## What changed (Phase 27)
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Split decode (`run_token_split` for `qwen3moe`, `g4_run_token_split` for `gemma4`) now submits the prefix command with `cmd_submit` and hand-waits its fence with `cmd_poll`/`cmd_wait` instead of `cmd_submit_wait`. While the prefix runs, a pre-recorded keepalive command (`record_moe_warm_cmd` = `moe_ffn_q4k` UP on scratch buffers; `record_g4_warm_cmd` = `gemma4_moe_up_q4k` on scratch buffers) is submitted to the split device in 4-dispatch chunks, at most one chunk in flight, so `card1` never sits in its `auto` DPM idle/500 MHz gap. The hidden-state download/write overlaps the tail of the last chunk; the chunk fence is waited before the real suffix command is submitted. Warm commands only touch scratch buffers (`norm_buf`/`moe_e_buf`/`route_idx`/`moe_hidden`) that the real forward overwrites before reading, so results stay bit-identical. Adds an NVIDIA `device_free_vram` fallback (`/usr/bin/nvidia-smi -i <dev> --query-gpu=memory.total,memory.free --format=csv,noheader,nounits`) when the DRM `mem_info_vram_*` sysfs files are absent; failure returns `-1` and preserves the old card1-only guard. `qwen3moe` auto split now raises `split_layer` toward the device-0 VRAM cap inside the existing 1 GiB reserve guard (`30 → 40` on this machine, `8` suffix layers), while `gemma4` keeps the card1-guard split (`19/11`) because its suffix layer rate is close to the prefix rate. |
+| `hl/README.md` | This Phase 27 section. |
+
+### Reverted / rejected experiments
+
+- **Split output head across both GPUs for `gemma-4-26B`**: the `RX` suffix
+  head is only `~2.0 ms` (`830 MiB` Q8_0 matvec at full bandwidth) while a
+  `5/8` row slice on the RTX took `~3.4 ms`, so parallel halves plus the
+  return transfer regressed `P2` from `50.6` to `47.9 tok/s`; fully reverted.
+- **`q8_0_matvec` `SPLIT=1` specialization on AMD for `gemma4`**: no
+  measurable head or decode change; reverted to the byte-identical default
+  `SPLIT=0` mapping.
+- **`gemma4` auto split advancing toward device 0** (e.g. `19 → 27`):
+  `dev0` layers are `~0.51 ms` and suffix layers `~0.47–0.59 ms`, so moving
+  layers off `card1` regressed `P2` (`27` → `44.9 tok/s`); kept the card1
+  VRAM guard split.
+- **MoE shader micro-opts**: no `.comp`/`.spv` change was retained; the four
+  allowlisted SPIR-V modules remain byte-identical to `36a0e94` (validated
+  with `spirv-val`).
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+MG=/home/cmarin78/Documents/Projects/pi/models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P1 --max-tokens 64 \
+  --no-print-prompt --device 0 --split-device 1
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P2 --max-tokens 64 \
+  --no-print-prompt --device 0 --split-device 1
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MG --prompt P1 --max-tokens 16 \
+  --no-print-prompt --device 0 --split-device 1
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MG --prompt P2 --max-tokens 64 \
+  --no-print-prompt --device 0 --split-device 1
+```
+
+## Antes (`36a0e94`) vs Después (Phase 27)
+
+`card1` `power_dpm_force_performance_level = auto` for every row; all runs
+are greedy `--device 0 --split-device 1` on the same machine.
+
+### `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` (64 tok)
+
+| Run | `split_layer` (dev0/dev1) | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` | `decode_ms` | `tok/s` | IDs |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Antes `P1` | `30` (`30/18`) | `6.399` | `13.290` | `0.116` | `1272.901` | `50.28` | baseline |
+| Después `P1` | `40` (`40/8`) | `8.571` | `3.456` | `0.633` | `819.262` | **`78.12`** | exact 64 |
+| Antes `P2` | `30` (`30/18`) | `6.294` | `13.588` | `0.178` | `1289.912` | `49.62` | baseline |
+| Después `P2` | `40` (`40/8`) | `8.519` | `3.474` | `0.574` | `813.458` | **`78.68`** | exact 64 |
+
+### `gemma-4-26B-A4B-it-UD-Q4_K_M` (`P1` stops at EOS after 11 tok; `P2` 64 tok)
+
+| Run | `split_layer` (dev0/dev1) | `dev0 ms/tok` | `dev1 ms/tok` | `xfer ms/tok` | `decode_ms` | `tok/s` | IDs |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Antes `P1` (11) | `20` (`20/10`) | `10.269` | `19.458` | `0.241` | `333.333` | `33.00` | baseline 11 |
+| Después `P1` (11) | `19` (`19/11`) | `9.635` | `8.834` | `0.602` | `214.902` | **`51.19`** | exact 11 |
+| Antes `P2` | `20` (`20/10`) | `10.334` | `19.109` | `0.269` | `1900.679` | `33.67` | baseline |
+| Después `P2` | `19` (`19/11`) | `9.764` | `9.364` | `0.574` | `1272.679` | **`50.29`** | exact 64 |
+
+`gemma-4-26B` `split_layer` moved `20 → 19` only because the sysfs `card1`
+free-VRAM guard saw slightly more desktop headroom during the final runs
+(`11` suffix layers + head fit); this is VRAM-driven, not a hard-coded
+constant. The split-device `auto` DPM penalty dropped from `~19.1–19.5` to
+`~8.8–9.4 ms/tok` on `gemma` and `~13.3–13.6` to `~3.5 ms/tok` on `Qwen3`
+(split reduction + keepalive).
+
+## Verification evidence (Phase 27)
+
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (179 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `target/hl-runner` `3,202,152 B`.
+- `spirv-val --target-env vulkan1.0` PASS on the allowlisted unmodified
+  `shaders/moe_ffn_q4k.spv`, `moe_ffn_q6k.spv`, `moe_ffn_q5_1.spv`,
+  `gemma4_moe_up_q4k.spv` (no `.spv` changed in the final tree).
+- `cmd_replay_ok: true` on both models; `split_auto_vram_guard: 1` with
+  `split_layer: 40` (`Qwen3`) / `19` (`gemma-4-26B`).
+
+### Regression (final binary, greedy)
+
+| Check | Result |
+|---|---|
+| `Qwen2.5-0.5B Q8_0` `P1` 16 tok | exact 16 IDs `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505, 323, 279, 2086, 7772, 304, 279, 1879`, `376.81 tok/s` |
+| `Qwen2.5-7B + 0.5B` dual-GPU `--draft --draft-k 6`, `f16`, `P2` 64 tok | **`160.90 tok/s`** (`>= 160`), `gamma 0.7222` (`52/72`), `generated_ids` unchanged |
+| `Qwen2.5-14B + 0.5B` dual-GPU `--draft --draft-k 6`, `f16`, `P1` 64 tok | **`87.35 tok/s`** (`>= 85`), `gamma 0.7879`, coherent IDs |
+| `gemma-4-12b-it` `P1` 16 max | exact 13 IDs `496, 100, 45518, 107, 101, 818, 5279, 529, 7001, 563, 5213, 50429, 84750`, `33.62 tok/s` |
+| Clean teardown | zero orphan `hl-runner` processes |
+
+---
+
 # Pure Helios (`.hl`) Phase 26 — Prompt Lookup / N-gram Speculative Decoding (0 Draft VRAM, Lossless)
 
 Pure Helios (`.hl`) now implements **Prompt Lookup / N-gram Speculative

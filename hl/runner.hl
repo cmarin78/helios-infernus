@@ -292,7 +292,8 @@ struct ModelArgs {
     profile_head: Boolean,
     prompt_text: Text,
     prompt_file: Text,
-    serve_unix: Text
+    serve_unix: Text,
+    no_prefix_cache: Boolean
 }
 
 struct SplitStats {
@@ -6439,6 +6440,7 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let prompt_text = "";
     let prompt_file = "";
     let serve_unix = "";
+    let no_prefix_cache = false;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -6545,6 +6547,8 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
                 return Error("missing value for --serve-unix");
             }
             serve_unix = argv[i];
+        } else if a == "--no-prefix-cache" {
+            no_prefix_cache = true;
         } else if a == "--device" {
             i = i + 1;
             if i >= n {
@@ -6645,7 +6649,8 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         profile_head: profile_head,
         prompt_text: prompt_text,
         prompt_file: prompt_file,
-        serve_unix: serve_unix
+        serve_unix: serve_unix,
+        no_prefix_cache: no_prefix_cache
     });
 }
 
@@ -7485,9 +7490,9 @@ fn run_batch_moe_chunk(st0: State, b0: Batch, st1: State, b1: Batch, tokens: Lis
     });
 }
 
-fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, b1: Batch, cmd1: Integer, head_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs, time {
+fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, b1: Batch, cmd1: Integer, head_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, start_tok: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs, time {
     let total = prompt_len - 1;
-    let off = 0;
+    let off = start_tok;
     let dev0_s = 0.0;
     let xfer_s = 0.0;
     let dev1_s = 0.0;
@@ -7603,11 +7608,14 @@ fn run_batch_prefill(st: State, b: Batch, tokens: List<Integer>, token_start: In
     return Ok(true);
 }
 
-// Chunked prefill over tokens [0, prompt_len-2], then the final token on the
-// single-token path so output.weight/argmax is computed only for it.
-fn prefill_tokens_batched(st: State, b: Batch, fwd_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
+// Chunked prefill over tokens [start_tok, prompt_len-2], then the final token
+// on the single-token path so output.weight/argmax is computed only for it.
+// `start_tok` also equals the logical position of that token: prefix tokens
+// [0, start_tok) are already materialized in the KV cache when prefix caching
+// is active (start_tok == 0 is a full cold prefill).
+fn prefill_tokens_batched(st: State, b: Batch, fwd_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, start_tok: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs {
     let total = prompt_len - 1;
-    let off = 0;
+    let off = start_tok;
     while off + chunk <= total {
         run_batch_prefill(st, b, prompt, off, chunk, off)?;
         off = off + chunk;
@@ -8788,6 +8796,17 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let default_max_tokens = args.max_tokens;
     let requests_active = true;
     let first_request = true;
+    let prefix_cache_enabled = true;
+    if args.no_prefix_cache {
+        prefix_cache_enabled = false;
+    }
+    if kv_sinks > 0 && kv_window > 0 {
+        // Sliding-window paging can overwrite early prefix pages during long
+        // generation, so only reuse prefixes when the KV addresses are linear.
+        prefix_cache_enabled = false;
+    }
+    let prev_prompt_ids: List<Integer> = [];
+    let cache_valid = false;
     while requests_active {
         let req_prompt: List<Integer> = [];
         let req_max_tokens = default_max_tokens;
@@ -8921,6 +8940,27 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             single_shot = true;
             max_tokens = default_max_tokens;
         }
+        // Exact lossless KV prefix reuse: tokens [0, lcp) are already
+        // materialized at the same positions in the resident KV cache. Bound
+        // lcp to prompt_len - 1 so the final prompt token is always freshly
+        // evaluated to produce the logits for the first output token.
+        let cached_tokens = 0;
+        let prefill_start = 0;
+        if serve_mode && prefix_cache_enabled && cache_valid {
+            let prev_len = std::list::len(prev_prompt_ids);
+            let max_lcp = prev_len;
+            if prompt_len - 1 < max_lcp {
+                max_lcp = prompt_len - 1;
+            }
+            let ci = 0;
+            while ci < max_lcp && prev_prompt_ids[ci] == prompt[ci] {
+                ci = ci + 1;
+            }
+            if ci > 0 {
+                cached_tokens = ci;
+                prefill_start = ci;
+            }
+        }
         print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
         let print_prompt = !args.no_print_prompt && prompt_len <= 64;
     if print_prompt {
@@ -8945,15 +8985,15 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let pre_head_s = 0.0;
     if batched_prefill {
         if is_moe != 0 {
-            first_index = prefill_tokens_batched_moe(st, batch, fwd_cmd, s1.st, moe_batch1, s1.fwd_cmd, s1.head_cmd, prompt, prompt_len, prefill_chunk, true)?;
+            first_index = prefill_tokens_batched_moe(st, batch, fwd_cmd, s1.st, moe_batch1, s1.fwd_cmd, s1.head_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
         } else {
-            first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_chunk, true)?;
+            first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
             if has_draft {
-                draft_first = prefill_tokens_batched(draft_state, draft_batch, draft_cmd, prompt, prompt_len, prefill_chunk, true)?;
+                draft_first = prefill_tokens_batched(draft_state, draft_batch, draft_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
             }
         }
     } else {
-        let ppos = 0;
+        let ppos = prefill_start;
         while ppos < prompt_len {
             let want = ppos == prompt_len - 1;
             let produced = -1;
@@ -8973,7 +9013,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             ppos = ppos + 1;
         }
         if has_draft {
-            let dp = 0;
+            let dp = prefill_start;
             while dp < prompt_len {
                 let want = dp == prompt_len - 1;
                 let produced = run_token(draft_state, draft_cmd, prompt[dp], dp, want, dp == 0)?;
@@ -9291,9 +9331,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         load_ms = 0.0;
     }
     let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+    let prefill_eval_tokens = prompt_len - cached_tokens;
     let prefill_tok_s = 0.0;
     if prefill_s > 0.0 {
-        prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
+        prefill_tok_s = std::math::round((std::math::to_real(prefill_eval_tokens) / prefill_s) * 100.0) / 100.0;
     }
     let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
     let gen_count = std::list::len(generated);
@@ -9309,6 +9350,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
     print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
     print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
+    print(std::text::concat("cached_tokens: ", std::text::from_int(cached_tokens)));
     print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
     if is_moe != 0 {
@@ -9375,6 +9417,11 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     }
 
         if serve_mode {
+            // The KV cache now holds this full prompt (positions
+            // [0, prompt_len)); any generated tokens live only at positions
+            // >= prompt_len and are overwritten by the next prefill.
+            prev_prompt_ids = prompt;
+            cache_valid = true;
             let ev_i = 0;
             while ev_i < std::list::len(pieces) {
                 let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(pieces[ev_i]) + "\"}\n";
@@ -9398,6 +9445,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 + ",\"load_ms\":" + std::text::from_real(req_load_ms)
                 + ",\"prefill_ms\":" + std::text::from_real(prefill_ms)
                 + ",\"prefill_tok_per_s\":" + std::text::from_real(prefill_tok_s)
+                + ",\"cached_tokens\":" + std::text::from_int(cached_tokens)
                 + ",\"decode_ms\":" + std::text::from_real(decode_ms)
                 + ",\"tok_per_s\":" + std::text::from_real(tok_per_s);
             if has_draft {

@@ -62,7 +62,8 @@ struct EngineResult {
 struct HttpResponse {
     status: Integer,
     content_type: Text,
-    body: Text
+    body: Text,
+    streamed: Boolean
 }
 
 struct Metrics {
@@ -878,12 +879,12 @@ fn runner_stop(sess: RunnerSession) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<EngineResult, Text> with net, time {
+fn runner_open_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<Text, Text> with net {
     let stream = std::socket::unix_connect(sess.sock_path)?;
     let req_line = "{\"prompt\":\"" + json_escape(prompt)
         + "\",\"max_tokens\":" + std::text::from_int(max_tokens) + "}\n";
     match std::socket::unix_write(stream, req_line) {
-        case Ok(_): { }
+        case Ok(_): { return Ok(stream); }
         case Error(e): {
             match std::socket::unix_close(stream) {
                 case Ok(_): { }
@@ -891,6 +892,369 @@ fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Res
             }
             return Error("runner write failed: " + e);
         }
+    }
+    return Error("runner write failed");
+}
+
+fn engine_result_from_done(done_line: Text, pieces: List<Text>) -> EngineResult {
+    let spec_gamma = 0.0;
+    let spec_active = false;
+    match std::json::get_number(done_line, "spec_gamma") {
+        case Ok(v): {
+            spec_gamma = v;
+            spec_active = true;
+        }
+        case Error(_): { }
+    }
+    return record EngineResult {
+        text: json_str(done_line, "text", ""),
+        pieces: pieces,
+        prompt_tokens: std::math::to_int(json_num(done_line, "prompt_tokens", 0.0)),
+        completion_tokens: std::math::to_int(json_num(done_line, "completion_tokens", 0.0)),
+        cached_tokens: std::math::to_int(json_num(done_line, "cached_tokens", 0.0)),
+        load_ms: json_num(done_line, "load_ms", 0.0),
+        prefill_ms: json_num(done_line, "prefill_ms", 0.0),
+        prefill_tok_per_s: json_num(done_line, "prefill_tok_per_s", 0.0),
+        decode_ms: json_num(done_line, "decode_ms", 0.0),
+        tok_per_s: json_num(done_line, "tok_per_s", 0.0),
+        spec_gamma: spec_gamma,
+        spec_active: spec_active,
+        finish: json_str(done_line, "finish", "stop")
+    };
+}
+
+fn earliest_stop(text: Text, stops: List<Text>) -> Integer {
+    let best = -1;
+    let si = 0;
+    while si < std::list::len(stops) {
+        let s = stops[si];
+        if std::text::length(s) > 0 {
+            match std::text::index_of(text, s) {
+                case Ok(idx): {
+                    if best < 0 || idx < best {
+                        best = idx;
+                    }
+                }
+                case Error(_): { }
+            }
+        }
+        si = si + 1;
+    }
+    return best;
+}
+
+// Longest suffix of `text` that is a proper prefix of some stop string, so
+// streaming chunks never emit bytes that a later token could turn into a stop.
+fn stop_suffix_hold(text: Text, stops: List<Text>) -> Integer {
+    let n = std::text::length(text);
+    let hold = 0;
+    let si = 0;
+    while si < std::list::len(stops) {
+        let s = stops[si];
+        let slen = std::text::length(s);
+        let h = 1;
+        while h < slen && h <= n {
+            if std::text::slice(text, n - h, n) == std::text::slice(s, 0, h) && h > hold {
+                hold = h;
+            }
+            h = h + 1;
+        }
+        si = si + 1;
+    }
+    return hold;
+}
+
+fn stream_sse_headers() -> List<Text> {
+    let headers: List<Text> = [
+        "Content-Type: text/event-stream; charset=utf-8",
+        "Cache-Control: no-cache",
+        "X-Accel-Buffering: no"
+    ];
+    return headers;
+}
+
+fn stream_write_chunk(stream: Text, data: Text) -> Boolean with net {
+    if data == "" {
+        return true;
+    }
+    match std::http::respond_stream_chunk(stream, data) {
+        case Ok(_): { return true; }
+        case Error(e): {
+            print("hl-server stream chunk error: " + e);
+            return false;
+        }
+    }
+}
+
+fn stream_finish(stream: Text) -> Boolean with net {
+    match std::http::respond_stream_end(stream) {
+        case Ok(_): { return true; }
+        case Error(e): {
+            print("hl-server stream end error: " + e);
+            return false;
+        }
+    }
+}
+
+fn stream_generation(server: Text, req_id: Text, runner: RunnerSession, req: GenRequest, model_id: Text, created: Integer, resp_id: Text, kind: Text) -> HandlerOutcome with net, time {
+    let sock = "";
+    match runner_open_request(runner, req.prompt, req.max_tokens) {
+        case Ok(s): { sock = s; }
+        case Error(e): {
+            return record HandlerOutcome {
+                response: engine_error_response(e),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0
+            };
+        }
+    }
+    let stream = "";
+    match std::http::respond_stream_begin(server, req_id, 200, stream_sse_headers()) {
+        case Ok(s): { stream = s; }
+        case Error(e): {
+            match std::socket::unix_close(sock) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+            return record HandlerOutcome {
+                response: error_response(500, "stream begin failed: " + e, "engine_error"),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0
+            };
+        }
+    }
+    let stream_open = true;
+    if kind == "chat" && stream_open {
+        let role_line = sse_chunk_line(resp_id, created, model_id, "{\"role\":\"assistant\",\"content\":\"\"}", "null", "");
+        stream_open = stream_write_chunk(stream, role_line);
+    }
+    let sleeper = "";
+    let sleeper_ok = true;
+    match std::eventloop::create() {
+        case Ok(s): { sleeper = s; }
+        case Error(_): { sleeper_ok = false; }
+    }
+    if !sleeper_ok {
+        match std::socket::unix_close(sock) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
+        let _ended = stream_finish(stream);
+        return record HandlerOutcome {
+            response: record HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: "", streamed: true },
+            completed: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0
+        };
+    }
+    let buf = "";
+    let got_done = false;
+    let done_line = "";
+    let err = "";
+    let deadline = std::datetime::monotonic_ns() + 600000000000;
+    let acc = "";
+    let emitted = 0;
+    let stopped_text = false;
+    while !got_done && err == "" && std::datetime::monotonic_ns() < deadline {
+        match std::socket::unix_read(sock, 65536) {
+            case Ok(chunk): {
+                buf = buf + chunk;
+                let scanning = true;
+                while scanning {
+                    match std::text::index_of(buf, "\n") {
+                        case Ok(idx): {
+                            let line = std::text::slice(buf, 0, idx);
+                            buf = std::text::slice(buf, idx + 1, std::text::length(buf));
+                            if std::json::is_valid(line) {
+                                let ev = json_str(line, "event", "");
+                                if ev == "token" {
+                                    if !stopped_text {
+                                        acc = acc + json_str(line, "text", "");
+                                        let acc_len = std::text::length(acc);
+                                        let stop_at = earliest_stop(acc, req.stops);
+                                        if stop_at >= 0 {
+                                            if stop_at > emitted && stream_open {
+                                                let delta = std::text::slice(acc, emitted, stop_at);
+                                                if kind == "chat" {
+                                                    stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(delta) + "\"}", "null", ""));
+                                                } else {
+                                                    stream_open = stream_write_chunk(stream, sse_completion_chunk(resp_id, created, model_id, delta, "null", ""));
+                                                }
+                                            }
+                                            emitted = stop_at;
+                                            stopped_text = true;
+                                        } else {
+                                            let safe = acc_len - stop_suffix_hold(acc, req.stops);
+                                            if safe > emitted {
+                                                if stream_open {
+                                                    let delta = std::text::slice(acc, emitted, safe);
+                                                    if kind == "chat" {
+                                                        stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(delta) + "\"}", "null", ""));
+                                                    } else {
+                                                        stream_open = stream_write_chunk(stream, sse_completion_chunk(resp_id, created, model_id, delta, "null", ""));
+                                                    }
+                                                }
+                                                emitted = safe;
+                                            }
+                                        }
+                                    }
+                                } else if ev == "done" {
+                                    got_done = true;
+                                    done_line = line;
+                                    scanning = false;
+                                } else if ev == "error" {
+                                    err = json_str(line, "error", "runner error");
+                                    scanning = false;
+                                }
+                            }
+                        }
+                        case Error(_): { scanning = false; }
+                    }
+                }
+            }
+            case Error(e): {
+                if e == "the stream carries no byte" {
+                    match std::eventloop::poll(sleeper, 2) {
+                        case Ok(_): { }
+                        case Error(_): { }
+                    }
+                } else {
+                    err = "runner read failed: " + e;
+                }
+            }
+        }
+    }
+    match std::eventloop::close(sleeper) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    match std::socket::unix_close(sock) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    if err != "" || !got_done {
+        if err == "" {
+            err = "runner request timed out";
+        }
+        print("hl-server stream aborted: " + err);
+        let _ended = stream_finish(stream);
+        return record HandlerOutcome {
+            response: record HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: "", streamed: true },
+            completed: false,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0
+        };
+    }
+    let empty_pieces: List<Text> = [];
+    let full = engine_result_from_done(done_line, empty_pieces);
+    let result = apply_stop_result(full, req.stops);
+    if stream_open {
+        let total = std::text::length(result.text);
+        if total > emitted {
+            let delta = std::text::slice(result.text, emitted, total);
+            if kind == "chat" {
+                stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(delta) + "\"}", "null", ""));
+            } else {
+                stream_open = stream_write_chunk(stream, sse_completion_chunk(resp_id, created, model_id, delta, "null", ""));
+            }
+            emitted = total;
+        }
+    }
+    let finish = result.finish;
+    if finish == "" {
+        finish = "stop";
+    }
+    if result.completion_tokens >= req.max_tokens {
+        finish = "length";
+    }
+    let extra = ",\"usage\":" + usage_json(result) + ",\"timings\":" + timings_json(result);
+    if stream_open {
+        if kind == "chat" {
+            let final_line = sse_chunk_line(resp_id, created, model_id, "{}", "\"" + finish + "\"", extra);
+            stream_open = stream_write_chunk(stream, final_line);
+        } else {
+            let final_line = sse_completion_chunk(resp_id, created, model_id, "", "\"" + finish + "\"", extra);
+            stream_open = stream_write_chunk(stream, final_line);
+        }
+    }
+    if stream_open {
+        stream_open = stream_write_chunk(stream, "data: [DONE]\n\n");
+    }
+    let _ended = stream_finish(stream);
+    return record HandlerOutcome {
+        response: record HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: "", streamed: true },
+        completed: true,
+        prompt_tokens: result.prompt_tokens,
+        completion_tokens: result.completion_tokens,
+        cached_tokens: result.cached_tokens
+    };
+}
+
+fn stream_buffered_chat(server: Text, req_id: Text, model_id: Text, created: Integer, resp_id: Text, result: EngineResult, finish: Text, tc: ToolCall) -> HandlerOutcome with net {
+    let stream = "";
+    match std::http::respond_stream_begin(server, req_id, 200, stream_sse_headers()) {
+        case Ok(s): { stream = s; }
+        case Error(e): {
+            return record HandlerOutcome {
+                response: error_response(500, "stream begin failed: " + e, "engine_error"),
+                completed: false,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0
+            };
+        }
+    }
+    let stream_open = true;
+    stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{\"role\":\"assistant\",\"content\":\"\"}", "null", ""));
+    let extra = ",\"usage\":" + usage_json(result) + ",\"timings\":" + timings_json(result);
+    if tc.found {
+        let delta = "{\"tool_calls\":[{\"index\":0,\"id\":\"" + json_escape(tc.id)
+            + "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name)
+            + "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}]}";
+        if stream_open {
+            stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, delta, "\"tool_calls\"", extra));
+        }
+    } else {
+        if std::list::len(result.pieces) == 0 {
+            if std::text::length(result.text) > 0 && stream_open {
+                stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(result.text) + "\"}", "null", ""));
+            }
+        } else {
+            let pi = 0;
+            while pi < std::list::len(result.pieces) && stream_open {
+                let delta = "{\"content\":\"" + json_escape(result.pieces[pi]) + "\"}";
+                stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, delta, "null", ""));
+                pi = pi + 1;
+            }
+        }
+        if stream_open {
+            stream_open = stream_write_chunk(stream, sse_chunk_line(resp_id, created, model_id, "{}", "\"" + finish + "\"", extra));
+        }
+    }
+    if stream_open {
+        stream_open = stream_write_chunk(stream, "data: [DONE]\n\n");
+    }
+    let _ended = stream_finish(stream);
+    return record HandlerOutcome {
+        response: record HttpResponse { status: 200, content_type: "text/event-stream; charset=utf-8", body: "", streamed: true },
+        completed: true,
+        prompt_tokens: result.prompt_tokens,
+        completion_tokens: result.completion_tokens,
+        cached_tokens: result.cached_tokens
+    };
+}
+
+fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<EngineResult, Text> with net, time {
+    let stream = "";
+    match runner_open_request(sess, prompt, max_tokens) {
+        case Ok(s): { stream = s; }
+        case Error(e): { return Error(e); }
     }
     let sleeper = std::eventloop::create()?;
     let buf = "";
@@ -958,32 +1322,7 @@ fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Res
     if !got_done {
         return Error("runner request timed out");
     }
-    let text = json_str(done_line, "text", "");
-    let finish = json_str(done_line, "finish", "stop");
-    let spec_gamma = 0.0;
-    let spec_active = false;
-    match std::json::get_number(done_line, "spec_gamma") {
-        case Ok(v): {
-            spec_gamma = v;
-            spec_active = true;
-        }
-        case Error(_): { }
-    }
-    return Ok(record EngineResult {
-        text: text,
-        pieces: pieces,
-        prompt_tokens: std::math::to_int(json_num(done_line, "prompt_tokens", 0.0)),
-        completion_tokens: std::math::to_int(json_num(done_line, "completion_tokens", 0.0)),
-        cached_tokens: std::math::to_int(json_num(done_line, "cached_tokens", 0.0)),
-        load_ms: json_num(done_line, "load_ms", 0.0),
-        prefill_ms: json_num(done_line, "prefill_ms", 0.0),
-        prefill_tok_per_s: json_num(done_line, "prefill_tok_per_s", 0.0),
-        decode_ms: json_num(done_line, "decode_ms", 0.0),
-        tok_per_s: json_num(done_line, "tok_per_s", 0.0),
-        spec_gamma: spec_gamma,
-        spec_active: spec_active,
-        finish: finish
-    });
+    return Ok(engine_result_from_done(done_line, pieces));
 }
 
 fn error_response(status: Integer, message: Text, code: Text) -> HttpResponse {
@@ -994,7 +1333,7 @@ fn error_response(status: Integer, message: Text, code: Text) -> HttpResponse {
     let body = "{\"error\":{\"message\":\"" + json_escape(message)
         + "\",\"type\":\"" + kind
         + "\",\"code\":\"" + json_escape(code) + "\"}}";
-    return record HttpResponse { status: status, content_type: "application/json", body: body };
+    return record HttpResponse { status: status, content_type: "application/json", body: body, streamed: false };
 }
 
 fn engine_error_response(e: Text) -> HttpResponse {
@@ -1121,33 +1460,6 @@ fn sse_chunk_line(resp_id: Text, created: Integer, model_id: Text, delta_json: T
         + "}]" + extra_json + "}\n\n";
 }
 
-fn build_chat_sse(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text, tc: ToolCall) -> Text {
-    let out = "";
-    out = out + sse_chunk_line(resp_id, created, model_id, "{\"role\":\"assistant\",\"content\":\"\"}", "null", "");
-    let extra = ",\"usage\":" + usage_json(res) + ",\"timings\":" + timings_json(res);
-    if tc.found {
-        let delta = "{\"tool_calls\":[{\"index\":0,\"id\":\"" + json_escape(tc.id)
-            + "\",\"type\":\"function\",\"function\":{\"name\":\"" + json_escape(tc.name)
-            + "\",\"arguments\":\"" + json_escape(tc.arguments) + "\"}}]}";
-        out = out + sse_chunk_line(resp_id, created, model_id, delta, "\"tool_calls\"", extra);
-    } else {
-        if std::list::len(res.pieces) == 0 {
-            out = out + sse_chunk_line(resp_id, created, model_id, "{\"content\":\"" + json_escape(res.text) + "\"}", "null", "");
-        } else {
-            let pi = 0;
-            while pi < std::list::len(res.pieces) {
-                let piece = res.pieces[pi];
-                let delta = "{\"content\":\"" + json_escape(piece) + "\"}";
-                out = out + sse_chunk_line(resp_id, created, model_id, delta, "null", "");
-                pi = pi + 1;
-            }
-        }
-        out = out + sse_chunk_line(resp_id, created, model_id, "{}", "\"" + finish + "\"", extra);
-    }
-    out = out + "data: [DONE]\n\n";
-    return out;
-}
-
 fn completion_response(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text) -> Text {
     return "{\"id\":\"" + json_escape(resp_id)
         + "\",\"object\":\"text_completion\",\"created\":" + std::text::from_int(created)
@@ -1165,25 +1477,6 @@ fn sse_completion_chunk(resp_id: Text, created: Integer, model_id: Text, text_de
         + "\",\"choices\":[{\"text\":\"" + json_escape(text_delta)
         + "\",\"index\":0,\"logprobs\":null,\"finish_reason\":" + finish_json
         + "}]" + extra_json + "}\n\n";
-}
-
-fn build_completion_sse(model_id: Text, created: Integer, resp_id: Text, res: EngineResult, finish: Text) -> Text {
-    let out = "";
-    let extra = ",\"usage\":" + usage_json(res) + ",\"timings\":" + timings_json(res);
-    if std::list::len(res.pieces) == 0 {
-        if std::text::length(res.text) > 0 {
-            out = out + sse_completion_chunk(resp_id, created, model_id, res.text, "null", "");
-        }
-    } else {
-        let pi = 0;
-        while pi < std::list::len(res.pieces) {
-            out = out + sse_completion_chunk(resp_id, created, model_id, res.pieces[pi], "null", "");
-            pi = pi + 1;
-        }
-    }
-    out = out + sse_completion_chunk(resp_id, created, model_id, "", "\"" + finish + "\"", extra);
-    out = out + "data: [DONE]\n\n";
-    return out;
 }
 
 fn apply_stop_result(res: EngineResult, stops: List<Text>) -> EngineResult {
@@ -1279,7 +1572,7 @@ fn add_metrics(m: Metrics, out: HandlerOutcome) -> Metrics {
     };
 }
 
-fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HandlerOutcome with net, time {
+fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text, server: Text) -> HandlerOutcome with net, time {
     let empty_stops: List<Text> = [];
     let req = record GenRequest {
         prompt: "",
@@ -1301,6 +1594,10 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
                 cached_tokens: 0
             };
         }
+    }
+    let resp_id = "chatcmpl-" + std::text::from_int(now_ms) + "-" + req_id;
+    if req.stream && !req.tools_present {
+        return stream_generation(server, req_id, runner, req, model_id, created, resp_id, "chat");
     }
     let result = empty_engine_result();
     match runner_request(runner, req.prompt, req.max_tokens) {
@@ -1341,24 +1638,12 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
     if tc.found {
         finish = "tool_calls";
     }
-    let resp_id = "chatcmpl-" + std::text::from_int(now_ms) + "-" + req_id;
     if req.stream {
-        let payload = build_chat_sse(model_id, created, resp_id, result, finish, tc);
-        return record HandlerOutcome {
-            response: record HttpResponse {
-                status: 200,
-                content_type: "text/event-stream; charset=utf-8",
-                body: payload
-            },
-            completed: true,
-            prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens,
-            cached_tokens: result.cached_tokens
-        };
+        return stream_buffered_chat(server, req_id, model_id, created, resp_id, result, finish, tc);
     }
     let payload = chat_response(model_id, created, resp_id, result, finish, tc);
     return record HandlerOutcome {
-        response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
+        response: record HttpResponse { status: 200, content_type: "application/json", body: payload, streamed: false },
         completed: true,
         prompt_tokens: result.prompt_tokens,
         completion_tokens: result.completion_tokens,
@@ -1366,7 +1651,7 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
     };
 }
 
-fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text) -> HandlerOutcome with net, time {
+fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: Text, created: Integer, now_ms: Integer, req_id: Text, server: Text) -> HandlerOutcome with net, time {
     let empty_stops: List<Text> = [];
     let req = record GenRequest {
         prompt: "",
@@ -1389,6 +1674,10 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
             };
         }
     }
+    let resp_id = "cmpl-" + std::text::from_int(now_ms) + "-" + req_id;
+    if req.stream {
+        return stream_generation(server, req_id, runner, req, model_id, created, resp_id, "completion");
+    }
     let result = empty_engine_result();
     match runner_request(runner, req.prompt, req.max_tokens) {
         case Ok(r): { result = r; }
@@ -1410,24 +1699,9 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
     if result.completion_tokens >= req.max_tokens {
         finish = "length";
     }
-    let resp_id = "cmpl-" + std::text::from_int(now_ms) + "-" + req_id;
-    if req.stream {
-        let payload = build_completion_sse(model_id, created, resp_id, result, finish);
-        return record HandlerOutcome {
-            response: record HttpResponse {
-                status: 200,
-                content_type: "text/event-stream; charset=utf-8",
-                body: payload
-            },
-            completed: true,
-            prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens,
-            cached_tokens: result.cached_tokens
-        };
-    }
     let payload = completion_response(model_id, created, resp_id, result, finish);
     return record HandlerOutcome {
-        response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
+        response: record HttpResponse { status: 200, content_type: "application/json", body: payload, streamed: false },
         completed: true,
         prompt_tokens: result.prompt_tokens,
         completion_tokens: result.completion_tokens,
@@ -1781,7 +2055,7 @@ fn chat_ui_html() -> Text {
         + "</script></body></html>";
 }
 
-fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, body: Text, req_id: Text, metrics: Metrics) -> RouteResult with time, net {
+fn route(cfg: ServerConfig, runner: RunnerSession, server: Text, method: Text, path: Text, body: Text, req_id: Text, metrics: Metrics) -> RouteResult with time, net {
     let now_ms = std::datetime::now();
     let created = now_ms / 1000;
     let model_id = basename(cfg.model_path);
@@ -1790,7 +2064,8 @@ fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, bod
             response: record HttpResponse {
                 status: 200,
                 content_type: "text/html; charset=utf-8",
-                body: chat_ui_html()
+                body: chat_ui_html(),
+                streamed: false
             },
             metrics: metrics
         };
@@ -1800,32 +2075,33 @@ fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, bod
             response: record HttpResponse {
                 status: 200,
                 content_type: "application/json",
-                body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true,\"model\":\"" + json_escape(model_id) + "\"}"
+                body: "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true,\"model\":\"" + json_escape(model_id) + "\"}",
+                streamed: false
             },
             metrics: metrics
         };
     }
     if method == "GET" && path == "/v1/models" {
         return record RouteResult {
-            response: record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created) },
+            response: record HttpResponse { status: 200, content_type: "application/json", body: models_body(model_id, created), streamed: false },
             metrics: metrics
         };
     }
     if method == "GET" && path == "/props" {
         return record RouteResult {
-            response: record HttpResponse { status: 200, content_type: "application/json", body: props_body(cfg, model_id) },
+            response: record HttpResponse { status: 200, content_type: "application/json", body: props_body(cfg, model_id), streamed: false },
             metrics: metrics
         };
     }
     if method == "GET" && path == "/slots" {
         return record RouteResult {
-            response: record HttpResponse { status: 200, content_type: "application/json", body: slots_body(cfg) },
+            response: record HttpResponse { status: 200, content_type: "application/json", body: slots_body(cfg), streamed: false },
             metrics: metrics
         };
     }
     if method == "GET" && path == "/metrics" {
         return record RouteResult {
-            response: record HttpResponse { status: 200, content_type: "text/plain; version=0.0.4", body: metrics_body(metrics) },
+            response: record HttpResponse { status: 200, content_type: "text/plain; version=0.0.4", body: metrics_body(metrics), streamed: false },
             metrics: metrics
         };
     }
@@ -1851,16 +2127,16 @@ fn route(cfg: ServerConfig, runner: RunnerSession, method: Text, path: Text, bod
             + ",\"draft_device\":" + std::text::from_int(cfg.draft_device)
             + "}";
         return record RouteResult {
-            response: record HttpResponse { status: 200, content_type: "application/json", body: stats },
+            response: record HttpResponse { status: 200, content_type: "application/json", body: stats, streamed: false },
             metrics: metrics
         };
     }
     if method == "POST" && path == "/v1/chat/completions" {
-        let out = handle_chat(cfg, runner, body, model_id, created, now_ms, req_id);
+        let out = handle_chat(cfg, runner, body, model_id, created, now_ms, req_id, server);
         return record RouteResult { response: out.response, metrics: add_metrics(metrics, out) };
     }
     if method == "POST" && (path == "/v1/completions" || path == "/completion") {
-        let out = handle_completions(cfg, runner, body, model_id, created, now_ms, req_id);
+        let out = handle_completions(cfg, runner, body, model_id, created, now_ms, req_id, server);
         return record RouteResult { response: out.response, metrics: add_metrics(metrics, out) };
     }
     return record RouteResult {
@@ -1934,17 +2210,15 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
                             let method = map_text(request, "method");
                             let path = map_text(request, "path");
                             let body = map_text(request, "body");
-                            let routed = route(cfg, runner, method, path, body, id, metrics);
+                            let routed = route(cfg, runner, server, method, path, body, id, metrics);
                             metrics = routed.metrics;
                             let resp = routed.response;
-                            let headers: List<Text> = ["Content-Type: " + resp.content_type];
-                            if std::text::starts_with(resp.content_type, "text/event-stream") {
-                                std::list::push(headers, "Cache-Control: no-cache");
-                                std::list::push(headers, "X-Accel-Buffering: no");
-                            }
-                            match std::http::respond_async(server, id, resp.status, headers, resp.body) {
-                                case Ok(_): { }
-                                case Error(e): { print("hl-server respond error: " + e); }
+                            if !resp.streamed {
+                                let headers: List<Text> = ["Content-Type: " + resp.content_type];
+                                match std::http::respond_async(server, id, resp.status, headers, resp.body) {
+                                    case Ok(_): { }
+                                    case Error(e): { print("hl-server respond error: " + e); }
+                                }
                             }
                             print(method + " " + path + " -> " + std::text::from_int(resp.status));
                         }

@@ -6420,6 +6420,15 @@ fn runner_json_escape(s: Text) -> Text {
     return std::text::slice(quoted, 6, n - 2);
 }
 
+fn runner_emit_token(client_id: Text, piece: Text) -> Result<Boolean, Text> with net {
+    let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(piece) + "\"}\n";
+    match std::socket::unix_write(client_id, line) {
+        case Ok(_): { }
+        case Error(_): { }
+    }
+    return Ok(true);
+}
+
 fn parse_args() -> Result<ModelArgs, Text> with sys {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let draft_path = "";
@@ -8328,6 +8337,9 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 if acc.has_piece {
                     gen_text = std::text::concat(gen_text, acc.piece);
                     std::list::push(pieces, acc.piece);
+                    if serve_mode {
+                        let _emitted = runner_emit_token(client_id, acc.piece)?;
+                    }
                 }
                 step = step + 1;
                 if step < max_tokens {
@@ -8342,6 +8354,9 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
             if std::text::length(tail) > 0 {
                 gen_text = std::text::concat(gen_text, tail);
                 std::list::push(pieces, tail);
+                if serve_mode {
+                    let _emitted = runner_emit_token(client_id, tail)?;
+                }
             }
             gen_pending = [];
         }
@@ -8376,15 +8391,6 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
 
         if serve_mode {
-            let ev_i = 0;
-            while ev_i < std::list::len(pieces) {
-                let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(pieces[ev_i]) + "\"}\n";
-                match std::socket::unix_write(client_id, line) {
-                    case Ok(_): { }
-                    case Error(_): { }
-                }
-                ev_i = ev_i + 1;
-            }
             let req_load_ms = 0.0;
             if first_request {
                 req_load_ms = load_ms_total;
@@ -9061,6 +9067,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 if acc.has_piece {
                     gen_text = std::text::concat(gen_text, acc.piece);
                     std::list::push(pieces, acc.piece);
+                    if serve_mode {
+                        let _emitted = runner_emit_token(client_id, acc.piece)?;
+                    }
                 }
                 step = step + 1;
                 if step < max_tokens {
@@ -9252,6 +9261,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     if acc.has_piece {
                         gen_text = std::text::concat(gen_text, acc.piece);
                         std::list::push(pieces, acc.piece);
+                        if serve_mode {
+                            let _emitted = runner_emit_token(client_id, acc.piece)?;
+                        }
                     }
                 }
                 ei = ei + 1;
@@ -9268,6 +9280,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     if acc.has_piece {
                         gen_text = std::text::concat(gen_text, acc.piece);
                         std::list::push(pieces, acc.piece);
+                        if serve_mode {
+                            let _emitted = runner_emit_token(client_id, acc.piece)?;
+                        }
                     }
                 }
             }
@@ -9422,15 +9437,6 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             // >= prompt_len and are overwritten by the next prefill.
             prev_prompt_ids = prompt;
             cache_valid = true;
-            let ev_i = 0;
-            while ev_i < std::list::len(pieces) {
-                let line = "{\"event\":\"token\",\"text\":\"" + runner_json_escape(pieces[ev_i]) + "\"}\n";
-                match std::socket::unix_write(client_id, line) {
-                    case Ok(_): { }
-                    case Error(_): { }
-                }
-                ev_i = ev_i + 1;
-            }
             let req_load_ms = 0.0;
             if first_request {
                 req_load_ms = load_ms_total;

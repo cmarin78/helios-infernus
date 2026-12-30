@@ -57,17 +57,21 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--draft` | *(off)* | Draft GGUF path for speculative decoding. When omitted, serving is non-speculative and responses are byte-identical to before. The file must exist at startup. |
 | `--draft-k` | `4` | Speculative draft horizon (`1..=12`). Passed as `--draft-k` to the runner; the existing batched verify loop runs `k + 1` tokens per pass. |
 | `--draft-device` | same as `--device` | Vulkan device id for the draft model (`>= 0`). A different id from `--device` enables the async dual-GPU overlap path; the same id runs single-GPU speculation. |
+| `--lookup` | *(off)* | Enable prompt-lookup / n-gram speculative decoding on `qwen2` targets (`0.5B`/`7B`/`14B`). Reuses the existing batched verify path with no draft model (`0` draft VRAM). Cannot be combined with `--draft` or `--split-device`. |
+| `--lookup-k` | `6` | Maximum drafted n-gram continuation tokens per verify step (`1..=12`). Passed as `--lookup-k` to the resident runner. |
+| `--lookup-n` | `3` | Maximum n-gram match length tried (`n`, then down to `2`; `2..=5`). Passed as `--lookup-n` to the resident runner. |
 | `--no-prefix-cache` | *(off)* | Disable KV prefix reuse for A/B parity runs. Forwarded to the resident runner; every request then prefills from position `0` with `cached_tokens: 0`. |
 
 Unknown flags, missing values, a missing model/runner/draft file, an
-invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`
-or `--draft-device` exit non-zero before the listener opens. Split flags
-fail closed before listening: `--split-device` must be `>= 0` and differ
-from `--device`; `--split-layer` must be `>= 1` and requires
-`--split-device`; `--split-device` combined with `--draft` is rejected
-because the current runner does not support `qwen3moe` split with a draft
-model. If the resident runner cannot load the model, the server exits
-before listening and prints the runner error tail.
+invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`,
+`--draft-device`, `--lookup-k` or `--lookup-n` exit non-zero before the
+listener opens. Split flags fail closed before listening: `--split-device`
+must be `>= 0` and differ from `--device`; `--split-layer` must be `>= 1`
+and requires `--split-device`; `--split-device` combined with `--draft` or
+`--lookup` is rejected because the current runner does not support
+`qwen3moe` split with speculation. `--lookup` combined with `--draft` is
+rejected explicitly. If the resident runner cannot load the model, the
+server exits before listening and prints the runner error tail.
 
 ## Run
 
@@ -111,6 +115,33 @@ Single-GPU speculation uses `--draft-device 0` (same as `--device`).
 When `--draft` is omitted, speculative flags are ignored and the response
 shape/timings are unchanged.
 
+Prompt-lookup / n-gram speculative decoding (`Qwen2.5-14B` single GPU,
+`0` draft model VRAM, `--lookup-k 6`):
+
+```bash
+M14=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-14B-Instruct-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$M14" \
+  --runner target/hl-runner \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192 \
+  --device 0 \
+  --lookup \
+  --lookup-k 6 \
+  --lookup-n 3
+```
+
+`--lookup` is `qwen2`-only (`qwen35`, `gemma4` and `qwen3moe` fail closed in
+the runner). When no trailing n-gram matches, the runner falls back to the
+normal single-token decode path; when one matches, it runs the existing
+batched verify path on `[last_token, draft_0 .. draft_{d-1}]` and accepts
+the longest greedy-matching prefix plus one bonus/correction token, so
+greedy output is byte-identical to solo decode.
+
 Dual-GPU layer split for `qwen3moe` models (`Qwen3-30B-A3B`, `--device 0`
 + `--split-device 1`, `kv-dtype f16`, `ctx 8192`):
 
@@ -149,7 +180,7 @@ and remove the socket/log files.
 |---|---|---|
 | `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
 | `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
-| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device` |
+| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device`, `lookup_active`, `lookup_k`, `lookup_n` |
 | `GET` | `/props` | `200` llama-server probe: `model_alias` (GGUF basename), `model_path`, `default_generation_settings` (`n_ctx`, `n_predict`), `total_slots: 1`, `engine: "helios-infernus"` |
 | `GET` | `/slots` | `200` single-slot array: `[{"id":0,"is_processing":false,"n_ctx":<ctx>,"state":"idle"}]` |
 | `GET` | `/metrics` | `200 text/plain; version=0.0.4` Prometheus counters: `llamacpp:prompt_tokens_total`, `llamacpp:prompt_tokens_cached_total`, `llamacpp:tokens_predicted_total`, `llamacpp:requests_total` |
@@ -285,7 +316,10 @@ built-in UI) can show `TTFT` (`timings.prefill_ms`), `tok/s`
 (`timings.tok_per_s`) and `tokens` (`usage.completion_tokens`). When
 speculative decoding is active the `timings` object also carries
 `spec_gamma` (draft acceptance ratio) in both the non-streaming response
-and the SSE final chunk; the UI shows it as a `γ <val>` pill.
+and the SSE final chunk; the UI shows it as a `γ <val>` pill. With
+`--lookup` the `timings` object additionally carries `lookup_k`,
+`lookup_n`, `lookup_hits`, `lookup_drafted` and `lookup_accepted`
+alongside `spec_gamma` (`accepted / drafted`).
 
 ### Speculative serving (`--draft`)
 
@@ -300,8 +334,21 @@ acceptance, draft catch-up, and async dual-GPU overlap when
   request (prefill overwrites the prompt span; stale KV beyond the
   current position is never read), so consecutive requests are
   deterministic and greedy-byte-identical to the CLI runner.
-- Non-speculative responses (without `--draft`) have no `spec_gamma`
-  key and are byte-identical to the previous server.
+- Non-speculative responses (without `--draft` or `--lookup`) have no
+  `spec_gamma` key and are byte-identical to the previous server.
+
+### Prompt-lookup serving (`--lookup`)
+
+The server forwards `--lookup`, `--lookup-k` and `--lookup-n` to the
+resident runner. The runner keeps the full prompt+generated token history
+in host memory and searches backwards up to `8192` tokens for the trailing
+n-gram (`n`, then `n-1` down to `2`) before each verify step; matched
+continuations become drafts for the existing batched verify path and miss
+steps use normal single-token decode. Greedy IDs are byte-identical to
+solo decode; `lookup_hits`, `lookup_drafted`, `lookup_accepted` and
+`spec_gamma` are reported in runner logs, the `done` event, and the
+`timings` object of both `/v1/chat/completions` and `/v1/completions`.
+`GET /stats` reports `lookup_active`, `lookup_k` and `lookup_n`.
 
 ### Dual-GPU MoE split (`--split-device`)
 

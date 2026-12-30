@@ -285,6 +285,9 @@ struct ModelArgs {
     model_path: Text,
     draft_path: Text,
     draft_k: Integer,
+    lookup: Boolean,
+    lookup_k: Integer,
+    lookup_n: Integer,
     max_tokens: Integer,
     prompt_name: Text,
     device: Integer,
@@ -6482,6 +6485,9 @@ fn g4_needle_prompt_ids(target: Integer) -> List<Integer> {
 fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let model_path = args.model_path;
     let device = args.device;
+    if args.lookup {
+        return Error("--lookup is not supported with gemma4 models");
+    }
     if args.serve_unix != "" {
         return Error("--serve-unix is not supported for gemma4 models (requires GPT-2/Qwen byte-level BPE)");
     }
@@ -7438,6 +7444,9 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let draft_path = "";
     let draft_k = 4;
+    let lookup = false;
+    let lookup_k = 6;
+    let lookup_n = 3;
     let max_tokens = 16;
     let prompt_name = "P1";
     let device = 0;
@@ -7474,6 +7483,26 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
             match std::text::parse_int(argv[i]) {
                 case Ok(v): { draft_k = v; }
                 case Error(e): { return Error(std::text::concat("bad --draft-k: ", e)); }
+            }
+        } else if a == "--lookup" {
+            lookup = true;
+        } else if a == "--lookup-k" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --lookup-k");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { lookup_k = v; }
+                case Error(e): { return Error(std::text::concat("bad --lookup-k: ", e)); }
+            }
+        } else if a == "--lookup-n" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --lookup-n");
+            }
+            match std::text::parse_int(argv[i]) {
+                case Ok(v): { lookup_n = v; }
+                case Error(e): { return Error(std::text::concat("bad --lookup-n: ", e)); }
             }
         } else if a == "--max-tokens" {
             i = i + 1;
@@ -7614,6 +7643,15 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     if draft_k < 1 || draft_k > 12 {
         return Error("--draft-k must be in 1..=12");
     }
+    if lookup && draft_path != "" {
+        return Error("--lookup cannot be combined with --draft");
+    }
+    if lookup_k < 1 || lookup_k > 12 {
+        return Error("--lookup-k must be in 1..=12");
+    }
+    if lookup_n < 2 || lookup_n > 5 {
+        return Error("--lookup-n must be in 2..=5");
+    }
     if prompt_len < 0 {
         return Error("--prompt-len must be >= 0");
     }
@@ -7650,6 +7688,9 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         model_path: model_path,
         draft_path: draft_path,
         draft_k: draft_k,
+        lookup: lookup,
+        lookup_k: lookup_k,
+        lookup_n: lookup_n,
         max_tokens: max_tokens,
         prompt_name: prompt_name,
         device: device,
@@ -7935,6 +7976,69 @@ fn prompt_ids_for(name: Text) -> Result<List<Integer>, Text> {
         return Ok(ids);
     }
     return Error("unknown --prompt (use P1 or P2)");
+}
+
+// Prompt-lookup n-gram proposal: scan the last `window` tokens of `tokens`
+// backwards for the most recent occurrence of the trailing n-gram (try
+// n_max down to 2) that ends before the current suffix, then append up to
+// `k` continuation tokens from the matched history to `drafts` (stopping
+// before EOS). Returns the matched n-gram length (0 when no match).
+// `drafts` is truncated in place so the decode hot loop reuses its storage.
+fn lookup_fill_drafts(tokens: List<Integer>, k: Integer, n_max: Integer, window: Integer, drafts: List<Integer>) -> Integer {
+    let _d0 = std::list::truncate(drafts, 0);
+    let total = std::list::len(tokens);
+    if k < 1 || total < 2 {
+        return 0;
+    }
+    let n = n_max;
+    while n >= 2 {
+        if total >= n {
+            let suffix_start = total - n;
+            let lower = total - window;
+            if lower < 0 {
+                lower = 0;
+            }
+            let found = -1;
+            let m = suffix_start - 1;
+            while m >= lower && found < 0 {
+                if tokens[m] == tokens[suffix_start] {
+                    let ok = true;
+                    let j = 1;
+                    while j < n && ok {
+                        if tokens[m + j] != tokens[suffix_start + j] {
+                            ok = false;
+                        }
+                        j = j + 1;
+                    }
+                    if ok {
+                        found = m;
+                    }
+                }
+                m = m - 1;
+            }
+            if found >= 0 {
+                let start = found + n;
+                let stop_at = start + k;
+                if stop_at > total {
+                    stop_at = total;
+                }
+                let i = start;
+                let stopped = false;
+                while i < stop_at && !stopped {
+                    let tok = tokens[i];
+                    if tok == 151645 {
+                        stopped = true;
+                    } else {
+                        std::list::push(drafts, tok);
+                        i = i + 1;
+                    }
+                }
+                return n;
+            }
+        }
+        n = n - 1;
+    }
+    return 0;
 }
 
 fn batch_matmul_shader(b: Batch, kind: Integer, batch: Integer) -> Integer {
@@ -8613,6 +8717,24 @@ fn run_batch_verify(st: State, b: Batch, tokens: List<Integer>, start_pos: Integ
     return batch_verify_finish(b, batch);
 }
 
+fn batch_verify_finish_into(b: Batch, batch: Integer, out: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    std::gpu::buffer_download_bytes_into(b.idx_batch, 0, b.idx_host, 0, batch * 4)?;
+    let _n0 = std::list::truncate(out, 0);
+    let i = 0;
+    while i < batch {
+        std::list::push(out, std::bytes::read_u32_le(b.idx_host, i * 4)?);
+        i = i + 1;
+    }
+    return Ok(true);
+}
+
+fn run_batch_verify_into(st: State, b: Batch, tokens: List<Integer>, start_pos: Integer, out: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    let batch = std::list::len(tokens);
+    let cmd = batch_verify_prepare(st, b, tokens, start_pos)?;
+    std::gpu::cmd_submit_wait(cmd)?;
+    return batch_verify_finish_into(b, batch, out);
+}
+
 fn run_batch_prefill(st: State, b: Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<Boolean, Text> with sys, fs {
     if batch < 1 || batch > b.bmax {
         return Error("prefill: chunk size outside prepared range");
@@ -8994,6 +9116,9 @@ fn q35_reset_state(st: Q35State) -> Result<Boolean, Text> with sys, fs {
 fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     let model_path = args.model_path;
     let device = args.device;
+    if args.lookup {
+        return Error("--lookup is not supported with qwen35 models");
+    }
     if args.draft_path != "" {
         return Error("--draft is not supported with qwen35");
     }
@@ -9485,6 +9610,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let model_path = args.model_path;
     let draft_path = args.draft_path;
     let draft_k = args.draft_k;
+    let has_lookup = args.lookup;
+    let lookup_k = args.lookup_k;
+    let lookup_n = args.lookup_n;
     let max_tokens = args.max_tokens;
     let device = args.device;
     let draft_device = args.draft_device;
@@ -9527,6 +9655,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         return g4_run(args);
     }
     let is_moe = probe_g.arch_moe;
+    if is_moe != 0 && args.lookup {
+        std::bytes::free(probe_mm)?;
+        return Error("--lookup is not supported with qwen3moe split");
+    }
     let n_layer_total = probe_g.n_layer;
     let probe_kv_dim = probe_g.kv_dim;
     let ss = split_stats(probe_g);
@@ -9767,15 +9899,29 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     if has_draft {
         main_bmax = draft_k + 1;
     }
+    if has_lookup && main_bmax < lookup_k + 1 {
+        main_bmax = lookup_k + 1;
+    }
     if batched_prefill && main_bmax < prefill_chunk {
         main_bmax = prefill_chunk;
     }
     if main_bmax > 0 {
         let need = scan_needs(g);
-        batch = create_batch(st, spv_dir, main_bmax, capacity, need.q8, need.q4, need.q6, true)?;
+        // Lookup-only batches on short prompts keep the embedding table in
+        // host memory (same CPU dequant as solo decode), so enabling lookup
+        // adds no weight-sized VRAM allocation. Long prompts already build
+        // the batched-prefill batch with GPU embeddings.
+        let batch_embed = true;
+        if has_lookup && !batched_prefill {
+            batch_embed = false;
+        }
+        batch = create_batch(st, spv_dir, main_bmax, capacity, need.q8, need.q4, need.q6, batch_embed)?;
         if has_draft {
             prewarm_batch(st, batch, draft_k + 1)?;
             print(std::text::concat("batch_verify_cmds: ", std::text::from_int(draft_k + 1)));
+        } else if has_lookup {
+            prewarm_batch(st, batch, lookup_k + 1)?;
+            print(std::text::concat("batch_verify_cmds: ", std::text::from_int(lookup_k + 1)));
         }
         if batched_prefill {
             if is_moe != 0 {
@@ -10106,6 +10252,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let drafted_total = 0;
     let accepted_total = 0;
     let bursts = 0;
+    let lookup_hits = 0;
+    let lookup_bursts = 0;
+    let lookup_verify_s = 0.0;
+    let lookup_fallback_s = 0.0;
     let draft_s = 0.0;
     let catchup_s = 0.0;
     let verify_s = 0.0;
@@ -10116,7 +10266,152 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let dec_head_s = 0.0;
     let dec_forwards = 0;
 
-    if !has_draft {
+    if has_lookup {
+        let all_tokens: List<Integer> = [];
+        let ai0 = 0;
+        while ai0 < prompt_len {
+            std::list::push(all_tokens, prompt[ai0]);
+            ai0 = ai0 + 1;
+        }
+        let fed = prompt_len;
+        let pending = first_index;
+        let running = true;
+        let drafts: List<Integer> = [];
+        let verify_inputs: List<Integer> = [];
+        let preds: List<Integer> = [];
+        while std::list::len(generated) < max_tokens && running {
+            // Emit the pending greedy token when the KV frontier is caught up.
+            if fed == std::list::len(all_tokens) {
+                let tok = pending;
+                if tok == 151645 {
+                    running = false;
+                } else {
+                    std::list::push(generated, tok);
+                    std::list::push(all_tokens, tok);
+                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                    let acc = detok_accumulate(gen_pending, tbytes)?;
+                    gen_pending = acc.pending;
+                    if acc.has_piece {
+                        gen_text = std::text::concat(gen_text, acc.piece);
+                        std::list::push(pieces, acc.piece);
+                        if serve_mode {
+                            let _emitted = runner_emit_token(client_id, acc.piece)?;
+                        }
+                    }
+                }
+            }
+            if running && std::list::len(generated) < max_tokens {
+                // Invariant: fed == len(all_tokens) - 1; the last committed
+                // token is not in KV yet and `fed` is its position.
+                let L = std::list::len(all_tokens);
+                let last_tok = all_tokens[L - 1];
+                let remaining = max_tokens - std::list::len(generated);
+                let k_eff = lookup_k;
+                if remaining - 1 < k_eff {
+                    k_eff = remaining - 1;
+                }
+                let d = 0;
+                if k_eff > 0 {
+                    let _match = lookup_fill_drafts(all_tokens, k_eff, lookup_n, 8192, drafts);
+                    d = std::list::len(drafts);
+                } else {
+                    let _d0 = std::list::truncate(drafts, 0);
+                }
+                if d < 1 {
+                    // No n-gram match: single-token forward (no wasted batch).
+                    let t0 = std::datetime::monotonic_ns();
+                    let pred = run_token(st, fwd_cmd, last_tok, fed, true, false)?;
+                    let t1 = std::datetime::monotonic_ns();
+                    lookup_fallback_s = lookup_fallback_s + std::math::to_real(t1 - t0) / 1000000000.0;
+                    fed = fed + 1;
+                    pending = pred;
+                } else {
+                    lookup_hits = lookup_hits + 1;
+                    lookup_bursts = lookup_bursts + 1;
+                    let _v0 = std::list::truncate(verify_inputs, 0);
+                    std::list::push(verify_inputs, last_tok);
+                    let vi = 0;
+                    while vi < d {
+                        std::list::push(verify_inputs, drafts[vi]);
+                        vi = vi + 1;
+                    }
+                    let t0 = std::datetime::monotonic_ns();
+                    let _ok = run_batch_verify_into(st, batch, verify_inputs, fed, preds)?;
+                    let t1 = std::datetime::monotonic_ns();
+                    lookup_verify_s = lookup_verify_s + std::math::to_real(t1 - t0) / 1000000000.0;
+                    let accepted = 0;
+                    let decided = false;
+                    let mismatch = false;
+                    let next_tok = 0;
+                    let ci = 0;
+                    while ci < d && !decided {
+                        let predicted = preds[ci];
+                        if predicted == drafts[ci] {
+                            accepted = accepted + 1;
+                        } else {
+                            next_tok = predicted;
+                            decided = true;
+                            mismatch = true;
+                        }
+                        ci = ci + 1;
+                    }
+                    if !mismatch {
+                        next_tok = preds[d];
+                    }
+                    drafted_total = drafted_total + d;
+                    accepted_total = accepted_total + accepted;
+                    bursts = bursts + 1;
+                    let stopped = false;
+                    let ei = 0;
+                    while ei < accepted && !stopped {
+                        let tok = drafts[ei];
+                        if tok == 151645 {
+                            stopped = true;
+                        } else {
+                            std::list::push(generated, tok);
+                            std::list::push(all_tokens, tok);
+                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                            let acc = detok_accumulate(gen_pending, tbytes)?;
+                            gen_pending = acc.pending;
+                            if acc.has_piece {
+                                gen_text = std::text::concat(gen_text, acc.piece);
+                                std::list::push(pieces, acc.piece);
+                                if serve_mode {
+                                    let _emitted_b = runner_emit_token(client_id, acc.piece)?;
+                                }
+                            }
+                        }
+                        ei = ei + 1;
+                    }
+                    if !stopped {
+                        if next_tok == 151645 {
+                            stopped = true;
+                        } else {
+                            std::list::push(generated, next_tok);
+                            std::list::push(all_tokens, next_tok);
+                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, next_tok)?;
+                            let acc = detok_accumulate(gen_pending, tbytes)?;
+                            gen_pending = acc.pending;
+                            if acc.has_piece {
+                                gen_text = std::text::concat(gen_text, acc.piece);
+                                std::list::push(pieces, acc.piece);
+                                if serve_mode {
+                                    let _emitted_n = runner_emit_token(client_id, acc.piece)?;
+                                }
+                            }
+                        }
+                    }
+                    if stopped {
+                        running = false;
+                    } else {
+                        // last_tok + accepted drafts are committed and valid in
+                        // KV; the emitted bonus/correction token is not fed yet.
+                        fed = L + accepted;
+                    }
+                }
+            }
+        }
+    } else if !has_draft {
         let pos = prompt_len;
         let step = 0;
         let running = true;
@@ -10495,6 +10790,24 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         print(std::text::concat("spec_catchup_ms: ", std::text::from_real(catchup_ms)));
         print(std::text::concat("spec_verify_ms: ", std::text::from_real(verify_ms)));
         print(std::text::concat("spec_overlap_ms: ", std::text::from_real(overlap_ms)));
+    } else if has_lookup {
+        let gamma = 0.0;
+        if drafted_total > 0 {
+            gamma = std::math::round((std::math::to_real(accepted_total) / std::math::to_real(drafted_total)) * 10000.0) / 10000.0;
+        }
+        spec_gamma_val = gamma;
+        let lookup_verify_ms = std::math::round(lookup_verify_s * 1000000.0) / 1000.0;
+        let lookup_fallback_ms = std::math::round(lookup_fallback_s * 1000000.0) / 1000.0;
+        print("spec_lookup_path: prompt");
+        print(std::text::concat("lookup_k: ", std::text::from_int(lookup_k)));
+        print(std::text::concat("lookup_n: ", std::text::from_int(lookup_n)));
+        print(std::text::concat("lookup_hits: ", std::text::from_int(lookup_hits)));
+        print(std::text::concat("lookup_drafted: ", std::text::from_int(drafted_total)));
+        print(std::text::concat("lookup_accepted: ", std::text::from_int(accepted_total)));
+        print(std::text::concat("spec_gamma: ", std::text::from_real(gamma)));
+        print(std::text::concat("lookup_bursts: ", std::text::from_int(lookup_bursts)));
+        print(std::text::concat("lookup_verify_ms: ", std::text::from_real(lookup_verify_ms)));
+        print(std::text::concat("lookup_fallback_ms: ", std::text::from_real(lookup_fallback_ms)));
     }
 
         if serve_mode {
@@ -10522,6 +10835,14 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 + ",\"tok_per_s\":" + std::text::from_real(tok_per_s);
             if has_draft {
                 done_line = done_line + ",\"spec_gamma\":" + std::text::from_real(spec_gamma_val);
+            }
+            if has_lookup {
+                done_line = done_line + ",\"lookup_k\":" + std::text::from_int(lookup_k)
+                    + ",\"lookup_n\":" + std::text::from_int(lookup_n)
+                    + ",\"lookup_hits\":" + std::text::from_int(lookup_hits)
+                    + ",\"lookup_drafted\":" + std::text::from_int(drafted_total)
+                    + ",\"lookup_accepted\":" + std::text::from_int(accepted_total)
+                    + ",\"spec_gamma\":" + std::text::from_real(spec_gamma_val);
             }
             done_line = done_line + ",\"finish\":\"" + finish + "\"}\n";
             match std::socket::unix_write(client_id, done_line) {

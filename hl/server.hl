@@ -21,6 +21,9 @@ struct ServerConfig {
     draft_path: Text,
     draft_k: Integer,
     draft_device: Integer,
+    lookup: Boolean,
+    lookup_k: Integer,
+    lookup_n: Integer,
     split_device: Integer,
     split_layer: Integer,
     no_prefix_cache: Boolean
@@ -56,6 +59,12 @@ struct EngineResult {
     tok_per_s: Real,
     spec_gamma: Real,
     spec_active: Boolean,
+    lookup_active: Boolean,
+    lookup_k: Integer,
+    lookup_n: Integer,
+    lookup_hits: Integer,
+    lookup_drafted: Integer,
+    lookup_accepted: Integer,
     finish: Text
 }
 
@@ -175,6 +184,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let draft_path = "";
     let draft_k = 4;
     let draft_device = -1;
+    let lookup = false;
+    let lookup_k = 6;
+    let lookup_n = 3;
     let split_device = -1;
     let split_layer = -1;
     let no_prefix_cache = false;
@@ -252,6 +264,22 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { draft_device = v; }
                 case Error(e): { return Error("bad --draft-device: " + e); }
             }
+        } else if a == "--lookup" {
+            lookup = true;
+        } else if a == "--lookup-k" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --lookup-k"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { lookup_k = v; }
+                case Error(e): { return Error("bad --lookup-k: " + e); }
+            }
+        } else if a == "--lookup-n" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --lookup-n"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { lookup_n = v; }
+                case Error(e): { return Error("bad --lookup-n: " + e); }
+            }
         } else if a == "--split-device" {
             i = i + 1;
             if i >= n { return Error("missing value for --split-device"); }
@@ -291,6 +319,15 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     if draft_k < 1 || draft_k > 12 {
         return Error("--draft-k must be in 1..=12");
     }
+    if lookup && draft_path != "" {
+        return Error("--lookup cannot be combined with --draft");
+    }
+    if lookup_k < 1 || lookup_k > 12 {
+        return Error("--lookup-k must be in 1..=12");
+    }
+    if lookup_n < 2 || lookup_n > 5 {
+        return Error("--lookup-n must be in 2..=5");
+    }
     if draft_device < -1 {
         return Error("--draft-device must be >= 0");
     }
@@ -317,6 +354,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     }
     if split_device >= 0 && draft_path != "" {
         return Error("--split-device cannot be combined with --draft (current runner does not support qwen3moe split with draft)");
+    }
+    if split_device >= 0 && lookup {
+        return Error("--split-device cannot be combined with --lookup (lookup is qwen2-only)");
     }
     if draft_path != "" && !std::filesystem::exists(draft_path) {
         return Error("draft model file not found: " + draft_path);
@@ -345,6 +385,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         draft_path: draft_path,
         draft_k: draft_k,
         draft_device: draft_device,
+        lookup: lookup,
+        lookup_k: lookup_k,
+        lookup_n: lookup_n,
         split_device: split_device,
         split_layer: split_layer,
         no_prefix_cache: no_prefix_cache
@@ -800,6 +843,13 @@ fn runner_start(cfg: ServerConfig) -> Result<RunnerSession, Text> with sys, fs, 
         std::list::push(args, "--draft-device");
         std::list::push(args, std::text::from_int(cfg.draft_device));
     }
+    if cfg.lookup {
+        std::list::push(args, "--lookup");
+        std::list::push(args, "--lookup-k");
+        std::list::push(args, std::text::from_int(cfg.lookup_k));
+        std::list::push(args, "--lookup-n");
+        std::list::push(args, std::text::from_int(cfg.lookup_n));
+    }
     if cfg.no_prefix_cache {
         std::list::push(args, "--no-prefix-cache");
     }
@@ -906,6 +956,23 @@ fn engine_result_from_done(done_line: Text, pieces: List<Text>) -> EngineResult 
         }
         case Error(_): { }
     }
+    let lookup_active = false;
+    let lookup_k = 0;
+    let lookup_n = 0;
+    let lookup_hits = 0;
+    let lookup_drafted = 0;
+    let lookup_accepted = 0;
+    match std::json::get_number(done_line, "lookup_hits") {
+        case Ok(v): {
+            lookup_active = true;
+            lookup_hits = std::math::to_int(v);
+            lookup_k = std::math::to_int(json_num(done_line, "lookup_k", 0.0));
+            lookup_n = std::math::to_int(json_num(done_line, "lookup_n", 0.0));
+            lookup_drafted = std::math::to_int(json_num(done_line, "lookup_drafted", 0.0));
+            lookup_accepted = std::math::to_int(json_num(done_line, "lookup_accepted", 0.0));
+        }
+        case Error(_): { }
+    }
     return record EngineResult {
         text: json_str(done_line, "text", ""),
         pieces: pieces,
@@ -919,6 +986,12 @@ fn engine_result_from_done(done_line: Text, pieces: List<Text>) -> EngineResult 
         tok_per_s: json_num(done_line, "tok_per_s", 0.0),
         spec_gamma: spec_gamma,
         spec_active: spec_active,
+        lookup_active: lookup_active,
+        lookup_k: lookup_k,
+        lookup_n: lookup_n,
+        lookup_hits: lookup_hits,
+        lookup_drafted: lookup_drafted,
+        lookup_accepted: lookup_accepted,
         finish: json_str(done_line, "finish", "stop")
     };
 }
@@ -1358,6 +1431,12 @@ fn empty_engine_result() -> EngineResult {
         tok_per_s: 0.0,
         spec_gamma: 0.0,
         spec_active: false,
+        lookup_active: false,
+        lookup_k: 0,
+        lookup_n: 0,
+        lookup_hits: 0,
+        lookup_drafted: 0,
+        lookup_accepted: 0,
         finish: "stop"
     };
 }
@@ -1384,6 +1463,13 @@ fn timings_json(res: EngineResult) -> Text {
         + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s);
     if res.spec_active {
         out = out + ",\"spec_gamma\":" + std::text::from_real(res.spec_gamma);
+    }
+    if res.lookup_active {
+        out = out + ",\"lookup_k\":" + std::text::from_int(res.lookup_k)
+            + ",\"lookup_n\":" + std::text::from_int(res.lookup_n)
+            + ",\"lookup_hits\":" + std::text::from_int(res.lookup_hits)
+            + ",\"lookup_drafted\":" + std::text::from_int(res.lookup_drafted)
+            + ",\"lookup_accepted\":" + std::text::from_int(res.lookup_accepted);
     }
     return out + "}";
 }
@@ -1528,6 +1614,12 @@ fn apply_stop_result(res: EngineResult, stops: List<Text>) -> EngineResult {
         tok_per_s: res.tok_per_s,
         spec_gamma: res.spec_gamma,
         spec_active: res.spec_active,
+        lookup_active: res.lookup_active,
+        lookup_k: res.lookup_k,
+        lookup_n: res.lookup_n,
+        lookup_hits: res.lookup_hits,
+        lookup_drafted: res.lookup_drafted,
+        lookup_accepted: res.lookup_accepted,
         finish: res.finish
     };
 }
@@ -2114,6 +2206,10 @@ fn route(cfg: ServerConfig, runner: RunnerSession, server: Text, method: Text, p
         if draft_active {
             draft_active_text = "true";
         }
+        let lookup_active_text = "false";
+        if cfg.lookup {
+            lookup_active_text = "true";
+        }
         let stats = "{\"status\":\"ok\",\"engine\":\"helios-infernus\",\"resident\":true"
             + ",\"model\":\"" + json_escape(model_id)
             + "\",\"device\":" + std::text::from_int(cfg.device)
@@ -2125,6 +2221,9 @@ fn route(cfg: ServerConfig, runner: RunnerSession, server: Text, method: Text, p
             + ",\"draft_active\":" + draft_active_text
             + ",\"draft_k\":" + std::text::from_int(cfg.draft_k)
             + ",\"draft_device\":" + std::text::from_int(cfg.draft_device)
+            + ",\"lookup_active\":" + lookup_active_text
+            + ",\"lookup_k\":" + std::text::from_int(cfg.lookup_k)
+            + ",\"lookup_n\":" + std::text::from_int(cfg.lookup_n)
             + "}";
         return record RouteResult {
             response: record HttpResponse { status: 200, content_type: "application/json", body: stats, streamed: false },
@@ -2178,6 +2277,11 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
         print("hl-server draft: " + cfg.draft_path);
         print("hl-server draft-k: " + std::text::from_int(cfg.draft_k));
         print("hl-server draft-device: " + std::text::from_int(cfg.draft_device));
+    }
+    if cfg.lookup {
+        print("hl-server lookup: prompt");
+        print("hl-server lookup-k: " + std::text::from_int(cfg.lookup_k));
+        print("hl-server lookup-n: " + std::text::from_int(cfg.lookup_n));
     }
     let running = true;
     let step_error = "";

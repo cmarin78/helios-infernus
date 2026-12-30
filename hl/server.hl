@@ -22,7 +22,8 @@ struct ServerConfig {
     draft_k: Integer,
     draft_device: Integer,
     split_device: Integer,
-    split_layer: Integer
+    split_layer: Integer,
+    no_prefix_cache: Boolean
 }
 
 struct GenOptions {
@@ -47,6 +48,7 @@ struct EngineResult {
     pieces: List<Text>,
     prompt_tokens: Integer,
     completion_tokens: Integer,
+    cached_tokens: Integer,
     load_ms: Real,
     prefill_ms: Real,
     prefill_tok_per_s: Real,
@@ -74,7 +76,8 @@ struct HandlerOutcome {
     response: HttpResponse,
     completed: Boolean,
     prompt_tokens: Integer,
-    completion_tokens: Integer
+    completion_tokens: Integer,
+    cached_tokens: Integer
 }
 
 struct RouteResult {
@@ -173,6 +176,7 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let draft_device = -1;
     let split_device = -1;
     let split_layer = -1;
+    let no_prefix_cache = false;
     let split_device_set = false;
     let split_layer_set = false;
     let argv = std::env::args();
@@ -254,6 +258,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { split_device = v; split_device_set = true; }
                 case Error(e): { return Error("bad --split-device: " + e); }
             }
+        } else if a == "--no-prefix-cache" {
+            no_prefix_cache = true;
         } else if a == "--split-layer" {
             i = i + 1;
             if i >= n { return Error("missing value for --split-layer"); }
@@ -339,7 +345,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         draft_k: draft_k,
         draft_device: draft_device,
         split_device: split_device,
-        split_layer: split_layer
+        split_layer: split_layer,
+        no_prefix_cache: no_prefix_cache
     });
 }
 
@@ -792,6 +799,9 @@ fn runner_start(cfg: ServerConfig) -> Result<RunnerSession, Text> with sys, fs, 
         std::list::push(args, "--draft-device");
         std::list::push(args, std::text::from_int(cfg.draft_device));
     }
+    if cfg.no_prefix_cache {
+        std::list::push(args, "--no-prefix-cache");
+    }
     let pid = 0;
     match std::process::spawn_daemon("env", args, log_path, err_path) {
         case Ok(p): { pid = p; }
@@ -964,6 +974,7 @@ fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Res
         pieces: pieces,
         prompt_tokens: std::math::to_int(json_num(done_line, "prompt_tokens", 0.0)),
         completion_tokens: std::math::to_int(json_num(done_line, "completion_tokens", 0.0)),
+        cached_tokens: std::math::to_int(json_num(done_line, "cached_tokens", 0.0)),
         load_ms: json_num(done_line, "load_ms", 0.0),
         prefill_ms: json_num(done_line, "prefill_ms", 0.0),
         prefill_tok_per_s: json_num(done_line, "prefill_tok_per_s", 0.0),
@@ -1000,6 +1011,7 @@ fn empty_engine_result() -> EngineResult {
         pieces: empty_pieces,
         prompt_tokens: 0,
         completion_tokens: 0,
+        cached_tokens: 0,
         load_ms: 0.0,
         prefill_ms: 0.0,
         prefill_tok_per_s: 0.0,
@@ -1028,6 +1040,7 @@ fn timings_json(res: EngineResult) -> Text {
     let out = "{\"load_ms\":" + std::text::from_real(res.load_ms)
         + ",\"prefill_ms\":" + std::text::from_real(res.prefill_ms)
         + ",\"prefill_tok_per_s\":" + std::text::from_real(res.prefill_tok_per_s)
+        + ",\"cached_tokens\":" + std::text::from_int(res.cached_tokens)
         + ",\"decode_ms\":" + std::text::from_real(res.decode_ms)
         + ",\"tok_per_s\":" + std::text::from_real(res.tok_per_s);
     if res.spec_active {
@@ -1214,6 +1227,7 @@ fn apply_stop_result(res: EngineResult, stops: List<Text>) -> EngineResult {
         pieces: new_pieces,
         prompt_tokens: res.prompt_tokens,
         completion_tokens: res.completion_tokens,
+        cached_tokens: res.cached_tokens,
         load_ms: res.load_ms,
         prefill_ms: res.prefill_ms,
         prefill_tok_per_s: res.prefill_tok_per_s,
@@ -1259,7 +1273,7 @@ fn add_metrics(m: Metrics, out: HandlerOutcome) -> Metrics {
     }
     return record Metrics {
         prompt_tokens_total: m.prompt_tokens_total + out.prompt_tokens,
-        prompt_tokens_cached_total: m.prompt_tokens_cached_total,
+        prompt_tokens_cached_total: m.prompt_tokens_cached_total + out.cached_tokens,
         tokens_predicted_total: m.tokens_predicted_total + out.completion_tokens,
         requests_total: m.requests_total + 1
     };
@@ -1283,7 +1297,8 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
                 response: error_response(400, e, "invalid_request"),
                 completed: false,
                 prompt_tokens: 0,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: 0
             };
         }
     }
@@ -1295,7 +1310,8 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
                 response: engine_error_response(e),
                 completed: false,
                 prompt_tokens: 0,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: 0
             };
         }
     }
@@ -1309,7 +1325,8 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
                     response: error_response(502, e, "tool_call_error"),
                     completed: false,
                     prompt_tokens: 0,
-                    completion_tokens: 0
+                    completion_tokens: 0,
+                    cached_tokens: 0
                 };
             }
         }
@@ -1335,7 +1352,8 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
             },
             completed: true,
             prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens
+            completion_tokens: result.completion_tokens,
+            cached_tokens: result.cached_tokens
         };
     }
     let payload = chat_response(model_id, created, resp_id, result, finish, tc);
@@ -1343,7 +1361,8 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
         response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
         completed: true,
         prompt_tokens: result.prompt_tokens,
-        completion_tokens: result.completion_tokens
+        completion_tokens: result.completion_tokens,
+        cached_tokens: result.cached_tokens
     };
 }
 
@@ -1365,7 +1384,8 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
                 response: error_response(400, e, "invalid_request"),
                 completed: false,
                 prompt_tokens: 0,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: 0
             };
         }
     }
@@ -1377,7 +1397,8 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
                 response: engine_error_response(e),
                 completed: false,
                 prompt_tokens: 0,
-                completion_tokens: 0
+                completion_tokens: 0,
+                cached_tokens: 0
             };
         }
     }
@@ -1400,7 +1421,8 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
             },
             completed: true,
             prompt_tokens: result.prompt_tokens,
-            completion_tokens: result.completion_tokens
+            completion_tokens: result.completion_tokens,
+            cached_tokens: result.cached_tokens
         };
     }
     let payload = completion_response(model_id, created, resp_id, result, finish);
@@ -1408,7 +1430,8 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
         response: record HttpResponse { status: 200, content_type: "application/json", body: payload },
         completed: true,
         prompt_tokens: result.prompt_tokens,
-        completion_tokens: result.completion_tokens
+        completion_tokens: result.completion_tokens,
+        cached_tokens: result.cached_tokens
     };
 }
 
@@ -1668,11 +1691,14 @@ fn chat_ui_html() -> Text {
         + "return `<div class='codeblock' data-lang='${esc(label)}'><div class='cb-head'><span class='cb-lang'>${esc(label)}</span><span class='cb-actions'>${acts}</span></div><pre class='cb-pre'><code>${highlight(code,L)}</code></pre></div>`;\n"
         + "}\n"
         + "function inlineFmt(s){\n"
-        + "const parts=String(s).split(/(`[^`]+`)/g);let out='';\n"
-        + "for(let i=0;i<parts.length;i++){\n"
-        + "const p=parts[i];\n"
-        + "if(p.length>=2&&p.charAt(0)==='`'&&p.charAt(p.length-1)==='`'){out+=`<code>${esc(p.slice(1,-1))}</code>`;}\n"
-        + "else{let e=esc(p);e=e.replace(/\\*\\*([^*]+)\\*\\*/g,'<strong>$1</strong>');e=e.replace(/\\*([^*\\n]+)\\*/g,'<em>$1</em>');out+=e;}\n"
+        + "const str=String(s);let out='',i=0,n=str.length;\n"
+        + "while(i<n){\n"
+        + "const c=str.charAt(i);\n"
+        + "if(c==='`'){const j=str.indexOf('`',i+1);if(j>i){out+='<code>'+esc(str.slice(i+1,j))+'</code>';i=j+1;continue;}}\n"
+        + "if(c==='*'&&str.charAt(i+1)==='*'){const j=str.indexOf('**',i+2);if(j>i+2){let inner=esc(str.slice(i+2,j));inner=inner.replace(/\\*([^*\\n]+)\\*/g,'<em>$1</em>');out+='<strong>'+inner+'</strong>';i=j+2;continue;}}\n"
+        + "if(c==='*'){const j=str.indexOf('*',i+1);if(j>i+1&&str.slice(i+1,j).indexOf('\\n')<0&&str.slice(i+1,j).indexOf('**')<0){out+='<em>'+esc(str.slice(i+1,j))+'</em>';i=j+1;continue;}}\n"
+        + "let k=i+1;while(k<n&&str.charAt(k)!=='`'&&str.charAt(k)!=='*')k++;\n"
+        + "out+=esc(str.slice(i,k));i=k;\n"
         + "}\n"
         + "return out;\n"
         + "}\n"

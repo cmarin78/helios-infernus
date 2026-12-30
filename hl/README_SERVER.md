@@ -56,6 +56,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--draft` | *(off)* | Draft GGUF path for speculative decoding. When omitted, serving is non-speculative and responses are byte-identical to before. The file must exist at startup. |
 | `--draft-k` | `4` | Speculative draft horizon (`1..=12`). Passed as `--draft-k` to the runner; the existing batched verify loop runs `k + 1` tokens per pass. |
 | `--draft-device` | same as `--device` | Vulkan device id for the draft model (`>= 0`). A different id from `--device` enables the async dual-GPU overlap path; the same id runs single-GPU speculation. |
+| `--no-prefix-cache` | *(off)* | Disable KV prefix reuse for A/B parity runs. Forwarded to the resident runner; every request then prefills from position `0` with `cached_tokens: 0`. |
 
 Unknown flags, missing values, a missing model/runner/draft file, an
 invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`
@@ -166,9 +167,10 @@ Probe endpoints:
   polled (`is_processing: false`, `state: "idle"`).
 - `GET /metrics` exposes four real running counters accumulated from
   completed generation requests (chat and completions, streaming or not):
-  `prompt_tokens_total`, `prompt_tokens_cached_total` (`0` until prefix
-  caching exists), `tokens_predicted_total`, and `requests_total`. Failed
-  or rejected requests (`400`/`404`/`500`) do not increment them.
+  `prompt_tokens_total`, `prompt_tokens_cached_total` (exact KV prefix
+  tokens reused, summed from each runner response's `cached_tokens`),
+  `tokens_predicted_total`, and `requests_total`. Failed or rejected
+  requests (`400`/`404`/`500`) do not increment them.
   `Content-Type` is `text/plain; version=0.0.4`.
 
 Every error is a controlled JSON response; the server loop stays alive:
@@ -219,10 +221,10 @@ Every error is a controlled JSON response; the server loop stays alive:
   / `message.content` and the streamed piece list (and the runner still
   generates to EOS or `max_tokens` before truncation).
 - `cache_prompt`, `grammar`, `response_format`, `tools` (on completions)
-  are accepted cleanly and ignored; there is no prefix cache
-  (`prompt_tokens_cached_total` stays `0`) and GBNF grammar constraints
-  are not enforced. `tools` on chat completions is implemented (see
-  `tool_calls` below).
+  are accepted cleanly and ignored; prefix caching is always active for
+  the resident `qwen2`/`qwen3moe` loops (disable it for A/B runs with
+  `--no-prefix-cache`) and GBNF grammar constraints are not enforced.
+  `tools` on chat completions is implemented (see `tool_calls` below).
 - `model` in requests is accepted but not used to switch models; the
   model is fixed at startup by `--model`.
 
@@ -601,6 +603,11 @@ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
   --kv-dtype f16 --max-tokens 1024 \
   --device 0 --draft qwen2.5-0.5b-instruct-q8_0.gguf \
   --draft-k 6 --draft-device 1
+
+# A/B parity run: disable the resident KV prefix cache
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
+  --serve-unix /tmp/hl-runner-test.sock --ctx 8192 \
+  --kv-dtype f16 --max-tokens 1024 --no-prefix-cache
 ```
 
 The tokenizer reads `tokenizer.ggml.merges` and the vocabulary from the
@@ -673,6 +680,54 @@ curl -sS -w '\nHTTP_STATUS:%{http_code}\n' \
 curl -sS "$H/health"
 ```
 
+### Phase 21 — Resident KV prefix cache + bold-colon Markdown fix
+
+`hl/runner.hl` now keeps `prev_prompt_ids` for the resident `--serve-unix`
+qwen2/qwen3moe loop and reuses the exact KV prefix on each request:
+
+- `lcp = min(common_prefix(prev_prompt_ids, prompt_ids), len(prompt_ids) - 1)`
+  so the final prompt token is always freshly evaluated for the first
+  output logits.
+- Tokens `[0, lcp)` are skipped; prefill starts at logical position `lcp`
+  (`--no-prefix-cache` or sliding-window `--kv-sinks/--kv-window` force
+  `lcp = 0` full prefill).
+- Speculative decoding (`--draft`) reuses the draft KV prefix with the same
+  `lcp`; both main and draft prefill `[lcp, prompt_len)`.
+- `cached_tokens` is emitted in the runner `done` event and in
+  `timings` of `/v1/chat/completions` and `/v1/completions` (JSON and final
+  SSE chunk). `hl/server.hl` sums it into the real
+  `llamacpp:prompt_tokens_cached_total` counter on `GET /metrics`.
+- Markdown `inlineFmt` now scans bold/italic/code spans left-to-right, so
+  `**Crear un archivo docker-compose.yml**:` renders
+  `<strong>Crear un archivo docker-compose.yml</strong>:` with the same
+  HTML escaping/XSS safety.
+
+Antes vs Después — live `hl-server` + `hl-runner` (built with
+`--runtime-lib .../libhelios_rt.a`), `Qwen2.5-7B-Instruct-Q4_K_M` +
+`qwen2.5-0.5b-instruct-q8_0` dual-GPU spec `k=6`, `kv f16`, `ctx 8192`,
+greedy, ephemeral port, clean `SIGTERM` teardown:
+
+| Check | Antes (prior/cold) | Después (prefix cache) |
+|---|---|---|
+| Turn 1 prompt (623 tok) `prefill_ms` | `2515.310` | `2558.554` |
+| Turn 1 `cached_tokens` | `0` | `0` |
+| Turn 2 prompt (647 tok: turn 1 + 1-token reply + follow-up) `prefill_ms` | `2691.061` | **`143.584`** (**`18.74×`** lower) |
+| Turn 2 `cached_tokens` | `0` | **`623`** (exact turn-1 prompt) |
+| `/metrics` `llamacpp:prompt_tokens_cached_total` delta | `0` | **`623`** (exact `cached_tokens`) |
+| Turn 2 greedy output | `Madrid` | `Madrid` (byte-identical) |
+| Spanish UTF-8 (`La capital de Francia es`) | `La capital de Francia es París.` (clean) | `La capital de Francia es París.` (clean) |
+| `GET /` inline JS `node --check` | PASS | PASS |
+| `**Crear un archivo docker-compose.yml**:` | prior build: literal `**` | `<strong>Crear un archivo docker-compose.yml</strong>:` |
+| P2 `tok/s` (decode unchanged) | `119.75` on RX 6700 XT main* | `119.75` on RX 6700 XT main* |
+
+\* During this run the RTX 4060 Ti (Vulkan device 0) was occupied by the
+user's already-running `Qwen2.5-14B` `hl-server` on `:8081` (11.8 GiB), so
+the 7B main model was placed on the RX 6700 XT (device 1) with the 0.5B
+draft on device 0. Decode is unchanged; the same build on device 0
+measured `154.42 tok/s` in Phase 20. Prefix cache is what matters here:
+turn 2 prefill drops `2691.061 ms → 143.584 ms` with byte-identical greedy
+output.
+
 ## Phase 20 — Synap `:8081` drop-in compatibility verification
 
 Live E2E on `target/hl-server` + `target/hl-runner` built with
@@ -683,7 +738,7 @@ Live E2E on `target/hl-server` + `target/hl-runner` built with
 |---|---|
 | `GET /props` | `200 application/json` with `model_alias`, `model_path`, `default_generation_settings.{n_ctx,n_predict}`, `total_slots: 1`, `engine: "helios-infernus"` |
 | `GET /slots` | `200 application/json` `[{"id":0,"is_processing":false,"n_ctx":16384,"state":"idle"}]` |
-| `GET /metrics` | `200 text/plain; version=0.0.4`, counters grow from real requests (`prompt_tokens_total 75`, `tokens_predicted_total 70`, `requests_total 5` after 5 successful generations) |
+| `GET /metrics` | `200 text/plain; version=0.0.4`, counters grow from real requests (`prompt_tokens_total 75`, `tokens_predicted_total 70`, `requests_total 5` after 5 successful generations); Phase 21 also accumulates real `prompt_tokens_cached_total` from `timings.cached_tokens` |
 | `POST /v1/completions` `stream:true` | `200 text/event-stream; charset=utf-8` with `choices[0].text` chunks, final `finish_reason` + `usage` + `timings`, trailing `data: [DONE]` |
 | `max_tokens: -1` / `8192` | `200` with `--max-tokens 8192` and `--ctx 16384`; `max_tokens: 0` / `-2` / `1.5` → `400` |
 | Clamp above cap | `--max-tokens 128` + request `max_tokens: 8192` → `200`, `completion_tokens: 128`, `finish_reason: length`; omitted `max_tokens` also uses the cap |

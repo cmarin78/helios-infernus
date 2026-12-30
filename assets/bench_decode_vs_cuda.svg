@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090b10"/>
+      <stop offset="100%" stop-color="#111622"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFB703"/>
+      <stop offset="100%" stop-color="#FF7B00"/>
+    </linearGradient>
+    <linearGradient id="cyan" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00F5D4"/>
+      <stop offset="100%" stop-color="#00BBF9"/>
+    </linearGradient>
+    <linearGradient id="slate" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <filter id="glow" x="-10%" y="-30%" width="120%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <rect width="960" height="440" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#FFB703" font-size="20" font-weight="800" letter-spacing="0.5">HELIOS INFERNUS vs llama.cpp b12284 (CUDA 12.8)</text>
+  <text x="36" y="64" fill="#94a3b8" font-size="12.5">Decode Throughput (tok/s, greedy temp=0) · Pure Helios (.hl) + Vulkan SPIR-V · RTX 4060 Ti (16 GB) + RX 6700 XT (12 GB, DPM auto)</text>
+
+  <!-- Legend -->
+  <rect x="615" y="28" width="14" height="10" rx="3" fill="url(#gold)"/>
+  <text x="635" y="37" fill="#e2e8f0" font-size="11.5" font-weight="600">Helios Infernus (Vulkan)</text>
+  <rect x="790" y="28" width="14" height="10" rx="3" fill="url(#slate)"/>
+  <text x="810" y="37" fill="#cbd5e1" font-size="11.5">llama.cpp (CUDA)</text>
+
+  <!-- Gridlines (x=250 to x=830 -> width 580 for 0..180 tok/s -> 3.2222 px per tok/s) -->
+  <g stroke="#1e293b" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="250" y1="88" x2="250" y2="395"/>
+    <line x1="379" y1="88" x2="379" y2="395"/>
+    <line x1="508" y1="88" x2="508" y2="395"/>
+    <line x1="637" y1="88" x2="637" y2="395"/>
+    <line x1="766" y1="88" x2="766" y2="395"/>
+    <line x1="830" y1="88" x2="830" y2="395"/>
+  </g>
+  <g fill="#64748b" font-size="11" text-anchor="middle">
+    <text x="250" y="414">0</text>
+    <text x="379" y="414">40</text>
+    <text x="508" y="414">80</text>
+    <text x="637" y="414">120</text>
+    <text x="766" y="414">160</text>
+    <text x="830" y="414">180 tok/s</text>
+  </g>
+
+  <!-- Row 1: Qwen2.5-7B + 0.5B dual-GPU (164.47 vs 58.34) -->
+  <text x="236" y="114" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Qwen2.5-7B + 0.5B</text>
+  <text x="236" y="129" fill="#64748b" font-size="10.5" text-anchor="end">dual-GPU spec k=6 (P2)</text>
+  <rect x="250" y="98" width="530" height="16" rx="4" fill="url(#gold)" filter="url(#glow)"/>
+  <text x="787" y="111" fill="#FFB703" font-size="12" font-weight="700">164.5</text>
+  <rect x="250" y="118" width="188" height="13" rx="4" fill="url(#slate)"/>
+  <text x="444" y="129" fill="#94a3b8" font-size="11">58.3</text>
+  <rect x="855" y="102" width="76" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="893" y="117" fill="#34d399" font-size="11.5" font-weight="800" text-anchor="middle">2.82× WIN</text>
+
+  <!-- Row 2: Qwen2.5-14B + 0.5B dual-GPU (88.67 vs 30.12) -->
+  <text x="236" y="164" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Qwen2.5-14B + 0.5B</text>
+  <text x="236" y="179" fill="#64748b" font-size="10.5" text-anchor="end">dual-GPU spec k=6 (P1)</text>
+  <rect x="250" y="148" width="286" height="16" rx="4" fill="url(#gold)" filter="url(#glow)"/>
+  <text x="543" y="161" fill="#FFB703" font-size="12" font-weight="700">88.7</text>
+  <rect x="250" y="168" width="97" height="13" rx="4" fill="url(#slate)"/>
+  <text x="353" y="179" fill="#94a3b8" font-size="11">30.1</text>
+  <rect x="855" y="152" width="76" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="893" y="167" fill="#34d399" font-size="11.5" font-weight="800" text-anchor="middle">2.94× WIN</text>
+
+  <!-- Row 3: Qwen3-30B-A3B MoE (80.73 vs 73.72) -->
+  <text x="236" y="214" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Qwen3-30B-A3B MoE</text>
+  <text x="236" y="229" fill="#64748b" font-size="10.5" text-anchor="end">dual-GPU 40/8 · auto DPM</text>
+  <rect x="250" y="198" width="260" height="16" rx="4" fill="url(#cyan)"/>
+  <text x="517" y="211" fill="#00F5D4" font-size="12" font-weight="700">80.7</text>
+  <rect x="250" y="218" width="238" height="13" rx="4" fill="url(#slate)"/>
+  <text x="494" y="229" fill="#94a3b8" font-size="11">73.7 (-ncmoe 8)</text>
+  <rect x="855" y="202" width="76" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="893" y="217" fill="#34d399" font-size="11.5" font-weight="800" text-anchor="middle">1.10× WIN</text>
+
+  <!-- Row 4: Qwen2.5-7B solo (57.41 vs 58.34) -->
+  <text x="236" y="264" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Qwen2.5-7B solo</text>
+  <text x="236" y="279" fill="#64748b" font-size="10.5" text-anchor="end">single RTX 4060 Ti (P2)</text>
+  <rect x="250" y="248" width="185" height="16" rx="4" fill="url(#gold)"/>
+  <text x="442" y="261" fill="#FFB703" font-size="12" font-weight="700">57.4</text>
+  <rect x="250" y="268" width="188" height="13" rx="4" fill="url(#slate)"/>
+  <text x="444" y="279" fill="#94a3b8" font-size="11">58.3</text>
+  <rect x="855" y="252" width="76" height="22" rx="11" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+  <text x="893" y="267" fill="#e2e8f0" font-size="11.5" font-weight="700" text-anchor="middle">0.98× TIE</text>
+
+  <!-- Row 5: gemma-4-26B-A4B MoE (51.48 vs 54.86) -->
+  <text x="236" y="314" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">gemma-4-26B-A4B MoE</text>
+  <text x="236" y="329" fill="#64748b" font-size="10.5" text-anchor="end">dual-GPU 18/12 · auto DPM</text>
+  <rect x="250" y="298" width="166" height="16" rx="4" fill="url(#cyan)"/>
+  <text x="423" y="311" fill="#00F5D4" font-size="12" font-weight="700">51.5</text>
+  <rect x="250" y="318" width="177" height="13" rx="4" fill="url(#slate)"/>
+  <text x="433" y="329" fill="#94a3b8" font-size="11">54.9 (-ncmoe 4)</text>
+  <rect x="855" y="302" width="76" height="22" rx="11" fill="#1e293b" stroke="#475569" stroke-width="1"/>
+  <text x="893" y="317" fill="#cbd5e1" font-size="11.5" font-weight="700" text-anchor="middle">0.94×</text>
+
+  <!-- Row 6: Qwen3.5-9B solo (48.82 vs 47.83) -->
+  <text x="236" y="364" fill="#f8fafc" font-size="13" font-weight="700" text-anchor="end">Qwen3.5-9B hybrid</text>
+  <text x="236" y="379" fill="#64748b" font-size="10.5" text-anchor="end">single RTX 4060 Ti (P1)</text>
+  <rect x="250" y="348" width="157" height="16" rx="4" fill="url(#cyan)"/>
+  <text x="414" y="361" fill="#00F5D4" font-size="12" font-weight="700">48.8</text>
+  <rect x="250" y="368" width="154" height="13" rx="4" fill="url(#slate)"/>
+  <text x="410" y="379" fill="#94a3b8" font-size="11">47.8</text>
+  <rect x="855" y="352" width="76" height="22" rx="11" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="893" y="367" fill="#34d399" font-size="11.5" font-weight="800" text-anchor="middle">1.02× WIN</text>
+</svg>

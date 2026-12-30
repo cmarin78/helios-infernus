@@ -1,3 +1,128 @@
+# Pure Helios (`.hl`) Phase 26 — Prompt Lookup / N-gram Speculative Decoding (0 Draft VRAM, Lossless)
+
+Pure Helios (`.hl`) now implements **Prompt Lookup / N-gram Speculative
+Decoding** (`--lookup`, `--lookup-k 6`, `--lookup-n 3`) on `qwen2` targets
+(`Qwen2.5-0.5B`/`7B`/`14B`). It proposes drafts by matching the trailing
+n-gram of the full token history against the last `8192` tokens and reuses
+the existing batched verify path with **no draft model**, **no new Vulkan
+shaders**, and **byte-identical greedy IDs** versus solo decode. On
+`Qwen2.5-14B` single RTX 4060 Ti, `--lookup-k 6` reaches **`37.11 tok/s`**
+on `P1` (`1.25×` solo) and **`41.97 tok/s`** on a code-edit prompt
+(`1.42×` solo), bypassing the `1024`-handle limit that blocked `14B + 0.5B`.
+
+## What changed (Phase 26)
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Adds `--lookup` (bool, default off), `--lookup-k <K>` (`1..=12`, default `6`) and `--lookup-n <N>` (`2..=5`, default `3`); fails closed on `--lookup` + `--draft`, invalid `k`/`n`, and `qwen35`/`gemma4`/`qwen3moe`. Implements `lookup_fill_drafts` (backward scan over the last `8192` tokens, `n` down to `2`, EOS-truncated proposals, in-place scratch reuse), reuses `batch_verify_prepare`/the pre-recorded verify commands via `run_batch_verify_into`, and keeps full `all_tokens` history for the lookup loop. Falls back to exact single-token `run_token` when no n-gram matches. Emits `lookup_hits`, `lookup_drafted`, `lookup_accepted`, `lookup_bursts`, `lookup_verify_ms`, `lookup_fallback_ms` and `spec_gamma` on stdout and in the serve `done` event. |
+| `hl/server.hl` | Forwards `--lookup`/`--lookup-k`/`--lookup-n` to the resident runner, rejects `--lookup` + `--draft`/`--split-device` and invalid ranges before listening, exposes `lookup_active`/`lookup_k`/`lookup_n` in `GET /stats`, and adds `lookup_k`/`lookup_n`/`lookup_hits`/`lookup_drafted`/`lookup_accepted` to response `timings` when lookup is active. |
+| `hl/README.md`, `hl/README_SERVER.md` | Document lookup flags, algorithm, runner/server stats, fail-closed behavior, and measured results. |
+
+## Prompt-lookup algorithm
+
+- `all_tokens` is the full prompt plus accepted generated tokens (host memory,
+  zero VRAM).
+- Before each verify step, search backwards (last `8192` tokens only) for the
+  most recent occurrence of the trailing n-gram, trying `n`, then `n-1` down
+  to `2`. On a match at `m`, propose up to `k` continuation tokens
+  `all_tokens[m+n .. min(m+n+k, len)]`, stopping before EOS.
+- Verify `[last_accepted_token, draft_0 .. draft_{d-1}]` with the existing
+  batched verify path at position `fed`; accept the longest matching greedy
+  prefix plus one bonus/correction token, and roll the KV frontier forward by
+  overwriting stale positions causally.
+- No n-gram match (or empty proposal) → normal single-token `run_token`
+  decode, with zero batched verify.
+- `lookup_hits` counts verify rounds with at least one drafted token;
+  `spec_gamma = lookup_accepted / lookup_drafted` (rounded to 4 decimals).
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/server.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+~/.helios/bin/helios build hl/server.hl -o target/hl-server
+
+M14=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-14B-Instruct-Q4_K_M.gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M14 --prompt P1 --max-tokens 64 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M14 --prompt P1 --max-tokens 64 --no-print-prompt --lookup --lookup-k 6
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $M14 --prompt NEEDLE --prompt-len 32768 \
+  --max-tokens 32 --no-print-prompt --kv-dtype q8_0 --lookup --lookup-k 6
+```
+
+## Verification gates
+
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (177 functions, 0 diagnostics)`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/server.hl`:
+  `ok: hl/server.hl (49 functions, 0 diagnostics)`.
+- Build sizes: `target/hl-runner` `3,089,848 B`, `target/hl-server`
+  `1,013,888 B`.
+- Fail-closed (exit `1`): `--lookup --draft` → `--lookup cannot be combined
+  with --draft`; `--lookup-k 0/13` → `--lookup-k must be in 1..=12`;
+  `--lookup-n 1/6` → `--lookup-n must be in 2..=5`; `qwen35` → `--lookup is
+  not supported with qwen35 models`; `gemma4` → `--lookup is not supported
+  with gemma4 models`; `qwen3moe` → `--lookup is not supported with
+  qwen3moe split`.
+- `0.5B P1` 16 IDs exact: `12095, 13, 1084, 374, 279, 7772, 3283, 304, 4505,
+  323, 279, 2086, 7772, 304, 279, 1879` (solo and lookup identical).
+- Edge parity: `--lookup-k 1 --lookup-n 2` and `--lookup-k 12 --lookup-n 5`
+  byte-identical on `P1`/edit; `--max-tokens 1` and `2` identical.
+- Clean teardown: `SIGTERM` to `hl-server` removes the resident `hl-runner`
+  and socket; no orphan `hl-runner`/`hl-server` processes.
+
+## Benchmarks (Antes solo vs Después `--lookup --lookup-k 6`, single RTX 4060 Ti)
+
+Greedy, 64 tokens: `P1`/`P2` via `--prompt`; edit/Spanish/HTML via
+`--prompt-file`; NEEDLE via `--prompt NEEDLE --prompt-len 32768
+--max-tokens 32 --kv-dtype q8_0`. `IDs` column is `diff` of
+`generated_ids` against solo (`empty` = byte-identical).
+
+### `Qwen2.5-14B` (`Q4_K_M`)
+
+| Prompt | solo tok/s | lookup tok/s | speedup | hits | drafted | accepted | `spec_gamma` | IDs |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `P1` (64) | 29.75 | 37.11 | **1.25×** | 9 | 51 | 16 | 0.3137 | empty |
+| `P2` (64) | 29.72 | 30.00 | 1.01× | 7 | 36 | 3 | 0.0833 | empty |
+| edit/refactor (64) | 29.54 | 41.97 | **1.42×** | 12 | 67 | 23 | 0.3433 | empty |
+| Spanish `La capital de Francia es` (64) | 29.75 | 33.04 | 1.11× | 4 | 24 | 8 | 0.3333 | empty |
+| HTML solar system (64) | 29.63 | 30.56 | 1.03× | 3 | 18 | 3 | 0.1667 | empty |
+| `NEEDLE 32k q8_0` (32) | 14.89 | 11.50 | 0.77× | 4 | 19 | 1 | 0.0526 | empty |
+
+`NEEDLE 32k q8_0` recall is verbatim `velvet glacier` in both runs (32/32
+IDs identical). Lookup cannot reach the needle at the prompt centre (~16k
+back) with the mandated `8192`-token scan window; its 4 hits come from
+repeated generated `velvet glacier` phrasing whose continuations differ
+(`γ = 0.0526`), so the 32k-context verify batches cost more than the one
+accepted draft. Recall and parity pass; no draft-model VRAM is used.
+
+### `Qwen2.5-7B` (`Q4_K_M`)
+
+| Prompt | solo tok/s | lookup tok/s | speedup | hits | drafted | accepted | `spec_gamma` | IDs |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `P2` (64) | 56.68 | 60.02 | 1.06× | 10 | 56 | 7 | 0.125 | empty |
+| edit/refactor (64) | 56.62 | 71.41 | **1.26×** | 12 | 65 | 17 | 0.2615 | empty |
+| `NEEDLE 32k q8_0` (32) | 37.84 | 33.57 | 0.89× | 1 | 6 | 0 | 0 | empty |
+
+### VRAM and draft-model footprint
+
+- **Draft-model VRAM: `0 MiB`** — no draft weights, no draft state, no draft
+  KV, no GPU embedding table upload for lookup-only short-prompt batches
+  (`with_embed=false`, saving the `~418 MiB` `14B` embedding copy).
+- Measured `nvidia-smi` per-process max on `14B` (`P2` / edit):
+  solo `8232` / `8717 MiB`, lookup `8250` / `8731 MiB` (**`+14–18 MiB`**
+  verify command/buffer scratch). Long prompts with `batched_prefill`
+  already own the shared batch buffers; lookup only pre-records verify
+  command buffers and adds no new shaders or weight buffers.
+
+## Regression
+
+| Check | Result |
+|---|---|
+| `Qwen2.5-7B + 0.5B` dual-GPU `--draft --draft-k 6`, `f16` KV, `P2` 64 tok | **`164.47 tok/s`** (`>= 155–160`), `gamma 0.7222` (`52/72`), `generated_ids` byte-identical to `7B` solo (`diff` empty) |
+| `Qwen2.5-0.5B` `P1` 16 tok | exact 16 IDs (`12095, 13, 1084, ...`, `377.7 tok/s`) |
+| Live `hl-server --lookup` `0.5B`, `/v1/completions` edit 64 tok | `470.82 tok/s`, `timings.lookup_hits 12 / drafted 68 / accepted 28 / spec_gamma 0.4118`, `/stats` exposes `lookup_active:true`, clean `SIGTERM` |
+
 # Pure Helios (`.hl`) Phase 25 — `gemma-4-26B-A4B` (`gemma4` MoE Dual-GPU Split)
 
 Pure Helios (`.hl`) now runs **`gemma-4-26B-A4B-it-UD-Q4_K_M.gguf`** (`15.78 GiB`,

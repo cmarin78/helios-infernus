@@ -1,3 +1,99 @@
+# Pure Helios (`.hl`) Phase 24 — Vectorized `Q8_0` KV Attention & Prefill
+
+Phase 23's `--kv-dtype q8_0` KV cache saved `43.75%` VRAM but decoded and
+prefilled `1.3x–1.7x` slower than `f16`. Phase 24 rewrites the `KV_Q8`
+decode paths in both attention kernels:
+
+- 32-element Q8_0 block dot products decode the 32 packed signed bytes with
+  `bitfieldExtract` and factor the `f16` block scale out of the loop (applied
+  once per block instead of once per element);
+- the V accumulator loop hoists the lane's block/word/byte offset out of the
+  row loop and uses a single signed `bitfieldExtract` per row;
+- with no StreamingLLM window (`sink_count == 0`) `pages[t] == t`, so the
+  page-table load and logical-index function call are skipped for K/V rows;
+- the same fast path is applied to `batch_attn.spv` (batched prefill), and
+  `f32`/`f16` KV outputs remain byte-identical.
+
+Net result: `q8_0` now **beats `f16`** at `32k` and roughly doubles `64k`
+prefill/decode throughput on the single RTX 4060 Ti while keeping exact
+`"velvet glacier"` recall.
+
+## What changed (Phase 24)
+
+| File | Change |
+|---|---|
+| `shaders/softmax_attn_static.comp` + `.spv` | `KV_Q8` K loop: `bitfieldExtract` signed unpacking, block-scale factoring (`d0/d1 += s * ks` once per 32 elements), hoisted V lane block/word/bit offsets, inlined logical-position mapping and identity-page shortcut when `sink_count == 0`; `f32`/`f16` paths numerically unchanged. |
+| `shaders/batch_attn.spv` | Regenerated from the matching prefill GLSL with the same `KV_Q8` K/V fast path and page shortcut; `f32`/`f16` parity unchanged. |
+| `hl/README.md` | This Phase 24 section. |
+
+Reverted experiments (no reproducible gain): shared-memory V staging batched
+in 16-row tiles (regressed prefill `287.0 -> 276.3 tok/s` at `7B @ 8k`) and
+`unpackSnorm4x8` K decode (null, `287.0 -> 285.9 tok/s`).
+
+## Antes (Phase 23) vs Después (Phase 24) — `q8_0` KV
+
+Single RTX 4060 Ti, greedy, `--prompt NEEDLE --prompt-len <N> --max-tokens 32
+--no-print-prompt --kv-dtype q8_0`; all rows `rc=0`.
+`prefill_tok_s`/`decode_tok_s` are verbatim from the log lines
+(`prefill_tok_per_s` / `tok_per_s`). KV allocation (`kv_bytes_alloc`) is
+unchanged from Phase 23.
+
+| Model | `prompt_len` | Antes `prefill_ms` (`tok/s`) | Después `prefill_ms` (`tok/s`) | Antes `decode_ms` (`tok/s`) | Después `decode_ms` (`tok/s`) | Recall `"velvet glacier"` |
+|---|---:|---:|---:|---:|---:|---|
+| `Qwen2.5-7B` | `32768` | `386923.259` (`84.69`) | `198608.172` (`165.00`, `+94.8%`) | `1238.488` (`25.84`) | `844.751` (`37.88`, `+46.6%`) | **PASS** (verbatim `The secret passphrase is velvet glacier.`) |
+| `Qwen2.5-7B` | `65536` | `1383283.023` (`47.38`) | `632181.468` (`103.68`, `+118.8%`) | `1919.154` (`16.67`) | `1135.367` (`28.18`, `+69.0%`) | **PASS** (verbatim `The secret passphrase is velvet glacier.`) |
+| `Qwen2.5-14B` | `32768` | `784501.826` (`41.77`) | `517099.972` (`63.37`, `+51.7%`) | `3455.261` (`9.26`) | `2149.947` (`14.88`, `+60.7%`) | **PASS** (`velvet glacier`) |
+| `Qwen2.5-14B` | `65536` | `2819157.264` (`23.25`) | `1811595.318` (`36.18`, `+55.6%`) | `5841.622` (`5.48`) | `3250.402` (`9.84`, `+79.6%`) | **PASS** (`velvet glacier`) |
+
+At `32k`, `q8_0` also beats the Phase 23 `f16` baselines:
+`7B` prefill `165.00` vs `145.18` (`+13.7%`) and decode `37.88` vs `34.02`
+(`+11.4%`); `14B` prefill `63.37` vs `59.06` (`+7.3%`) and decode `14.88`
+vs `13.61` (`+9.3%`).
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/softmax_attn_static.comp -o shaders/softmax_attn_static.spv
+spirv-val --target-env vulkan1.0 shaders/softmax_attn_static.spv
+spirv-val --target-env vulkan1.0 shaders/batch_attn.spv
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+# Final q8_0 long-context row
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <model.gguf> \
+  --prompt NEEDLE --prompt-len 65536 --max-tokens 32 --no-print-prompt \
+  --kv-dtype q8_0
+
+# Dual-GPU speculative parity (f32/f16)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner <7B.gguf> \
+  --prompt P2 --max-tokens 64 --no-print-prompt --kv-dtype <f32|f16> \
+  --draft <0.5B-Q8_0.gguf> --draft-k 6 --device 0 --draft-device 1
+```
+
+## Verification evidence (Phase 24)
+
+- `spirv-val --target-env vulkan1.0` PASS on `shaders/softmax_attn_static.spv`
+  and `shaders/batch_attn.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (170 functions, 0 diagnostics)`.
+- `~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS;
+  `stat -c %s target/hl-runner` = `2832168 B`.
+- Regression parity (new binary/shaders vs Phase 23 baseline, `diff` empty):
+  `0.5B P1` `16` tok `f32`/`f16`/`q8_0` `generated_ids` byte-identical
+  (`q8_0` coherent); `7B + 0.5B` dual-GPU `k=6` `P2` `64` tok `f32` and
+  `f16` `generated_ids` byte-identical (`gamma 0.7222`);
+  `StreamingLLM` `0.5B @ 512` `f16 --kv-sinks 4 --kv-window 1024` IDs
+  byte-identical to baseline.
+- Dual-GPU `P2` `k=6` runs: `f32` `157.99 / 159.31 / 160.79 / 159.70 / 160.73
+  tok/s` (`best 160.79`, same-machine baseline `161.14`); `f16` `155.55 /
+  161.67 / 160.69 tok/s` (`best 161.67`, baseline `159.42`).
+- Only allowlisted files changed: `shaders/softmax_attn_static.comp`,
+  `shaders/softmax_attn_static.spv`, `shaders/batch_attn.spv`, `hl/README.md`.
+  `hl/.helios` removed before the final `git status`.
+
+---
+
 # Pure Helios (`.hl`) Phase 23 — `Q8_0` KV Cache + Real `32k`/`64k` `NEEDLE` Sweep
 
 `--kv-dtype q8_0` stores KV in per-32-element blocks: one `f16` scale plus

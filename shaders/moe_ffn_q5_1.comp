@@ -1,0 +1,102 @@
+// Gemma4 MoE weighted down projection (Q5_1 or Q8_0 expert matrix, no residual).
+//
+//   y[token, r] = sum_k route_w[token, k] * dot(W_down[e_{token,k}, r], hidden[token, k])
+//
+// Specialization constant id 0 TYPE: 0 = Q5_1 (24 B / 6 u32 words per 32
+// elements), 1 = Q8_0 (36 B / 9 u32 words per 32 elements).
+// One warp computes one output row; all 32 lanes reduce one block each.
+//
+// Bindings:
+//   0 weights (u32 words), 1 hidden (f32), 2 route idx (u32),
+//   3 route weights (f32), 4 y (f32).
+//
+// Push constants: rows_per_expert, cols, top_k, batch, pad, pad, pad, pad.
+#version 450
+
+layout(local_size_x = 128) in;
+layout(constant_id = 0) const uint TYPE = 0u;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer Hidden { float hidden[]; };
+layout(std430, binding = 2) readonly buffer RouteIdx { uint idx[]; };
+layout(std430, binding = 3) readonly buffer RouteW { float wts[]; };
+layout(std430, binding = 4) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint rows_per_expert;
+    uint cols;
+    uint top_k;
+    uint batch;
+    uint pad2;
+    uint pad3;
+    uint pad4;
+    uint pad5;
+} p;
+
+shared float partial[128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint warp = lid >> 5u;
+    uint lane = lid & 31u;
+    uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint row_task = wg * 4u + warp;
+    uint total_rows = p.batch * p.rows_per_expert;
+    bool keep = row_task < total_rows;
+    uint tok = 0u;
+    uint r = 0u;
+    if (keep) {
+        tok = row_task / p.rows_per_expert;
+        r = row_task - tok * p.rows_per_expert;
+    }
+    uint blocks = p.cols >> 5u;
+    float lane_acc = 0.0;
+    if (keep) {
+        uint h_token_base = tok * p.top_k * p.cols;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            uint route_pos = tok * p.top_k + k;
+            uint expert = idx[route_pos];
+            float wk = wts[route_pos];
+            uint row_full = expert * p.rows_per_expert + r;
+            uint hbase = h_token_base + k * p.cols;
+            float dotv = 0.0;
+            if (TYPE == 0u) {
+                uint rb = row_full * blocks * 6u;
+                uint j = lane & 15u;
+                for (uint b = 0u; b < blocks; ++b) {
+                    uint wbase = rb + b * 6u;
+                    vec2 dm = unpackHalf2x16(words[wbase]);
+                    uint qh = words[wbase + 1u];
+                    uint qsw = words[wbase + 2u + (j >> 2u)];
+                    uint qb = (qsw >> ((j & 3u) * 8u)) & 0xffu;
+                    uint nib = lane < 16u ? (qb & 15u) : (qb >> 4u);
+                    uint q5 = nib | (((qh >> lane) & 1u) << 4u);
+                    float wv = dm.x * float(q5) + dm.y;
+                    dotv += wv * hidden[hbase + b * 32u + lane];
+                }
+            } else {
+                uint rb = row_full * blocks * 9u;
+                for (uint b = 0u; b < blocks; ++b) {
+                    uint wbase = rb + b * 9u;
+                    float d = uintBitsToFloat(words[wbase]);
+                    uint qword = words[wbase + 1u + (lane >> 2u)];
+                    uint qb = (qword >> ((lane & 3u) * 8u)) & 0xffu;
+                    int q = int(qb ^ 128u) - 128;
+                    dotv += (d * float(q)) * hidden[hbase + b * 32u + lane];
+                }
+            }
+            lane_acc += dotv * wk;
+        }
+    }
+    partial[lid] = lane_acc;
+    barrier();
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        if (lane < off) {
+            partial[lid] += partial[lid + off];
+        }
+        barrier();
+    }
+    if (lane == 0u && keep) {
+        y[tok * p.rows_per_expert + r] = partial[lid];
+    }
+}

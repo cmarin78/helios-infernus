@@ -361,6 +361,15 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
             }
             final_logit_softcap_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
+        } else if key == "gemma4.expert_count" {
+            n_experts = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "gemma4.expert_used_count" {
+            top_k = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "gemma4.expert_feed_forward_length" {
+            expert_ff = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "qwen3moe.attention.key_length" || key == "qwen35.attention.key_length" {
             key_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
@@ -501,8 +510,19 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         if ple_dim != 0 {
             return Error("gguf: gemma4 per-layer embeddings are not supported");
         }
-        if n_embd % 256 != 0 || n_ff % 256 != 0 {
-            return Error("gguf: gemma4 kernels require n_embd and n_ff multiples of 256");
+        if n_embd % 32 != 0 || n_ff % 32 != 0 {
+            return Error("gguf: gemma4 kernels require n_embd and n_ff multiples of 32");
+        }
+        if n_experts > 0 || top_k > 0 || expert_ff > 0 {
+            if n_experts <= 0 || n_experts > 256 {
+                return Error("gguf: gemma4 expert_count is out of range");
+            }
+            if top_k <= 0 || top_k > 16 || top_k > n_experts {
+                return Error("gguf: gemma4 expert_used_count is out of range");
+            }
+            if expert_ff <= 0 || expert_ff % 32 != 0 {
+                return Error("gguf: gemma4 expert_feed_forward_length is out of range");
+            }
         }
         let max_kv = 0;
         let max_q = 0;
@@ -683,6 +703,11 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
                 return Error("gguf: Q8_0 tensor element count is not a multiple of 32");
             }
             size = (elems / 32) * 34;
+        } else if ggml_type == 7 {
+            if elems % 32 != 0 {
+                return Error("gguf: Q5_1 tensor element count is not a multiple of 32");
+            }
+            size = (elems / 32) * 24;
         } else if ggml_type == 12 {
             if elems % 256 != 0 {
                 return Error("gguf: Q4_K tensor element count is not a multiple of 256");

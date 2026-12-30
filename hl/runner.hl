@@ -278,7 +278,8 @@ struct LoadedModel {
     st: State,
     g: gguf::GgufInfo,
     fwd_cmd: Integer,
-    head_cmd: Integer
+    head_cmd: Integer,
+    warm_cmd: Integer
 }
 
 struct ModelArgs {
@@ -1915,7 +1916,42 @@ struct SplitStep {
     head_s: Real
 }
 
-fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, head_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<SplitStep, Text> with sys, fs, time {
+// Keep the split device (RX 6700 XT) busy while the prefix device runs so
+// its `auto` DPM governor does not drop sclk during the split-device idle
+// gap. The warm command only touches scratch MoE buffers (route_idx,
+// norm/e buffers, moe_hidden) that the real forward overwrites before
+// reading, so decode stays bit-identical.
+fn record_moe_warm_cmd(st: State, reps: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    push::u32_le(st.push32, 0, st.expert_ff)?;
+    push::u32_le(st.push32, 4, st.n_embd)?;
+    push::u32_le(st.push32, 8, st.top_k)?;
+    push::u32_le(st.push32, 12, st.n_experts * st.expert_ff)?;
+    push::u32_le(st.push32, 16, 1)?;
+    push::u32_le(st.push32, 20, 0)?;
+    push::u32_le(st.push32, 24, 0)?;
+    push::u32_le(st.push32, 28, 0)?;
+    let grid = (st.top_k * st.expert_ff + 3) / 4;
+    let i = 0;
+    while i < reps {
+        std::gpu::cmd_dispatch(cmd, st.sh_moe_q4k, [
+            st.gate_exps[0],
+            st.up_exps[0],
+            st.norm_buf,
+            st.route_idx,
+            st.moe_hidden,
+            st.gate_exps[0],
+            st.up_exps[0],
+            st.route_w,
+            st.x_buf
+        ], [grid, 1, 1], st.push32)?;
+        i = i + 1;
+    }
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, head_cmd: Integer, warm_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean, replay_check: Boolean) -> Result<SplitStep, Text> with sys, fs, time {
     let page = pos;
     if st0.kv_sinks > 0 && st0.kv_window > 0 {
         if pos >= st0.kv_sinks {
@@ -1931,12 +1967,45 @@ fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, head_cm
     dequant_embedding(st0, token_id)?;
     std::gpu::buffer_write_bytes(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
     let t_dev0_0 = std::datetime::monotonic_ns();
-    std::gpu::cmd_submit_wait(cmd0)?;
-    let t_dev0_1 = std::datetime::monotonic_ns();
-    std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
-    std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    let fence0 = std::gpu::cmd_submit(cmd0)?;
+    let t_dev0_1 = t_dev0_0;
+    if warm_cmd == 0 {
+        let _w0 = std::gpu::cmd_wait(fence0)?;
+        t_dev0_1 = std::datetime::monotonic_ns();
+        std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    } else {
+        let warm_fence = 0;
+        let dev0_done = false;
+        while !dev0_done {
+            let done0 = std::gpu::cmd_poll(fence0)?;
+            if done0 {
+                dev0_done = true;
+                t_dev0_1 = std::datetime::monotonic_ns();
+            } else {
+                if warm_fence == 0 {
+                    warm_fence = std::gpu::cmd_submit(warm_cmd)?;
+                } else {
+                    let wdone = std::gpu::cmd_poll(warm_fence)?;
+                    if wdone {
+                        let _wr = std::gpu::cmd_wait(warm_fence)?;
+                        warm_fence = 0;
+                    }
+                }
+            }
+        }
+        // The warm command never touches x_buf, so the hidden-state
+        // transfer overlaps the tail of the last warm chunk on device 1.
+        std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        if warm_fence != 0 {
+            let _wr2 = std::gpu::cmd_wait(warm_fence)?;
+        }
+        let _w0 = std::gpu::cmd_wait(fence0)?;
+    }
     let t_xfer_1 = std::datetime::monotonic_ns();
-    std::gpu::cmd_submit_wait(cmd1)?;
+    let fence1 = std::gpu::cmd_submit(cmd1)?;
+    let _w1 = std::gpu::cmd_wait(fence1)?;
     let t_dev1_1 = std::datetime::monotonic_ns();
     if head_cmd != 0 {
         std::gpu::cmd_submit_wait(head_cmd)?;
@@ -2033,7 +2102,7 @@ fn sysfs_u64(path: Text) -> Result<Integer, Text> with fs {
     return std::text::parse_int(std::text::trim(txt));
 }
 
-fn device_free_vram(device: Integer) -> Integer with fs {
+fn device_free_vram(device: Integer) -> Integer with sys, fs {
     let base = std::text::concat("/sys/class/drm/card", std::text::concat(std::text::from_int(device), "/device/mem_info_vram_"));
     let total = -1;
     let used = -1;
@@ -2045,10 +2114,34 @@ fn device_free_vram(device: Integer) -> Integer with fs {
         case Ok(v): { used = v; }
         case Error(_e): { used = -1; }
     }
-    if total <= 0 || used < 0 {
-        return -1;
+    if total > 0 && used >= 0 {
+        return total - used;
     }
-    return total - used;
+    // NVIDIA's DRM node exposes no mem_info_vram_* files; fall back to the
+    // NVML query so the VRAM guard also bounds device 0.
+    let cmd = std::text::concat("/usr/bin/nvidia-smi -i ", std::text::concat(std::text::from_int(device), " --query-gpu=memory.total,memory.free --format=csv,noheader,nounits"));
+    match std::process::run(cmd) {
+        case Ok(out): {
+            let parts = std::text::split(out, ",");
+            if std::list::len(parts) >= 2 {
+                match std::text::parse_int(std::text::trim(parts[0])) {
+                    case Ok(tot_mib): {
+                        match std::text::parse_int(std::text::trim(parts[1])) {
+                            case Ok(free_mib): {
+                                if tot_mib > 0 && free_mib >= 0 {
+                                    return free_mib * 1048576;
+                                }
+                            }
+                            case Error(_e): { }
+                        }
+                    }
+                    case Error(_e): { }
+                }
+            }
+        }
+        case Error(_e): { }
+    }
+    return -1;
 }
 
 // Per-layer and output-head device byte footprint (summed over the GGUF
@@ -4373,7 +4466,8 @@ struct G4State {
 struct G4Loaded {
     st: G4State,
     g: gguf::GgufInfo,
-    fwd_cmd: Integer
+    fwd_cmd: Integer,
+    warm_cmd: Integer
 }
 
 fn fill_rope_tables_g4(theta_bits: Integer, head_dim: Integer, active_pairs: Integer, positions: Integer, cos_table: Integer, sin_table: Integer) -> Result<Boolean, Text> {
@@ -5259,16 +5353,75 @@ struct G4SplitStep {
     dev1_s: Real
 }
 
-fn g4_run_token_split(st0: G4State, cmd0: Integer, st1: G4State, cmd1: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<G4SplitStep, Text> with sys, fs, time {
+fn record_g4_warm_cmd(st: G4State, reps: Integer) -> Result<Integer, Text> with sys, fs {
+    let cmd = std::gpu::cmd_begin(st.device)?;
+    push::u32_le(st.push32, 0, st.n_embd)?;
+    push::u32_le(st.push32, 4, st.expert_ff)?;
+    push::u32_le(st.push32, 8, st.top_k)?;
+    push::u32_le(st.push32, 12, st.n_experts * 2 * st.expert_ff)?;
+    push::u32_le(st.push32, 16, 1)?;
+    push::u32_le(st.push32, 20, 0)?;
+    push::u32_le(st.push32, 24, 0)?;
+    push::u32_le(st.push32, 28, 0)?;
+    let grid = (st.top_k * st.expert_ff + 3) / 4;
+    let i = 0;
+    while i < reps {
+        std::gpu::cmd_dispatch(cmd, st.sh_moe_up, [
+            st.gate_up_exps[0],
+            st.gate_up_exps[0],
+            st.moe_e_buf,
+            st.route_idx,
+            st.moe_hidden
+        ], [grid, 1, 1], st.push32)?;
+        i = i + 1;
+    }
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(cmd);
+}
+
+fn g4_run_token_split(st0: G4State, cmd0: Integer, st1: G4State, cmd1: Integer, warm_cmd: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<G4SplitStep, Text> with sys, fs, time {
     g4_prepare_token(st0, token_id, pos, true)?;
     g4_prepare_token(st1, token_id, pos, false)?;
     let t0 = std::datetime::monotonic_ns();
-    std::gpu::cmd_submit_wait(cmd0)?;
-    let t1 = std::datetime::monotonic_ns();
-    std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
-    std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    let fence0 = std::gpu::cmd_submit(cmd0)?;
+    let t1 = t0;
+    if warm_cmd == 0 {
+        let _w0 = std::gpu::cmd_wait(fence0)?;
+        t1 = std::datetime::monotonic_ns();
+        std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    } else {
+        let warm_fence = 0;
+        let dev0_done = false;
+        while !dev0_done {
+            let done0 = std::gpu::cmd_poll(fence0)?;
+            if done0 {
+                dev0_done = true;
+                t1 = std::datetime::monotonic_ns();
+            } else {
+                if warm_fence == 0 {
+                    warm_fence = std::gpu::cmd_submit(warm_cmd)?;
+                } else {
+                    let wdone = std::gpu::cmd_poll(warm_fence)?;
+                    if wdone {
+                        let _wr = std::gpu::cmd_wait(warm_fence)?;
+                        warm_fence = 0;
+                    }
+                }
+            }
+        }
+        // The warm command never touches x_buf, so the hidden-state
+        // transfer overlaps the tail of the last warm chunk on device 1.
+        std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+        if warm_fence != 0 {
+            let _wr2 = std::gpu::cmd_wait(warm_fence)?;
+        }
+        let _w0 = std::gpu::cmd_wait(fence0)?;
+    }
     let t2 = std::datetime::monotonic_ns();
-    std::gpu::cmd_submit_wait(cmd1)?;
+    let fence1 = std::gpu::cmd_submit(cmd1)?;
+    let _w1 = std::gpu::cmd_wait(fence1)?;
     let t3 = std::datetime::monotonic_ns();
     let idx = -1;
     if want_index {
@@ -6300,11 +6453,16 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
         down_exps_kind: ld.down_exps_kind
     };
     let fwd_cmd = g4_record_forward(st)?;
+    let warm_cmd = 0;
+    if with_head != 0 && is_moe != 0 {
+        warm_cmd = record_g4_warm_cmd(st, 4)?;
+    }
     print(std::text::concat(label, "replayable_forward_cmds: 1"));
     return Ok(record G4Loaded {
         st: st,
         g: g,
-        fwd_cmd: fwd_cmd
+        fwd_cmd: fwd_cmd,
+        warm_cmd: warm_cmd
     });
 }
 
@@ -6766,7 +6924,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
         }
         let last_pos = prompt_len - 1;
         if is_split != 0 {
-            let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, prompt[last_pos], last_pos, true)?;
+            let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[last_pos], last_pos, true)?;
             first_index = sp.idx;
             pre_dev0_s = pre_dev0_s + sp.dev0_s;
             pre_xfer_s = pre_xfer_s + sp.xfer_s;
@@ -6780,7 +6938,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
             let want = ppos == prompt_len - 1;
             let produced = -1;
             if is_split != 0 {
-                let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, prompt[ppos], ppos, want)?;
+                let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[ppos], ppos, want)?;
                 produced = sp.idx;
                 pre_dev0_s = pre_dev0_s + sp.dev0_s;
                 pre_xfer_s = pre_xfer_s + sp.xfer_s;
@@ -6820,7 +6978,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
             if step < max_tokens {
                 let next_index = -1;
                 if is_split != 0 {
-                    let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, tok, pos, true)?;
+                    let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, tok, pos, true)?;
                     next_index = sp.idx;
                     dec_dev0_s = dec_dev0_s + sp.dev0_s;
                     dec_xfer_s = dec_xfer_s + sp.xfer_s;
@@ -6888,6 +7046,9 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     g4_free_batch(g4b0)?;
     if is_split != 0 {
         g4_free_batch(g4b1)?;
+        if sh1.warm_cmd != 0 {
+            std::gpu::cmd_free(sh1.warm_cmd)?;
+        }
         std::gpu::cmd_free(sh1.fwd_cmd)?;
         g4_free_state(sh1.st)?;
     }
@@ -8631,7 +8792,7 @@ fn run_batch_moe_chunk(st0: State, b0: Batch, st1: State, b1: Batch, tokens: Lis
     });
 }
 
-fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, b1: Batch, cmd1: Integer, head_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, start_tok: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs, time {
+fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, b1: Batch, cmd1: Integer, head_cmd: Integer, warm_cmd: Integer, prompt: List<Integer>, prompt_len: Integer, start_tok: Integer, chunk: Integer, replay_check: Boolean) -> Result<Integer, Text> with sys, fs, time {
     let total = prompt_len - 1;
     let off = start_tok;
     let dev0_s = 0.0;
@@ -8656,7 +8817,7 @@ fn prefill_tokens_batched_moe(st0: State, b0: Batch, cmd0: Integer, st1: State, 
         chunks = chunks + 1;
     }
     let last_pos = prompt_len - 1;
-    let last = run_token_split(st0, cmd0, st1, cmd1, head_cmd, prompt[last_pos], last_pos, true, replay_check)?;
+    let last = run_token_split(st0, cmd0, st1, cmd1, head_cmd, warm_cmd, prompt[last_pos], last_pos, true, replay_check)?;
     let d0_ms = std::math::round(dev0_s * 1000000.0) / 1000.0;
     let xf_ms = std::math::round(xfer_s * 1000000.0) / 1000.0;
     let d1_ms = std::math::round(dev1_s * 1000000.0) / 1000.0;
@@ -8957,7 +9118,8 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
         st: st,
         g: g,
         fwd_cmd: fwd_cmd,
-        head_cmd: 0
+        head_cmd: 0,
+        warm_cmd: 0
     });
 }
 
@@ -9065,12 +9227,17 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
         std::gpu::cmd_submit_wait(head_cmd)?;
         print(std::text::concat(label, "head_cmd_split: 1"));
     }
+    let warm_cmd = 0;
+    if with_head && st.is_moe != 0 {
+        warm_cmd = record_moe_warm_cmd(st, 4)?;
+    }
     print(std::text::concat(label, "replayable_forward_cmds: 1"));
     return Ok(record LoadedModel {
         st: st,
         g: g,
         fwd_cmd: fwd_cmd,
-        head_cmd: head_cmd
+        head_cmd: head_cmd,
+        warm_cmd: warm_cmd
     });
 }
 
@@ -9785,6 +9952,11 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     if split_layer > max0 {
                         split_layer = max0;
                     }
+                    // Device 0 is faster per MoE layer; move tail layers
+                    // onto it while both shards stay inside the VRAM guard.
+                    if max0 > split_layer {
+                        split_layer = max0;
+                    }
                 }
             }
             if split_layer < 1 {
@@ -10203,7 +10375,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let pre_head_s = 0.0;
     if batched_prefill {
         if is_moe != 0 {
-            first_index = prefill_tokens_batched_moe(st, batch, fwd_cmd, s1.st, moe_batch1, s1.fwd_cmd, s1.head_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
+            first_index = prefill_tokens_batched_moe(st, batch, fwd_cmd, s1.st, moe_batch1, s1.fwd_cmd, s1.head_cmd, s1.warm_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
         } else {
             first_index = prefill_tokens_batched(st, batch, fwd_cmd, prompt, prompt_len, prefill_start, prefill_chunk, true)?;
             if has_draft {
@@ -10216,7 +10388,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             let want = ppos == prompt_len - 1;
             let produced = -1;
             if is_moe != 0 {
-                let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, s1.head_cmd, prompt[ppos], ppos, want, ppos == 0)?;
+                let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, s1.head_cmd, s1.warm_cmd, prompt[ppos], ppos, want, ppos == 0)?;
                 produced = step_split.idx;
                 pre_dev0_s = pre_dev0_s + step_split.dev0_s;
                 pre_xfer_s = pre_xfer_s + step_split.xfer_s;
@@ -10436,7 +10608,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 if step < max_tokens {
                     let next_index = -1;
                     if is_moe != 0 {
-                        let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, s1.head_cmd, tok, pos, true, false)?;
+                        let step_split = run_token_split(st, fwd_cmd, s1.st, s1.fwd_cmd, s1.head_cmd, s1.warm_cmd, tok, pos, true, false)?;
                         next_index = step_split.idx;
                         dec_dev0_s = dec_dev0_s + step_split.dev0_s;
                         dec_xfer_s = dec_xfer_s + step_split.xfer_s;
@@ -10891,6 +11063,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     if is_moe != 0 {
         if s1.head_cmd != 0 {
             std::gpu::cmd_free(s1.head_cmd)?;
+        }
+        if s1.warm_cmd != 0 {
+            std::gpu::cmd_free(s1.warm_cmd)?;
         }
         std::gpu::cmd_free(s1.fwd_cmd)?;
         free_state(s1.st)?;

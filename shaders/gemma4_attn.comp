@@ -1,7 +1,10 @@
 // Gemma4 attention core: per-query-head causal attention with sliding-window
 // or full-context KV and GQA/MQA KV head sharing.
 //
-// Specialization constant id 0: KV_F16 (0 = f32 words, 1 = packed f16 pairs).
+// Specialization constants:
+//   id 0 KV_F16 : 0 = f32 words, 1 = packed f16 pairs.
+//   id 1 KV_Q8  : 0 = f32/f16 layout, 1 = Q8_0 9-word blocks
+//                 (word 0 = f16 scale, words 1..8 = 32 signed int8).
 //
 // Bindings:
 //   0 q       (f32[q_dim])
@@ -20,6 +23,7 @@
 
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint KV_F16 = 0u;
+layout(constant_id = 1) const uint KV_Q8 = 0u;
 
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer Keys { uint keys[]; };
@@ -40,6 +44,7 @@ layout(push_constant) uniform Push {
 } p;
 
 shared float red[128];
+shared float q_sh[512];
 
 void main() {
     uint h = gl_WorkGroupID.x;
@@ -61,11 +66,40 @@ void main() {
     uint scores_base = h * p.capacity;
     uint qbase = h * hd;
 
+    if (KV_Q8 != 0u) {
+        for (uint i = lid; i < hd; i += 128u) {
+            q_sh[i] = q[qbase + i];
+        }
+        barrier();
+    }
+
     // Phase 1: scaled dot products. Gemma4 uses attention scaling = 1.0.
     for (uint t = lid; t < count; t += 128u) {
         uint page = (start + t) % p.stride;
         float dotv = 0.0;
-        if (KV_F16 != 0u) {
+        if (KV_Q8 != 0u) {
+            uint blocks_page = p.kv_dim >> 5u;
+            uint blocks_head = hd >> 5u;
+            uint kbase = p.base + page * blocks_page * 9u + kv * blocks_head * 9u;
+            for (uint b = 0u; b < blocks_head; ++b) {
+                uint blk = kbase + b * 9u;
+                float ks = unpackHalf2x16(keys[blk]).x;
+                uint qb = b * 32u;
+                float acc = 0.0;
+                for (uint w = 0u; w < 8u; ++w) {
+                    int sv = int(keys[blk + 1u + w]);
+                    float v0 = float(bitfieldExtract(sv, 0, 8));
+                    float v1 = float(bitfieldExtract(sv, 8, 8));
+                    float v2 = float(bitfieldExtract(sv, 16, 8));
+                    float v3 = float(bitfieldExtract(sv, 24, 8));
+                    acc += q_sh[qb + 4u * w] * v0
+                         + q_sh[qb + 4u * w + 1u] * v1
+                         + q_sh[qb + 4u * w + 2u] * v2
+                         + q_sh[qb + 4u * w + 3u] * v3;
+                }
+                dotv += acc * ks;
+            }
+        } else if (KV_F16 != 0u) {
             uint kbase = p.base + page * (p.kv_dim >> 1u) + kv * half_dim;
             for (uint i = 0u; i < half_dim; ++i) {
                 vec2 kk = unpackHalf2x16(keys[kbase + i]);
@@ -115,6 +149,39 @@ void main() {
     barrier();
 
     // Phase 3: weighted V sum; each thread owns NeoX pairs (pid, pid+half).
+    if (KV_Q8 != 0u) {
+        uint blocks_page = p.kv_dim >> 5u;
+        uint blocks_head = hd >> 5u;
+        for (uint pid = lid; pid < half_dim; pid += 128u) {
+            uint d0 = pid;
+            uint d1 = pid + half_dim;
+            uint blk0 = (kv * blocks_head + (d0 >> 5u)) * 9u;
+            uint blk1 = (kv * blocks_head + (d1 >> 5u)) * 9u;
+            uint r0 = d0 & 31u;
+            uint r1 = d1 & 31u;
+            uint w0 = r0 >> 2u;
+            uint w1 = r1 >> 2u;
+            int s0 = int((r0 & 3u) * 8u);
+            int s1 = int((r1 & 3u) * 8u);
+            float acc_a = 0.0;
+            float acc_b = 0.0;
+            for (uint t = 0u; t < count; ++t) {
+                float wt = scores[scores_base + t];
+                uint page = (start + t) % p.stride;
+                uint row = p.base + page * blocks_page * 9u;
+                float ka = unpackHalf2x16(values[row + blk0]).x;
+                uint qa = values[row + blk0 + 1u + w0];
+                float va = float(bitfieldExtract(int(qa), s0, 8)) * ka;
+                acc_a += wt * va;
+                float kb = unpackHalf2x16(values[row + blk1]).x;
+                uint qb = values[row + blk1 + 1u + w1];
+                float vb = float(bitfieldExtract(int(qb), s1, 8)) * kb;
+                acc_b += wt * vb;
+            }
+            outv[qbase + pid] = acc_a * inv_l;
+            outv[qbase + pid + half_dim] = acc_b * inv_l;
+        }
+    } else {
     for (uint pid = lid; pid < half_dim; pid += 128u) {
         float acc_a = 0.0;
         float acc_b = 0.0;
@@ -134,5 +201,6 @@ void main() {
         }
         outv[qbase + pid] = acc_a * inv_l;
         outv[qbase + pid + half_dim] = acc_b * inv_l;
+    }
     }
 }

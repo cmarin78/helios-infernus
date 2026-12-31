@@ -25,6 +25,17 @@ struct GgufInfo {
     arch_moe: Integer,
     arch_qwen35: Integer,
     arch_gemma4: Integer,
+    arch_llama: Integer,
+    context_length: Integer,
+    rope_scaling_type: Text,
+    rope_scaling_factor_bits: Integer,
+    rope_scaling_orig_ctx: Integer,
+    rope_freq_factors_bits: List<Integer>,
+    tok_model: Text,
+    tok_pre: Text,
+    add_bos_token: Integer,
+    add_eos_token: Integer,
+    add_space_prefix: Integer,
     full_attn_interval: Integer,
     rope_dim_count: Integer,
     ssm_conv_kernel: Integer,
@@ -146,7 +157,7 @@ fn skip_value(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> Resu
 
 // Extract a metadata integer from u8/u16/u32/u64 (little-endian).
 fn meta_int(mm: Integer, pos: Integer, vtype: Integer) -> Result<Integer, Text> {
-    if vtype == 0 {
+    if vtype == 0 || vtype == 1 || vtype == 7 {
         return Ok(std::bytes::get(mm, pos)?);
     }
     if vtype == 2 {
@@ -163,6 +174,17 @@ fn meta_int(mm: Integer, pos: Integer, vtype: Integer) -> Result<Integer, Text> 
         return Ok(v);
     }
     return Error("gguf: metadata key has an unexpected integer type");
+}
+
+fn meta_string(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> Result<Text, Text> {
+    if vtype != 8 {
+        return Error("gguf: metadata key is not a string");
+    }
+    let slen = read_u64_le(mm, pos)?;
+    if slen < 0 || pos + 8 + slen > limit {
+        return Error("gguf: string value extends past the end of the file");
+    }
+    return Ok(std::bytes::to_text(mm, pos + 8, slen)?);
 }
 
 fn parse_int_array(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> Result<List<Integer>, Text> {
@@ -270,6 +292,15 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
     let swa_pattern: List<Integer> = [];
     let arch = "";
     let token_offsets: List<Integer> = [];
+    let context_length = 0;
+    let rope_scaling_type = "";
+    let rope_scaling_factor_bits = -1;
+    let rope_scaling_orig_ctx = 0;
+    let tok_model = "";
+    let tok_pre = "";
+    let add_bos_token = -1;
+    let add_eos_token = -1;
+    let add_space_prefix = -1;
 
     let pos = 24;
     let k = 0;
@@ -301,20 +332,53 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
             }
             alignment = value;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.block_count" || key == "qwen3moe.block_count" || key == "qwen35.block_count" || key == "gemma4.block_count" {
+        } else if key == "qwen2.block_count" || key == "qwen3moe.block_count" || key == "qwen35.block_count" || key == "gemma4.block_count" || key == "llama.block_count" {
             n_layer = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.embedding_length" || key == "qwen3moe.embedding_length" || key == "qwen35.embedding_length" || key == "gemma4.embedding_length" {
+        } else if key == "qwen2.embedding_length" || key == "qwen3moe.embedding_length" || key == "qwen35.embedding_length" || key == "gemma4.embedding_length" || key == "llama.embedding_length" {
             n_embd = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.feed_forward_length" || key == "qwen3moe.feed_forward_length" || key == "qwen35.feed_forward_length" || key == "gemma4.feed_forward_length" {
+        } else if key == "qwen2.feed_forward_length" || key == "qwen3moe.feed_forward_length" || key == "qwen35.feed_forward_length" || key == "gemma4.feed_forward_length" || key == "llama.feed_forward_length" {
             n_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count" || key == "qwen3moe.attention.head_count" || key == "qwen35.attention.head_count" || key == "gemma4.attention.head_count" {
+        } else if key == "qwen2.attention.head_count" || key == "qwen3moe.attention.head_count" || key == "qwen35.attention.head_count" || key == "gemma4.attention.head_count" || key == "llama.attention.head_count" {
             n_head = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count_kv" || key == "qwen3moe.attention.head_count_kv" || key == "qwen35.attention.head_count_kv" {
+        } else if key == "qwen2.attention.head_count_kv" || key == "qwen3moe.attention.head_count_kv" || key == "qwen35.attention.head_count_kv" || key == "llama.attention.head_count_kv" {
             n_head_kv = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "llama.context_length" {
+            context_length = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "llama.rope.scaling.type" {
+            rope_scaling_type = meta_string(mm, pos, vtype, file_len)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "llama.rope.scaling.factor" {
+            if vtype != 6 {
+                return Error("gguf: llama.rope.scaling.factor is not f32");
+            }
+            rope_scaling_factor_bits = std::bytes::read_u32_le(mm, pos)?;
+            pos = pos + 4;
+        } else if key == "llama.rope.scaling.original_context_length" {
+            rope_scaling_orig_ctx = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "llama.attention.sliding_window" {
+            swa_window = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "tokenizer.ggml.model" {
+            tok_model = meta_string(mm, pos, vtype, file_len)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "tokenizer.ggml.pre" {
+            tok_pre = meta_string(mm, pos, vtype, file_len)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "tokenizer.ggml.add_bos_token" {
+            add_bos_token = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "tokenizer.ggml.add_eos_token" {
+            add_eos_token = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "tokenizer.ggml.add_space_prefix" {
+            add_space_prefix = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "gemma4.attention.head_count_kv" {
             n_head_kv_layers = parse_int_array(mm, pos, vtype, file_len)?;
@@ -370,13 +434,13 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         } else if key == "gemma4.expert_feed_forward_length" {
             expert_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen3moe.attention.key_length" || key == "qwen35.attention.key_length" {
+        } else if key == "qwen3moe.attention.key_length" || key == "qwen35.attention.key_length" || key == "llama.attention.key_length" {
             key_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen3moe.attention.value_length" || key == "qwen35.attention.value_length" {
+        } else if key == "qwen3moe.attention.value_length" || key == "qwen35.attention.value_length" || key == "llama.attention.value_length" {
             value_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen35.rope.dimension_count" {
+        } else if key == "qwen35.rope.dimension_count" || key == "llama.rope.dimension_count" {
             rope_dim_count = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "qwen35.full_attention_interval" {
@@ -412,13 +476,13 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         } else if key == "qwen3moe.expert_feed_forward_length" {
             expert_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.layer_norm_rms_epsilon" || key == "qwen3moe.attention.layer_norm_rms_epsilon" || key == "qwen35.attention.layer_norm_rms_epsilon" || key == "gemma4.attention.layer_norm_rms_epsilon" {
+        } else if key == "qwen2.attention.layer_norm_rms_epsilon" || key == "qwen3moe.attention.layer_norm_rms_epsilon" || key == "qwen35.attention.layer_norm_rms_epsilon" || key == "gemma4.attention.layer_norm_rms_epsilon" || key == "llama.attention.layer_norm_rms_epsilon" {
             if vtype != 6 {
                 return Error("gguf: rms epsilon is not f32");
             }
             eps_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
-        } else if key == "qwen2.rope.freq_base" || key == "qwen3moe.rope.freq_base" || key == "qwen35.rope.freq_base" || key == "gemma4.rope.freq_base" {
+        } else if key == "qwen2.rope.freq_base" || key == "qwen3moe.rope.freq_base" || key == "qwen35.rope.freq_base" || key == "gemma4.rope.freq_base" || key == "llama.rope.freq_base" {
             if vtype != 6 {
                 return Error("gguf: rope.freq_base is not f32");
             }
@@ -459,6 +523,7 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
     let arch_moe = 0;
     let arch_qwen35 = 0;
     let arch_gemma4 = 0;
+    let arch_llama = 0;
     if arch == "qwen2" {
         arch_moe = 0;
     } else if arch == "qwen3moe" {
@@ -469,8 +534,11 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
     } else if arch == "gemma4" {
         arch_moe = 0;
         arch_gemma4 = 1;
+    } else if arch == "llama" {
+        arch_moe = 0;
+        arch_llama = 1;
     } else {
-        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35 or gemma4)");
+        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35, gemma4 or llama)");
     }
     if n_layer <= 0 || n_embd <= 0 || n_ff <= 0 || n_head <= 0 {
         return Error("gguf: missing model metadata");
@@ -597,6 +665,38 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
             }
             if n_embd % 256 != 0 || n_ff % 256 != 0 {
                 return Error("gguf: qwen35 kernels require n_embd and n_ff multiples of 256");
+            }
+        } else if arch_llama != 0 {
+            if key_length > 0 || value_length > 0 {
+                if key_length <= 0 || value_length != key_length {
+                    return Error("gguf: llama key/value_length must be equal and positive");
+                }
+                head_dim = key_length;
+            } else {
+                if n_embd % n_head != 0 {
+                    return Error("gguf: llama embedding_length is not divisible by head_count");
+                }
+                head_dim = n_embd / n_head;
+            }
+            if head_dim != 64 && head_dim != 128 {
+                return Error("gguf: llama head_dim must be 64 or 128");
+            }
+            if rope_dim_count == 0 {
+                rope_dim_count = head_dim;
+            }
+            if rope_dim_count != head_dim {
+                return Error("gguf: llama partial rope.dimension_count is not supported");
+            }
+            if rope_scaling_type != "" && rope_scaling_type != "none" && rope_scaling_type != "linear" && rope_scaling_type != "llama3" {
+                return Error(std::text::concat("gguf: unsupported llama rope scaling type: ", rope_scaling_type));
+            }
+            if rope_scaling_type == "llama3" {
+                if rope_scaling_factor_bits < 0 {
+                    return Error("gguf: llama3 rope scaling requires rope.scaling.factor");
+                }
+                if rope_scaling_orig_ctx <= 0 {
+                    return Error("gguf: llama3 rope scaling requires rope.scaling.original_context_length");
+                }
             }
         } else if arch_moe == 0 {
             if n_embd % n_head != 0 {
@@ -749,6 +849,29 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         check = check + 1;
     }
 
+    let rope_freq_factors_bits: List<Integer> = [];
+    if arch_llama != 0 {
+        let irf = 0;
+        let n_names = std::list::len(names);
+        while irf < n_names {
+            if names[irf] == "rope_freqs.weight" {
+                if types[irf] != 0 {
+                    return Error("gguf: rope_freqs.weight must be F32");
+                }
+                if cols[irf] != head_dim / 2 || rows[irf] != 1 {
+                    return Error("gguf: rope_freqs.weight shape must be [head_dim/2]");
+                }
+                let rf_base = data_offset + rel_offsets[irf];
+                let rfi = 0;
+                while rfi < cols[irf] {
+                    std::list::push(rope_freq_factors_bits, std::bytes::read_u32_le(mm, rf_base + rfi * 4)?);
+                    rfi = rfi + 1;
+                }
+            }
+            irf = irf + 1;
+        }
+    }
+
     return Ok(record GgufInfo {
         magic: magic,
         version: version,
@@ -767,6 +890,17 @@ fn parse(mm: Integer) -> Result<GgufInfo, Text> {
         arch_moe: arch_moe,
         arch_qwen35: arch_qwen35,
         arch_gemma4: arch_gemma4,
+        arch_llama: arch_llama,
+        context_length: context_length,
+        rope_scaling_type: rope_scaling_type,
+        rope_scaling_factor_bits: rope_scaling_factor_bits,
+        rope_scaling_orig_ctx: rope_scaling_orig_ctx,
+        rope_freq_factors_bits: rope_freq_factors_bits,
+        tok_model: tok_model,
+        tok_pre: tok_pre,
+        add_bos_token: add_bos_token,
+        add_eos_token: add_eos_token,
+        add_space_prefix: add_space_prefix,
         full_attn_interval: full_attn_interval,
         rope_dim_count: rope_dim_count,
         ssm_conv_kernel: ssm_conv_kernel,
@@ -914,4 +1048,37 @@ fn decode_token(text: Text) -> Text {
 fn token_text_decoded(mm: Integer, offsets: List<Integer>, id: Integer) -> Result<Text, Text> {
     let raw = token_text(mm, offsets, id)?;
     return Ok(decode_token(raw));
+}
+
+// Find exact vocabulary tokens by name in one pass over the token table.
+// Returns the token id per requested name, or -1 when absent.
+fn find_token_ids(mm: Integer, offsets: List<Integer>, names: List<Text>) -> List<Integer> {
+    let out: List<Integer> = [];
+    let wants = std::map::new();
+    let ni = 0;
+    while ni < std::list::len(names) {
+        std::list::push(out, -1);
+        wants = std::map::insert(wants, names[ni], std::math::to_real(ni));
+        ni = ni + 1;
+    }
+    let n = std::list::len(offsets);
+    let t = 0;
+    while t < n {
+        match token_text(mm, offsets, t) {
+            case Ok(txt): {
+                match std::map::get(wants, txt) {
+                    case Ok(v): {
+                        let idx = std::math::to_int(v);
+                        if out[idx] < 0 {
+                            std::list::set(out, idx, t);
+                        }
+                    }
+                    case Error(_): { }
+                }
+            }
+            case Error(_): { }
+        }
+        t = t + 1;
+    }
+    return out;
 }

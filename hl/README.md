@@ -1,3 +1,244 @@
+# Pure Helios (`.hl`) Phase 31A — Fast Tiered MoE Expert Cache (Zero-Repack Host Cache + Dual-GPU Heterogeneous LRU)
+
+`hl/runner.hl` adds a bounded flat host repack cache for the `qwen3moe` VRAM
+LRU cache, removes the host-repack cost on evict+reload hits, and enables
+`--expert-cache-slots` together with `--split-device` (per-shard LRU on each
+GPU). No shader or `.spv` was changed and no GPU allocation is done at run
+time.
+
+## CLI and fail-closed rules
+
+- `--expert-cache-slots <N>` (default `0`): unchanged Phase 30 behavior for
+  `0`; `top_k <= N <= n_experts` (`8..=128` on `Qwen3-30B-A3B`).
+- `--expert-cache-slots <N> --split-device <D>` is now **allowed** for
+  `qwen3moe`: each GPU owns its shard's per-layer LRU cache. `--split-layer`
+  is optional; auto-balance accounts for the per-layer cache slot footprint.
+- `--expert-cache-host-mib <M>` (default `0` = auto): hard cap on the flat
+  host repack cache in MiB. Auto budget is
+  `min(MemAvailable/4, Helios std::bytes live-buffer ceiling)`:
+  `2048 MiB - 64 MiB` single GPU, and
+  `2048 MiB - output_head_bytes - 64 MiB` when split (so shard 0's cache can
+  coexist with shard 1's output-head upload scratch). `M` above that limit
+  fails closed with the computed maximum. If a dual-GPU shard's proportional
+  share is smaller than one expert blob, host caching is disabled for that
+  shard (0 slots) instead of aborting the load.
+- `--expert-cache-slots` still fails closed with `--draft` and `--lookup`.
+- `--split-layer` without `--split-device` fails closed in cache mode.
+
+| Fail-closed input | Result (exit 1) |
+|---|---|
+| `--expert-cache-slots -1` | `--expert-cache-slots must be >= 0` |
+| `--expert-cache-slots 4` | `--expert-cache-slots must be >= model top_k (8)` |
+| `--expert-cache-slots 999` | `--expert-cache-slots must be <= model n_experts (128)` |
+| `--expert-cache-host-mib -1` | `--expert-cache-host-mib must be >= 0` |
+| `--expert-cache-host-mib 64` (no slots) | `--expert-cache-host-mib requires --expert-cache-slots > 0` |
+| `--expert-cache-slots 64 --expert-cache-host-mib 5000` | `--expert-cache-host-mib exceeds the Helios std::bytes live-buffer limit (max 1984 MiB for this model)` |
+| `--expert-cache-slots 64 --draft <path>` | `--expert-cache-slots cannot be combined with --draft` |
+| `--expert-cache-slots 64 --lookup` | `--expert-cache-slots cannot be combined with --lookup` |
+| `--expert-cache-slots 64 --device 0 --split-device 0` | `--split-device must differ from --device` |
+| `--expert-cache-slots 64 --split-layer 10` (no split-device) | `--split-layer requires --split-device with --expert-cache-slots` |
+| non-`qwen3moe` GGUF + `--expert-cache-slots 64` | `--expert-cache-slots is only supported for qwen3moe models` |
+
+## Architecture (what changed in `hl/runner.hl`)
+
+- **Flat host repack cache (bounded, segmented):** each host slot stores the
+  complete repacked expert blob in shader layout:
+  `[gate qs+meta][up qs+meta][down qs+meta (Q4_K) or 212 B/block (Q6_K)]`.
+  Slots are a single logical fixed-stride array; because Helios
+  `std::bytes` caps both one handle and the process-wide live bytes at
+  2 GiB, the arena is segmented into entry-aligned `<=1 GiB` slabs
+  (`expert_cache_host_mib` reports the usable budget: `1983.4 MiB / 677`
+  slots single GPU, `1734.38 MiB / 592` slots total in dual split on
+  `Qwen3-30B`). Slabs are pre-touched (`fill=1`) at load.
+  `--expert-cache-host-mib` is validated against the same ceiling.
+- **Lazy eviction-reload population (no fill-only overhead):** cold first
+  misses take the scratch repack path (a blob-sized scratch buffer is filled
+  with gate/up/down before upload). When the VRAM LRU
+  evicts an expert, that `(layer, expert)` is marked; its next reload is
+  repacked straight into its host slot and uploaded from there, and every
+  later evict+reload **uploads directly from the host cache with 0 ms host
+  repack** (`expert_cache_repack_hits`). Fill-only workloads with no
+  eviction reload (e.g. slots 64) never write the host cache and pay no
+  copy/upload penalty. Host LRU eviction is tracked by
+  `expert_cache_host_evictions`; the cache is cleared/evicted by monotonic
+  tick and freed in `free_state`.
+- **Honest host-cache ceiling:** `std::bytes::new` rejected a 18.9 GB
+  allocation with `the live buffers of N bytes exceed the 2147483648 byte
+  limit`; `--expert-cache-host-mib` above the ceiling is rejected with the
+  exact max. On `Qwen3-30B` the 2587-expert working set needs ~7.4 GiB for
+  full blobs, so the 2 GiB feasibility ceiling gives a modest hit rate
+  (e.g. 550/12066 misses at 16 slots P1, 1573/10822 P2, 566/6171 coding)
+  and `repack_ms` drops most on the eviction-heavy 16-slot configs.
+- **Upload call minimization:** the existing shader layout keeps the Q4_K
+  `qs` plane and `meta` plane at a global `meta_base = total_rows * blocks *
+  8` uvec4 offset (`moe_ffn_q4k.comp`), while gate/up/down are separate
+  shader bindings; without shader edits each miss must issue 5 calls
+  (`Q6_K` down: gate qs+meta, up qs+meta, down) or 6 (`Q4_K` down: +down
+  meta), measured **5.42–5.48 calls/miss**. Completing all repacks before the
+  first upload (calls issued back-to-back, not merged into one buffer)
+  reduced `upload_ms/miss` in the clean paired runs (e.g. coding
+  2.684 → 2.486 ms/miss, P1 s48 3.018 → 2.675 ms/miss), but
+  `std::gpu::buffer_write_bytes` still pays a per-call submit/fence
+  (~0.46–0.75 ms/call measured; 2.7 MB payload transfer is ~0.17–0.25 ms
+  on PCIe4 x8). Measured floor at these call counts is **~2.5–4.1 ms/miss**
+  for synchronous writes.
+- **Minimal Helios Core API requested to break the per-call floor:**
+  ```text
+  std::gpu::buffer_write_batch(ops: List<Integer>) -> Result<Integer, Text>
+    // ops = flat [gpu_handle, gpu_offset, bytes_handle, src_offset, len] * N; one queue submit + one fence, returns fence handle
+  std::gpu::cmd_poll(fence) / std::gpu::cmd_wait(fence)   // await the single batched fence
+  std::gpu::dma_enqueue(handle, gpu_offset, bytes_handle, src_offset, len) + dma_fence()
+    // async DMA queue so the next layer's slot upload overlaps the current MoE dispatch (~0.11 ms/miss budget)
+  ```
+  With one submit/fence for the 5–6 slices the expected upload cost is
+  ~0.2–0.3 ms/miss; with async overlap the ~0.11 ms/miss floor named in the
+  Phase 31A objective becomes reachable.
+- **Dual-GPU heterogeneous LRU:** `load_entry`/`load_shard` now load shard 0
+  (`0..split_layer`, no head) and shard 1 (`split_layer..n_layer`, with head)
+  each with its own per-shard `State`, per-layer slot maps, host cache share
+  (split proportional to layer count), stage commands and KV cache.
+  `run_token_cached_split` submits the Phase 27 warm command on the split GPU
+  before running shard 0's cached stages (warm `total_rows` set to
+  `slots * expert_ff` so it indexes the slot buffer), transfers the hidden
+  state, waits the warm fence, then runs shard 1's cached stages including
+  the head. Auto split balance in cache mode uses the slot footprint
+  (`slots * per_expert_bytes + non_expert + KV`) instead of full resident
+  layer bytes (`64 slots → 47/1`, `96 slots → 46/2` on 30B). Cleanup frees
+  both shards, warm/stage commands, host slabs and scratch buffers.
+- **Telemetry (always emitted with `--expert-cache-slots > 0`):** all Phase
+  30 fields plus
+  `expert_cache_repack_hits`, `expert_cache_upload_calls`,
+  `expert_cache_ms_per_miss`, `expert_cache_repack_ms_per_miss`,
+  `expert_cache_upload_ms_per_miss`,
+  `expert_cache_upload_calls_per_miss`, `expert_cache_host_mib`,
+  `expert_cache_host_slots`, `expert_cache_host_evictions`; in dual-GPU
+  cache mode all aggregate fields sum both shards and it additionally emits
+  per-device `expert_cache_dev0_hits/misses/hit_rate/vram_mib/saved_mib`
+  and `expert_cache_dev1_*`, plus `expert_cache_mode: dual_gpu` and split
+  geometry.
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Host repack cache with `--expert-cache-host-mib`, slab arena, lazy eviction-reload memoization, direct-from-cache upload, dual-GPU cached shards (`--split-device` + `--expert-cache-slots`, warm overlap), cache-aware auto split, new per-miss/per-device telemetry, fail-closed validation, teardown. |
+| `hl/README.md` | This Phase 31A section. |
+| `shaders/*` | **Untouched** (byte-identical to Phase 30). |
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+for S in 16 48 64; do
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P1 --max-tokens 64 \
+    --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P2 --max-tokens 64 \
+    --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+done
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt-file /tmp/p30_coding_prompt.txt \
+  --max-tokens 64 --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots 64
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P1 --max-tokens 64 \
+  --kv-dtype f16 --no-print-prompt --device 0 --split-device 1 --expert-cache-slots 64
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P1 --max-tokens 64 \
+  --kv-dtype f16 --no-print-prompt --device 0 --split-device 1 --expert-cache-slots 96
+```
+
+## Measured — single RTX 4060 Ti, Antes (Phase 30 binary) vs Después (Phase 31A)
+
+`Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf`, greedy, `f16` KV, 64 generated
+tokens, 269-token coding prompt via `--prompt-file` (`/tmp/p30_coding_prompt.txt`).
+The host was shared with unrelated compilation/VM load; Table rows are
+**paired back-to-back runs of the Phase 30 binary and the Phase 31A binary**
+under identical pinning (`taskset -c 0-15 nice -n -10`), so absolute tok/s
+is lower than the dedicated-host Phase 30 run above; paired deltas and
+call counts are the comparable signal. `upload_calls/miss` was not emitted
+by Phase 30 telemetry (fixed 5 or 6 calls/miss, ~5.5 average).
+
+| slots | prompt | phase | ms/miss | repack_ms | upload_ms | calls/miss | decode tok/s | peak GPU MiB | peak RSS MiB |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 16 | P1 | Phase 30 | 5.768 | 22551.6 | 47020.3 | ~5.47 | 0.79 | 3097 | 8103 |
+| 16 | P1 | 31A | 5.495 | 16507.3 | 49491.9 | 5.451 | 0.83 | 3097 | 9993 |
+| 16 | P2 | Phase 30 | 6.645 | 27826.1 | 44064.0 | ~5.47 | 0.88 | 3097 | 8705 |
+| 16 | P2 | 31A | 5.635 | 18362.1 | 42406.4 | 5.434 | 0.95 | 3097 | 10776 |
+| 48 | P1 | Phase 30 | 4.692 | 4485.6 | 8096.5 | ~5.47 | 5.81 | 7291 | 8176 |
+| 48 | P1 | 31A | 4.148 | 3946.5 | 7177.9 | 5.473 | 6.80 | 7291 | 10164 |
+| 48 | P2 | Phase 30 | 4.556 | 5739.2 | 9143.3 | ~5.47 | 5.31 | 7291 | 8788 |
+| 48 | P2 | 31A | 4.516 | 5541.3 | 9209.2 | 5.450 | 5.55 | 7291 | 11043 |
+| 64 | P1 | Phase 30 | 5.821 | 6403.3 | 8648.7 | ~5.47 | 5.52 | 9388 | 8099 |
+| 64 | P1 | 31A | 6.200 | 7672.5 | 8360.2 | 5.482 | 5.02 | 9388 | 8111 |
+| 64 | P2 | Phase 30 | 5.684 | 7656.4 | 9305.6 | ~5.47 | 6.27 | 9388 | 9037 |
+| 64 | P2 | 31A | 4.363 | 4542.5 | 8473.8 | 5.464 | 6.42 | 9388 | 11029 |
+| 64 | coding-269 | Phase 30 | 6.086 | 20980.8 | 16561.2 | ~5.47 | 8.31 | 9413 | 12763 |
+| 64 | coding-269 | 31A | 4.252 | 10864.6 | 15342.6 | 5.419 | 10.13 | 9413 | 14169 |
+
+- Host cache telemetry: 31A reports `expert_cache_host_mib=1983.4`,
+  `expert_cache_host_slots=677`, `expert_cache_host_evictions=8252` (P1
+  s16) / `5658` (P2 s16) / `0` (s48/s64 fill-only) / `542` (coding s64);
+  `expert_cache_repack_hits=550` (P1 s16), `1573` (P2 s16), `1` (P1 s48),
+  `35` (P2 s48), `0` (P1 s64), `11` (P2 s64), `566` (coding s64).
+  On fill-only runs (no host-cache writes) `ms/miss` is within the shared-host
+  noise band of Phase 30; P1 s64 shows 0 hits so both binaries execute the
+  same repack/upload path (the 5.02 vs 5.52 tok/s spread is run-to-run host
+  load, see P2 s64 in the opposite direction).
+- Greedy parity: every single-GPU run (`P1`/`P2` at 16/48/64 and coding at
+  64) produced `generated_ids` byte-identical (64/64 IDs) to the phase 30
+  baseline logs; coding IDs are byte-identical to the Phase 30 s64 coding
+  log (starts `73594, 79, 39412,`, 64/64 IDs). Resident dual-GPU `40/8`
+  P1/P2 parity is 64/64 exact.
+
+## Measured — dual-GPU heterogeneous LRU (`--device 0 --split-device 1`)
+
+`Qwen3-30B-A3B`, P1 greedy 64 tokens, `f16` KV, auto split under cache-aware
+VRAM guard. Both runs produced 64/64 IDs byte-identical to the resident
+`40/8` dual-GPU baseline.
+
+| slots | split dev0/dev1 | decode tok/s | ms/miss | repack_ms/miss | upload_ms/miss | calls/miss | cache VRAM MiB | VRAM saved MiB | dev0 hit rate | dev1 hit rate |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 47 / 1 | 5.77 | 5.284 | 1.446 | 3.836 | 5.482 | 8388 | 8388 | 0.9028 (23421/2523) | 0.8841 (488/64) |
+| 96 | 46 / 2 | 6.70 | 4.207 | 1.399 | 2.806 | 5.482 | 12582 | 4194 | 0.9031 (22932/2460) | 0.8850 (977/127) |
+
+- Per-device VRAM: slots 64 → dev0 `8200.5 MiB` cache / `8200.5` saved,
+  dev1 `187.5` / `187.5`; slots 96 → dev0 `12019.5` / `4006.5`, dev1
+  `562.5` / `187.5`. Host cache split: `1734.38 MiB` total, `592` slots
+  (`expert_cache_host_slots=592`, 0 host evictions on these fill-only runs).
+- Peak GPU during dual cache runs: slots 64 `8942 MiB` (dev0) + `4788 MiB`
+  (AMD sysfs), slots 96 `12750 MiB` + `5207 MiB`; slots 96 leaves ~3.5 GiB
+  free on the 16 GB RTX 4060 Ti. Dual cache overhead vs single-GPU s64 is
+  the warm/keepalive + one hidden-state transfer per token (Phase 27
+  overlap preserved).
+
+## Regression (default `--expert-cache-slots 0`)
+
+| Check | Result |
+|---|---|
+| `Qwen3-30B-A3B` dual-GPU `--device 0 --split-device 1` P1 64 tok `f16` | old binary `82.57 tok/s` vs new `82.22 tok/s`, `40/8`, exact 64 IDs |
+| `Qwen3-30B-A3B` dual-GPU P2 64 tok `f16` | exact 64 IDs; new `80.52 tok/s` vs old `81.49 tok/s` (shared-host noise) |
+| `Qwen2.5-7B-Instruct Q4_K_M` P1 64 tok `f16`, single GPU | old binary `56.74 tok/s` vs new `57.13 tok/s`, exact 64 IDs |
+| Fail-closed checks | all invalid inputs exit 1 with the messages in the table above |
+| Teardown | zero `hl-runner` processes, no Vulkan exit errors, `hl/.helios` removed |
+| Pre-existing note | resident dual-GPU `--prompt-file` 269-token coding prompt fails in `main` too (`cmd_dispatch: workgroup 0 (98304) outside 1..=65535`, batched MoE prefill chunk 64 × top_k 8 × expert_ff 768); coding parity is verified against the Phase 30 single-GPU s64 log |
+
+## Honest limits
+
+- Helios `std::bytes` caps a single handle and total live buffers at 2 GiB;
+  this is why the flat host cache is a segmented logical arena
+  (`<=1 GiB` slabs) and why `--expert-cache-host-mib` is capped near
+  1984 MiB single-GPU (677 slots on Qwen3-30B). That holds ~26% of the
+  observed 2587-expert working set, so host hit rates are modest rather than
+  "all experts cached"; a larger host cache needs a Helios Core raw
+  host-buffer/arena API raised above 2 GiB (or a file-backed writable bytes
+  mapping), not a runner change.
+- Per-miss upload is still dominated by 5–6 synchronous
+  `std::gpu::buffer_write_bytes` submits (~0.46–0.75 ms/call measured);
+  shader layout forbids collapsing the gate/up/down qs+meta windows into one
+  write without touching `moe_ffn_q4k.comp` / `moe_ffn_q6k.comp` (untouched).
+- Host cache is populated lazily on the first VRAM-eviction reload; cold
+  fill-only runs do not pay host writes. `--draft`/`--lookup` remain
+  fail-closed with `--expert-cache-slots`.
+
+---
+
 # Pure Helios (`.hl`) Phase 30 — Tiered MoE Expert Cache (VRAM LRU + mmap/RAM Backing)
 
 `hl/runner.hl` adds an opt-in, lossless per-layer VRAM LRU expert cache for

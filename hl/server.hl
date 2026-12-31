@@ -18,6 +18,8 @@ struct ServerConfig {
     runner_path: Text,
     kv_dtype: Text,
     max_tokens_cap: Integer,
+    max_body_bytes: Integer,
+    max_prompt_bytes: Integer,
     ctx: Integer,
     device: Integer,
     draft_path: Text,
@@ -215,6 +217,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let runner_path = "target/hl-runner";
     let kv_dtype = "f32";
     let max_tokens_cap = 2048;
+    let max_body_bytes = 8388608;
+    let max_prompt_bytes = 4194304;
     let ctx = 8192;
     let device = 0;
     let draft_path = "";
@@ -275,6 +279,20 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
             match std::text::parse_int(std::list::get(argv, i)) {
                 case Ok(v): { ctx = v; }
                 case Error(e): { return Error("bad --ctx: " + e); }
+            }
+        } else if a == "--max-body-bytes" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --max-body-bytes"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { max_body_bytes = v; }
+                case Error(e): { return Error("bad --max-body-bytes: " + e); }
+            }
+        } else if a == "--max-prompt-bytes" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --max-prompt-bytes"); }
+            match std::text::parse_int(std::list::get(argv, i)) {
+                case Ok(v): { max_prompt_bytes = v; }
+                case Error(e): { return Error("bad --max-prompt-bytes: " + e); }
             }
         } else if a == "--device" {
             i = i + 1;
@@ -356,6 +374,15 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     if max_tokens_cap < 1 || max_tokens_cap > 8192 {
         return Error("--max-tokens cap must be in 1..=8192");
     }
+    if max_body_bytes < 1 || max_body_bytes > 33554432 {
+        return Error("--max-body-bytes must be in 1..=33554432");
+    }
+    if max_prompt_bytes < 1 || max_prompt_bytes > 16777216 {
+        return Error("--max-prompt-bytes must be in 1..=16777216");
+    }
+    if max_prompt_bytes > max_body_bytes {
+        return Error("--max-prompt-bytes must be <= --max-body-bytes");
+    }
     if ctx < 16 || ctx > 65536 {
         return Error("--ctx must be in 16..=65536");
     }
@@ -429,6 +456,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         runner_path: runner_path,
         kv_dtype: kv_dtype,
         max_tokens_cap: max_tokens_cap,
+        max_body_bytes: max_body_bytes,
+        max_prompt_bytes: max_prompt_bytes,
         ctx: ctx,
         device: device,
         draft_path: draft_path,
@@ -835,9 +864,9 @@ fn with_gemma_stop(stops: List<Text>) -> List<Text> {
     return out;
 }
 
-fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<GenRequest, Text> {
-    if std::text::length(body) > 1048576 {
-        return Error("request body too large (max 1048576 bytes)");
+fn build_chat_request(body: Text, cap: Integer, chat_template: Text, max_body_bytes: Integer, max_prompt_bytes: Integer) -> Result<GenRequest, Text> {
+    if std::text::length(body) > max_body_bytes {
+        return Error("request body too large (max " + std::text::from_int(max_body_bytes) + " bytes)");
     }
     if !std::json::is_valid(body) {
         return Error("request body is not valid JSON");
@@ -882,8 +911,8 @@ fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<G
         let tool_system = "<|im_start|>system\nYou are a helpful assistant. You have access to the following tools. When you need to call a tool, respond ONLY with a single <tool_call>{\"name\":\"<tool name>\",\"arguments\":{...}}</tool_call> block using the exact argument names and types of the schema. Do not write any other text.\nAvailable tools (JSON schemas):\n" + tools_json + "<|im_end|>\n";
         prompt = tool_system + prompt;
     }
-    if std::text::length(prompt) > 65536 {
-        return Error("prompt too large (max 65536 bytes)");
+    if std::text::length(prompt) > max_prompt_bytes {
+        return Error("prompt too large (max " + std::text::from_int(max_prompt_bytes) + " bytes)");
     }
     return Ok(record GenRequest {
         prompt: prompt,
@@ -896,9 +925,9 @@ fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<G
     });
 }
 
-fn build_completion_request(body: Text, cap: Integer, chat_template: Text) -> Result<GenRequest, Text> {
-    if std::text::length(body) > 1048576 {
-        return Error("request body too large (max 1048576 bytes)");
+fn build_completion_request(body: Text, cap: Integer, chat_template: Text, max_body_bytes: Integer, max_prompt_bytes: Integer) -> Result<GenRequest, Text> {
+    if std::text::length(body) > max_body_bytes {
+        return Error("request body too large (max " + std::text::from_int(max_body_bytes) + " bytes)");
     }
     if !std::json::is_valid(body) {
         return Error("request body is not valid JSON");
@@ -918,8 +947,8 @@ fn build_completion_request(body: Text, cap: Integer, chat_template: Text) -> Re
         case Ok(p): { prompt = p; }
         case Error(e): { return Error(e); }
     }
-    if std::text::length(prompt) > 65536 {
-        return Error("prompt too large (max 65536 bytes)");
+    if std::text::length(prompt) > max_prompt_bytes {
+        return Error("prompt too large (max " + std::text::from_int(max_prompt_bytes) + " bytes)");
     }
     return Ok(record GenRequest {
         prompt: prompt,
@@ -1826,7 +1855,7 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
         tools_json: "",
         stops: empty_stops
     };
-    match build_chat_request(body, cfg.max_tokens_cap, cfg.chat_template) {
+    match build_chat_request(body, cfg.max_tokens_cap, cfg.chat_template, cfg.max_body_bytes, cfg.max_prompt_bytes) {
         case Ok(r): { req = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -1905,7 +1934,7 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
         tools_json: "",
         stops: empty_stops
     };
-    match build_completion_request(body, cfg.max_tokens_cap, cfg.chat_template) {
+    match build_completion_request(body, cfg.max_tokens_cap, cfg.chat_template, cfg.max_body_bytes, cfg.max_prompt_bytes) {
         case Ok(r): { req = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -2369,6 +2398,8 @@ fn route(cfg: ServerConfig, runner: RunnerSession, server: Text, method: Text, p
             + ",\"kv_dtype\":\"" + json_escape(cfg.kv_dtype)
             + "\",\"ctx\":" + std::text::from_int(cfg.ctx)
             + ",\"max_tokens_cap\":" + std::text::from_int(cfg.max_tokens_cap)
+            + ",\"max_body_bytes\":" + std::text::from_int(cfg.max_body_bytes)
+            + ",\"max_prompt_bytes\":" + std::text::from_int(cfg.max_prompt_bytes)
             + ",\"draft_active\":" + draft_active_text
             + ",\"draft_k\":" + std::text::from_int(cfg.draft_k)
             + ",\"draft_device\":" + std::text::from_int(cfg.draft_device)
@@ -2423,6 +2454,8 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     print("hl-server chat-template: " + cfg.chat_template);
     print("hl-server ctx: " + std::text::from_int(cfg.ctx));
     print("hl-server max-tokens cap: " + std::text::from_int(cfg.max_tokens_cap));
+    print("hl-server max-body-bytes: " + std::text::from_int(cfg.max_body_bytes));
+    print("hl-server max-prompt-bytes: " + std::text::from_int(cfg.max_prompt_bytes));
     print("hl-server device: " + std::text::from_int(cfg.device));
     print("hl-server split-device: " + std::text::from_int(cfg.split_device));
     print("hl-server split-layer: " + std::text::from_int(cfg.split_layer));

@@ -50,6 +50,8 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
 | `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32`, `f16` or `q8_0`. `q8_0` is supported on dense `qwen2` and `llama` models (`Qwen2.5-7B`/`14B`, Llama 3.x, Mistral 7B/Nemo/Small/Devstral llama-arch GGUFs); `qwen35`, `gemma4`, `qwen3moe` and non-32-divisible head/kv dims fail closed in the runner. |
 | `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
+| `--max-body-bytes` | `8388608` (8 MiB) | HTTP request body ceiling in bytes (`1..=33554432`, max 32 MiB). Oversized bodies return `400` JSON. |
+| `--max-prompt-bytes` | `4194304` (4 MiB) | Rendered prompt ceiling in bytes (`1..=16777216`, max 16 MiB). Must be `<= --max-body-bytes`. Oversized prompts return `400` JSON. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
 | `--split-device` | `-1` *(off)* | Second Vulkan device id for `qwen3moe` layer split (`>= 0`, must differ from `--device`). Forwarded as `--split-device` to the resident runner. Rejected when combined with `--draft`. |
@@ -65,8 +67,12 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 
 Unknown flags, missing values, a missing model/runner/draft file, an
 invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`,
-`--draft-device`, `--lookup-k` or `--lookup-n` exit non-zero before the
-listener opens. Split flags fail closed before listening: `--split-device`
+`--draft-device`, `--lookup-k`, `--lookup-n`, `--max-body-bytes` or
+`--max-prompt-bytes` exit non-zero before the listener opens. Both byte
+ceilings are strictly fail-closed: negative values, values above their
+hard ceilings (`33554432` body / `16777216` prompt), and
+`--max-prompt-bytes > --max-body-bytes` are rejected at startup. Split
+flags fail closed before listening: `--split-device`
 must be `>= 0` and differ from `--device`; `--split-layer` must be `>= 1`
 and requires `--split-device`; `--split-device` combined with `--draft` or
 `--lookup` is rejected because the current runner does not support
@@ -209,6 +215,35 @@ M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7
   --ctx 8192
 ```
 
+### Long-context prompt/body ceilings (Synap, 200k–500k tokens)
+
+The default ceilings (`8 MiB` body / `4 MiB` prompt) already admit long
+Synap prompts; raise them explicitly when sending multi-hundred-thousand
+token payloads (for example a ~500k-token UTF-8 prompt is roughly 2–4 MiB
+of prompt bytes plus JSON framing). The resident KV context is still
+bounded by `--ctx` (`16..=65536`), so choose `--ctx` for the model/KV
+budget you can afford and allow prefill time accordingly:
+
+```bash
+# Long-context Synap-compatible launch (32 MiB body / 16 MiB prompt)
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --model "$M" \
+  --runner target/hl-runner \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 16384 \
+  --max-body-bytes 33554432 \
+  --max-prompt-bytes 16777216
+```
+
+The defaults (`8388608` / `4194304`) are used when the flags are omitted.
+Both values are validated fail-closed before the listener opens and are
+reported verbatim by `GET /stats` (`max_body_bytes`,
+`max_prompt_bytes`). Existing <= 64 KiB prompts behave identically; the
+old `1 MiB` / `65536` byte hard rejections are removed.
+
 Speculative decoding (dual-GPU: `7B` on device 0, `0.5B` draft on
 device 1, `k = 6`):
 
@@ -298,7 +333,7 @@ and remove the socket/log files.
 |---|---|---|
 | `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
 | `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
-| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device`, `lookup_active`, `lookup_k`, `lookup_n`, `chat_template` |
+| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `max_body_bytes`, `max_prompt_bytes`, `draft_active`, `draft_k`, `draft_device`, `lookup_active`, `lookup_k`, `lookup_n`, `chat_template` |
 | `GET` | `/props` | `200` llama-server probe: `model_alias` (GGUF basename), `model_path`, `default_generation_settings` (`n_ctx`, `n_predict`), `total_slots: 1`, `engine: "helios-infernus"` |
 | `GET` | `/slots` | `200` single-slot array: `[{"id":0,"is_processing":false,"n_ctx":<ctx>,"state":"idle"}]` |
 | `GET` | `/metrics` | `200 text/plain; version=0.0.4` Prometheus counters: `llamacpp:prompt_tokens_total`, `llamacpp:prompt_tokens_cached_total`, `llamacpp:tokens_predicted_total`, `llamacpp:requests_total` |
@@ -335,8 +370,15 @@ Every error is a controlled JSON response; the server loop stays alive:
 
 ### Request handling
 
-- Body limit: `1 MiB` (oversized bodies are answered with `400`).
-- Prompt limit: `65536` bytes; at most `256` chat messages.
+- Body limit: `--max-body-bytes` (default `8388608` bytes = 8 MiB;
+  configurable up to `33554432` bytes = 32 MiB). Oversized bodies are
+  answered with `400` JSON and the server stays healthy.
+- Prompt limit: `--max-prompt-bytes` (default `4194304` bytes = 4 MiB;
+  configurable up to `16777216` bytes = 16 MiB, enough for 500k+ tokens
+  of UTF-8 text); at most `256` chat messages. Oversized prompts are
+  answered with `400` JSON (`invalid_request_error` / code `invalid_request`).
+- `GET /stats` exposes the active `max_body_bytes` and `max_prompt_bytes`
+  alongside all existing fields.
 - Chat `messages`: array of `{ "role": ..., "content": ... }`.
   `content` may be a string or an array of text parts
   (`[{"type":"text","text":"..."}]`). Messages are rendered with the
@@ -985,6 +1027,19 @@ Live E2E on `target/hl-server` + `target/hl-runner` built with
 | `Qwen3.5-9B` `París` | `La capital de Francia es **París**.`, zero `ÃŃ` (`enable_thinking: false`) |
 | `Qwen2.5-7B` regression | clean `París`; P2 completion `154.42 tok/s`, `spec_gamma: 0.7222` (dual-GPU `k=6`); chat SSE ends in `data: [DONE]` |
 | `GET /` inline JS | `node --check` OK |
+
+## Phase 33B — Configurable long-context prompt/body caps
+
+`hl/server.hl` replaces the old fixed ceilings (`1048576` body /
+`65536` prompt bytes) with startup-validated flags:
+
+- `--max-body-bytes` default `8388608` (8 MiB), ceiling `33554432` (32 MiB).
+- `--max-prompt-bytes` default `4194304` (4 MiB), ceiling `16777216`
+  (16 MiB); must satisfy `max_prompt_bytes <= max_body_bytes`.
+- Fail-closed validation rejects non-integers, negative/zero values,
+  over-ceiling values and prompt > body before listening.
+- `GET /stats` adds `max_body_bytes` and `max_prompt_bytes`; all existing
+  keys are preserved.
 
 ## Real-world eval (`benches/real_world_eval.py`)
 

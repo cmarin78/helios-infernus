@@ -718,18 +718,18 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text
                         system_text = system_text + "\n\n" + content;
                     }
                 } else if msg_role == "assistant" {
-                    prompt = prompt + "<start_of_turn>model\n" + content + "<end_of_turn>\n";
+                    prompt = prompt + "<|turn>model\n" + content + "<turn|>\n";
                 } else {
                     if first_user {
                         if system_text != "" {
-                            prompt = prompt + "<start_of_turn>user\n" + system_text + "\n\n" + content + "<end_of_turn>\n";
+                            prompt = prompt + "<|turn>user\n" + system_text + "\n\n" + content + "<turn|>\n";
                             system_text = "";
                         } else {
-                            prompt = prompt + "<start_of_turn>user\n" + content + "<end_of_turn>\n";
+                            prompt = prompt + "<|turn>user\n" + content + "<turn|>\n";
                         }
                         first_user = false;
                     } else {
-                        prompt = prompt + "<start_of_turn>user\n" + content + "<end_of_turn>\n";
+                        prompt = prompt + "<|turn>user\n" + content + "<turn|>\n";
                     }
                 }
             } else {
@@ -762,9 +762,9 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text
         }
     } else if chat_template == "gemma" {
         if first_user && system_text != "" {
-            prompt = prompt + "<start_of_turn>user\n" + system_text + "<end_of_turn>\n";
+            prompt = prompt + "<|turn>user\n" + system_text + "<turn|>\n";
         }
-        prompt = prompt + "<start_of_turn>model\n";
+        prompt = prompt + "<|turn>model\n<|channel>thought\n<channel|>";
     } else {
         prompt = prompt + "<|im_start|>assistant\n";
     }
@@ -830,6 +830,7 @@ fn with_gemma_stop(stops: List<Text>) -> List<Text> {
         std::list::push(out, stops[si]);
         si = si + 1;
     }
+    std::list::push(out, "<turn|>");
     std::list::push(out, "<end_of_turn>");
     return out;
 }

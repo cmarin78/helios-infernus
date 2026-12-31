@@ -24,6 +24,7 @@
 layout(local_size_x = 128) in;
 layout(constant_id = 0) const uint KV_F16 = 0u;
 layout(constant_id = 1) const uint KV_Q8 = 0u;
+layout(constant_id = 2) const uint BATCH = 0u;
 
 layout(std430, binding = 0) readonly buffer Q { float q[]; };
 layout(std430, binding = 1) readonly buffer Keys { uint keys[]; };
@@ -46,7 +47,360 @@ layout(push_constant) uniform Push {
 shared float red[128];
 shared float q_sh[512];
 
+// Tiled online-softmax prefill buffers (BATCH=1).
+const uint MAX_NQ = 32u;
+const uint MAX_BK = 16u;
+const uint MAX_WORDS = 16u;
+const float NEG_INF = -3.0e38;
+shared uint b_tile_u[4096u];
+shared float b_s_part[2048u];
+shared float b_s_scores[512u];
+shared float b_sm[32u];
+shared float b_sl[32u];
+
+vec2 g4_tile_pair(uint row, uint pair_idx, uint hd, uint half_hd) {
+    if (KV_F16 != 0u) {
+        return unpackHalf2x16(b_tile_u[row * half_hd + pair_idx]);
+    }
+    uint idx = row * hd + 2u * pair_idx;
+    return vec2(uintBitsToFloat(b_tile_u[idx]), uintBitsToFloat(b_tile_u[idx + 1u]));
+}
+
+#define G4_INIT(i) { \
+    uint _pi = tl + (i) * tthreads; \
+    qreg[2u * (i)] = 0.0; \
+    qreg[2u * (i) + 1u] = 0.0; \
+    acc[2u * (i)] = 0.0; \
+    acc[2u * (i) + 1u] = 0.0; \
+    if (qactive && _pi < half_hd) { \
+        uint _d0; \
+        uint _d1; \
+        if (KV_F16 != 0u) { \
+            _d0 = _pi; \
+            _d1 = _pi + half_hd; \
+        } else { \
+            _d0 = 2u * _pi; \
+            _d1 = _d0 + 1u; \
+        } \
+        qreg[2u * (i)] = q[qload_base + _d0]; \
+        qreg[2u * (i) + 1u] = q[qload_base + _d1]; \
+    } \
+}
+#define G4_QK(i) { \
+    uint _pi = min(tl + (i) * tthreads, half_hd - 1u); \
+    vec2 _kp = g4_tile_pair(r, _pi, hd, half_hd); \
+    part += qreg[2u * (i)] * _kp.x + qreg[2u * (i) + 1u] * _kp.y; \
+}
+#define G4_SCALE(i) { \
+    acc[2u * (i)] *= alpha_t; \
+    acc[2u * (i) + 1u] *= alpha_t; \
+}
+#define G4_VACC(i) { \
+    uint _pi = min(tl + (i) * tthreads, half_hd - 1u); \
+    vec2 _vp = g4_tile_pair(r, _pi, hd, half_hd); \
+    acc[2u * (i)] += w * _vp.x; \
+    acc[2u * (i) + 1u] += w * _vp.y; \
+}
+#define G4_OUT(i) { \
+    uint _pi = tl + (i) * tthreads; \
+    if (_pi < half_hd) { \
+        uint _d0; \
+        uint _d1; \
+        if (KV_F16 != 0u) { \
+            _d0 = _pi; \
+            _d1 = _pi + half_hd; \
+        } else { \
+            _d0 = 2u * _pi; \
+            _d1 = _d0 + 1u; \
+        } \
+        outv[obase + _d0] = acc[2u * (i)] * inv_l; \
+        outv[obase + _d1] = acc[2u * (i) + 1u] * inv_l; \
+    } \
+}
+
 void main() {
+    if (BATCH != 0u) {
+        uint kv = gl_WorkGroupID.x;
+        uint qblk = gl_WorkGroupID.y;
+        uint lid = gl_LocalInvocationID.x;
+        uint hd = p.head_dim;
+        uint half_hd = hd >> 1u;
+        uint group = p.n_head / p.n_head_kv;
+        uint q_stride = params[1];
+        uint batch = params[2];
+        uint base_pos = params[0];
+
+        uint nqmax = 4096u / hd;
+        if (nqmax > MAX_NQ) { nqmax = MAX_NQ; }
+        uint bq = nqmax / group;
+        if (bq > 8u) { bq = 8u; }
+        if (bq < 1u) { bq = 1u; }
+        uint qblock_start = qblk * bq;
+        if (qblock_start >= batch) {
+            return;
+        }
+        uint ntok = batch - qblock_start;
+        if (ntok > bq) { ntok = bq; }
+        uint nq = bq * group;
+        uint tthreads = 128u / nq;
+        if (tthreads < 1u) { tthreads = 1u; }
+        bool is_act = lid < nq * tthreads;
+        uint qv = is_act ? lid / tthreads : 0u;
+        uint tl = lid - qv * tthreads;
+        uint tok_local = qv / group;
+        uint gh = qv - tok_local * group;
+        bool qactive = is_act && (tok_local < ntok);
+        uint tok_idx = qblock_start + tok_local;
+        uint head = kv * group + gh;
+        uint qpos = base_pos + tok_idx;
+
+        uint bk = 4096u / hd;
+        if (bk > MAX_BK) { bk = MAX_BK; }
+        if (bk < 1u) { bk = 1u; }
+        uint blocks_page = p.kv_dim >> 5u;
+        uint blocks_head = hd >> 5u;
+
+        float qreg[32u];
+        float acc[32u];
+        uint qload_base = tok_idx * q_stride + head * hd;
+        G4_INIT(0u) G4_INIT(1u) G4_INIT(2u) G4_INIT(3u)
+        G4_INIT(4u) G4_INIT(5u) G4_INIT(6u) G4_INIT(7u)
+        G4_INIT(8u) G4_INIT(9u) G4_INIT(10u) G4_INIT(11u)
+        G4_INIT(12u) G4_INIT(13u) G4_INIT(14u) G4_INIT(15u)
+        if (is_act && tl == 0u) {
+            b_sm[qv] = NEG_INF;
+            b_sl[qv] = 0.0;
+        }
+        barrier();
+
+        uint max_pos = base_pos + qblock_start + ntok - 1u;
+        uint re = max_pos + 1u;
+        uint k0 = 0u;
+        if (p.window != 0u) {
+            uint min_qpos = base_pos + qblock_start;
+            k0 = 0u;
+            if (min_qpos + 1u > p.window) {
+                k0 = min_qpos + 1u - p.window;
+            }
+        }
+        while (k0 < re) {
+            uint len = re - k0;
+            if (len > bk) { len = bk; }
+
+            if (KV_Q8 != 0u) {
+                uint nb = len * blocks_head;
+                uint bi = lid;
+                while (bi < nb) {
+                    uint row = bi / blocks_head;
+                    uint blkh = bi - row * blocks_head;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * blocks_page * 9u
+                        + kv * blocks_head * 9u + blkh * 9u;
+                    float ks = unpackHalf2x16(keys[wb]).x;
+                    uint tb = row * hd + blkh * 32u;
+                    uint w = 0u;
+                    while (w < 8u) {
+                        int sv = int(keys[wb + 1u + w]);
+                        b_tile_u[tb + 4u * w + 0u] = floatBitsToUint(float(bitfieldExtract(sv, 0, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 1u] = floatBitsToUint(float(bitfieldExtract(sv, 8, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 2u] = floatBitsToUint(float(bitfieldExtract(sv, 16, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 3u] = floatBitsToUint(float(bitfieldExtract(sv, 24, 8)) * ks);
+                        w = w + 1u;
+                    }
+                    bi = bi + 128u;
+                }
+            } else if (KV_F16 != 0u) {
+                uint nw = len * half_hd;
+                uint wi = lid;
+                while (wi < nw) {
+                    uint row = wi / half_hd;
+                    uint j = wi - row * half_hd;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * (p.kv_dim >> 1u)
+                        + kv * half_hd + j;
+                    b_tile_u[row * half_hd + j] = keys[wb];
+                    wi = wi + 128u;
+                }
+            } else {
+                uint ne = len * hd;
+                uint ei = lid;
+                while (ei < ne) {
+                    uint row = ei / hd;
+                    uint d = ei - row * hd;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint idx = p.base + page * p.kv_dim + kv * hd + d;
+                    b_tile_u[ei] = keys[idx];
+                    ei = ei + 128u;
+                }
+            }
+            barrier();
+
+            if (is_act && qactive) {
+                uint r = 0u;
+                while (r < len) {
+                    float part = 0.0;
+                    G4_QK(0u) G4_QK(1u) G4_QK(2u) G4_QK(3u)
+                    G4_QK(4u) G4_QK(5u) G4_QK(6u) G4_QK(7u)
+                    G4_QK(8u) G4_QK(9u) G4_QK(10u) G4_QK(11u)
+                    G4_QK(12u) G4_QK(13u) G4_QK(14u) G4_QK(15u)
+                    b_s_part[(qv * bk + r) * tthreads + tl] = part;
+                    r = r + 1u;
+                }
+            }
+            barrier();
+
+            if (is_act && qactive) {
+                uint r = tl;
+                while (r < len) {
+                    float sum = 0.0;
+                    uint tt = 0u;
+                    while (tt < tthreads) {
+                        sum += b_s_part[(qv * bk + r) * tthreads + tt];
+                        tt = tt + 1u;
+                    }
+                    float sc = sum;
+                    uint kk = k0 + r;
+                    bool valid = kk <= qpos;
+                    if (p.window != 0u && valid) {
+                        valid = (qpos - kk) < p.window;
+                    }
+                    if (!valid) {
+                        sc = NEG_INF;
+                    }
+                    b_s_scores[qv * bk + r] = sc;
+                    r = r + tthreads;
+                }
+            }
+
+            if (KV_Q8 != 0u) {
+                uint nb = len * blocks_head;
+                uint bi = lid;
+                while (bi < nb) {
+                    uint row = bi / blocks_head;
+                    uint blkh = bi - row * blocks_head;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * blocks_page * 9u
+                        + kv * blocks_head * 9u + blkh * 9u;
+                    float ks = unpackHalf2x16(values[wb]).x;
+                    uint tb = row * hd + blkh * 32u;
+                    uint w = 0u;
+                    while (w < 8u) {
+                        int sv = int(values[wb + 1u + w]);
+                        b_tile_u[tb + 4u * w + 0u] = floatBitsToUint(float(bitfieldExtract(sv, 0, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 1u] = floatBitsToUint(float(bitfieldExtract(sv, 8, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 2u] = floatBitsToUint(float(bitfieldExtract(sv, 16, 8)) * ks);
+                        b_tile_u[tb + 4u * w + 3u] = floatBitsToUint(float(bitfieldExtract(sv, 24, 8)) * ks);
+                        w = w + 1u;
+                    }
+                    bi = bi + 128u;
+                }
+            } else if (KV_F16 != 0u) {
+                uint nw = len * half_hd;
+                uint wi = lid;
+                while (wi < nw) {
+                    uint row = wi / half_hd;
+                    uint j = wi - row * half_hd;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * (p.kv_dim >> 1u)
+                        + kv * half_hd + j;
+                    b_tile_u[row * half_hd + j] = values[wb];
+                    wi = wi + 128u;
+                }
+            } else {
+                uint ne = len * hd;
+                uint ei = lid;
+                while (ei < ne) {
+                    uint row = ei / hd;
+                    uint d = ei - row * hd;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint idx = p.base + page * p.kv_dim + kv * hd + d;
+                    b_tile_u[ei] = values[idx];
+                    ei = ei + 128u;
+                }
+            }
+            barrier();
+
+            float old_l_t = 0.0;
+            float alpha_t = 0.0;
+            float new_m_t = NEG_INF;
+            if (is_act && qactive) {
+                float tmax = NEG_INF;
+                uint r = 0u;
+                while (r < len) {
+                    tmax = max(tmax, b_s_scores[qv * bk + r]);
+                    r = r + 1u;
+                }
+                float old_m = b_sm[qv];
+                old_l_t = b_sl[qv];
+                new_m_t = max(old_m, tmax);
+                if (old_l_t > 0.0 && new_m_t > NEG_INF) {
+                    alpha_t = exp(old_m - new_m_t);
+                }
+                G4_SCALE(0u) G4_SCALE(1u) G4_SCALE(2u) G4_SCALE(3u)
+                G4_SCALE(4u) G4_SCALE(5u) G4_SCALE(6u) G4_SCALE(7u)
+                G4_SCALE(8u) G4_SCALE(9u) G4_SCALE(10u) G4_SCALE(11u)
+                G4_SCALE(12u) G4_SCALE(13u) G4_SCALE(14u) G4_SCALE(15u)
+                r = tl;
+                while (r < len) {
+                    float sc = b_s_scores[qv * bk + r];
+                    float w = 0.0;
+                    if (sc > NEG_INF && new_m_t > NEG_INF) {
+                        w = exp(sc - new_m_t);
+                    }
+                    b_s_scores[qv * bk + r] = w;
+                    r = r + tthreads;
+                }
+            }
+            barrier();
+
+            if (is_act && qactive) {
+                if (tl == 0u) {
+                    float sumw = 0.0;
+                    uint r = 0u;
+                    while (r < len) {
+                        sumw += b_s_scores[qv * bk + r];
+                        r = r + 1u;
+                    }
+                    b_sl[qv] = old_l_t * alpha_t + sumw;
+                    b_sm[qv] = new_m_t;
+                }
+                uint r = 0u;
+                while (r < len) {
+                    float w = b_s_scores[qv * bk + r];
+                    if (w != 0.0) {
+                        G4_VACC(0u) G4_VACC(1u) G4_VACC(2u) G4_VACC(3u)
+                        G4_VACC(4u) G4_VACC(5u) G4_VACC(6u) G4_VACC(7u)
+                        G4_VACC(8u) G4_VACC(9u) G4_VACC(10u) G4_VACC(11u)
+                        G4_VACC(12u) G4_VACC(13u) G4_VACC(14u) G4_VACC(15u)
+                    }
+                    r = r + 1u;
+                }
+            }
+            barrier();
+            k0 = k0 + bk;
+        }
+
+        if (is_act && qactive) {
+            float lval = b_sl[qv];
+            float inv_l = 0.0;
+            if (lval > 0.0) {
+                inv_l = 1.0 / lval;
+            }
+            uint obase = tok_idx * q_stride + head * hd;
+            G4_OUT(0u) G4_OUT(1u) G4_OUT(2u) G4_OUT(3u)
+            G4_OUT(4u) G4_OUT(5u) G4_OUT(6u) G4_OUT(7u)
+            G4_OUT(8u) G4_OUT(9u) G4_OUT(10u) G4_OUT(11u)
+            G4_OUT(12u) G4_OUT(13u) G4_OUT(14u) G4_OUT(15u)
+        }
+        return;
+    }
+
     uint h = gl_WorkGroupID.x;
     if (h >= p.n_head) {
         return;

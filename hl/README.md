@@ -1,3 +1,142 @@
+# Pure Helios (`.hl`) Phase 34 — Tiled Online-Softmax (Flash-style) Prefill
+
+Long-prompt prefill (`q8_0` KV) now tiles the KV loop across a block of query
+vectors and keeps a numerically stable online-softmax state, reading and
+dequantizing each K/V row once per tile instead of once per query token. Only
+`hl/runner.hl`, `hl/README.md`, `shaders/softmax_attn_static.comp`,
+`shaders/batch_attn.spv`, `shaders/qwen35_attn_gate.{comp,spv}` and
+`shaders/gemma4_attn.{comp,spv}` changed. `shaders/softmax_attn_static.spv`
+(decode) and all decode pipeline specializations are byte/behaviour unchanged.
+Pure Vulkan 1.0 (`glslangValidator -V --target-env vulkan1.0`,
+`spirv-val --target-env vulkan1.0`).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `shaders/softmax_attn_static.comp` (`-DBATCH_PREFILL` → `shaders/batch_attn.spv`) | New tiled batch kernel: one workgroup owns one KV head, `bq` consecutive query tokens and all `group = n_head/n_head_kv` heads sharing that KV head (`NQ = bq*group <= 32`, `NQ*head_dim <= 4096`). K rows are decoded once per key-row thread and reused across all `NQ` query vectors via a transposed vec4 `q_sh4`; online softmax (4 lanes per query vector) updates `(m,l,alpha)`; V phase owns one head-dim per thread and reads each V element once. `f16` keeps split-half word pairs, `q8_0` decodes signed int8 (`bitfieldExtract(int(...))`) into shared f32; weights/scores use a 32-float qv-major shared layout (`vec4` per 4 query vectors). Split-K (`mode=1` partials, `mode=2` deterministic merge into `scores_batch`) raises workgroup count to ~128–256 for long prompts; direct mode is used for `n_splits=1`. Decode branch (compiled without the define) is byte-identical to Phase 33A. |
+| `shaders/qwen35_attn_gate.comp` + `.spv` | Adds specialization `id 3 BATCH=0/1`. `BATCH=1` (MODE=1) is the tiled prefill kernel: `qfull` token stride `2*q_dim`, head stride `2*head_dim`, per-layer KV (`slot=0`, q8/f16/f32), gated output (`gate` binding 9). `BATCH=0` decode/prep paths unchanged. `bq=4` (`NQ=16`, `T=8`, 16 head-dim pairs/thread), `b_s_part[2048]`, `b_s_scores[512]` keep shared memory at ~28 KiB. |
+| `shaders/gemma4_attn.comp` + `.spv` | Adds specialization `id 2 BATCH=0/1`. `BATCH=1` tiles query blocks per layer (`SWA`: `nkv=8, hd=256, bq=8, NQ=16`; global: `nkv=2, hd=512, bq=1, NQ=8`), `q_stride`/`batch` passed in the TokenParams reserved fields (`params[1]`, `params[2]`), per-layer KV page `k % stride`, sliding-window mask `pos-k < window`, scale 1.0. Decode path unchanged. |
+| `hl/runner.hl` | `attn_batch_bq_raw`/`attn_prefill_splits` and tiled dispatch for `batch_attn.spv` (grid `[n_kv, ceil(batch/bq), n_splits]` + merge pass, `bparams_buf` enlarged to 32 B carrying `batch` in `params[4]`); loads `sh_attn_batch` (`BATCH=1` specialization) for `qwen35`/`gemma4`, records one tiled attention dispatch per full-attention layer instead of one per token, and writes `batch`/`q_stride` into TokenParams reserved slots for the batch kernel. |
+
+## Prefill breakdown (profile first, `q8_0`, `ctx=65536`, `prompt_len≈8192`, `max_tokens=1`)
+
+Ablation with no-op attention shaders (`full` vs `no-attn` vs `no-prep+attn`):
+
+| Model / prompt | Full prefill | no attention core | no prep+core | Attention core | Prep | GEMM/MoE/Δnet |
+|---|---:|---:|---:|---:|---:|---:|
+| `Qwen3.5-9B` `8192` (single 4060 Ti) | `79150.942 ms` | `26583.784 ms` | `26174.020 ms` | **`52567 ms` (66.4%)** | `410 ms` (0.5%) | `26174 ms` (33.1%) |
+| `Qwen3-30B-A3B` `8192` (dual GPU) | `46743.637 ms` | `37427.278 ms` | — | **`9316 ms` (19.9%)** | — | `37427 ms` (80.1%) |
+| `gemma-4-26B-A4B` `8186` (dual GPU) | `187108.367 ms` | `59360.259 ms` | — | **`127748 ms` (68.3%)** | — | `59360 ms` (31.7%) |
+
+Attention was the dominant long-prompt cost on `qwen35`/`gemma4` (and 20%+
+on `qwen3moe` at 8k, growing quadratically with context), so the tiled kernels
+target `batch_attn`, `qwen35_attn_gate` `MODE=1`, and `gemma4_attn`.
+
+## Antes (`main @ 3036110`) vs Después (Phase 34) — long-prompt `NEEDLE` sweep
+
+Greedy, `--prompt NEEDLE --prompt-len <N> --max-tokens 32 --no-print-prompt
+--kv-dtype q8_0 --ctx 65536`; `qwen35` single RTX 4060 Ti; `gemma4` and
+`qwen3moe` `--device 0 --split-device 1`. Peak GPU MiB is sampled whole-process
+(`nvidia-smi` for GPU0, `card1/device/mem_info_vram_used` for GPU1, which
+includes the shared-host ComfyUI baseline ~`4.3 GiB`).
+
+| Model / prompt_len | Antes prefill ms (`tok/s`) | Después prefill ms (`tok/s`) | Speedup | Antes / Después decode `tok/s` | Peak GPU0/GPU1 MiB (b→d) | Recall `"velvet glacier"` |
+|---|---:|---:|---:|---:|---:|---|
+| `Qwen3.5-9B` `3083` | `17762.019` (`173.57`) | `11460.672` (`269.01`) | **1.55×** | `34.64` / `34.17` | `6297/4077` → `6297/3860` | PASS (`271, 861, 16612, 90533`) |
+| `Qwen3.5-9B` `8195` | `79424.449` (`103.18`) | `35862.253` (`228.51`) | **2.21×** | `23.69` / `23.14` | `6293/4774` → `6293/3914` | PASS |
+| `Qwen3.5-9B` `16384` | `290506.015` (`56.43`) | `90560.522` (`181.02`) | **3.21×** | `15.73` / `15.24` | `6297/4692` → `6295/4242` | PASS |
+| `Qwen3.5-9B` `32768` | `1391356.653` (`23.55`) | `256758.573` (`127.63`) | **5.42×** | `9.41` / `9.06` | `6293/4629` → `6293/4174` | PASS |
+| `Qwen3-30B-A3B` `3083` | `15029.820` (`205.13`, 2-run median) | `15026.042` (`205.18`, 2-run median) | **1.00×** | `68.2` / `68.5` | `15331/10657` → `15332/10825` | PASS (`velvet glacier`) |
+| `Qwen3-30B-A3B` `8195` | `47463.458` (`172.66`) | `46486.957` (`176.29`) | **1.02×** | `56.15` / `54.44` | `15329/10666` → `15330/10769` | PASS |
+| `Qwen3-30B-A3B` `16384` | `119131.035` (`137.60`) | `113034.497` (`145.03`) | **1.05×** | `41.93` / `42.52` | `15329/10717` → `15330/10661` | PASS |
+| `Qwen3-30B-A3B` `32768` | `357213.709` (`91.74`) | `311999.844` (`105.03`) | **1.14×** | `28.94` / `29.31` | `15329/10751` → `15330/10937` | PASS |
+| `gemma-4-26B-A4B` `3068` | `48376.408` (`63.42`) | `26712.342` (`114.85`) | **1.81×** | `22.08` / `22.27` | `11529/10132` → `11529/9852` | PASS (`velvet glacier`) |
+| `gemma-4-26B-A4B` `8186` | `185736.211` (`44.04`) | `76448.951` (`106.99`) | **2.43×** | `17.05` / `18.45` | `11527/9822` → `11527/9899` | PASS |
+| `gemma-4-26B-A4B` `16384` | `553142.955` (`29.61`) | `175241.417` (`93.45`) | **3.16×** | `10.70` / `9.76` | `11529/9871` → `11527/10204` | PASS |
+
+Notes:
+- `Qwen3-30B-A3B` `3083` single sweep runs showed ±2–4% GPU-clock variance
+  (`14731.468` vs `15301.935 ms`); two interleaved paired runs gave medians
+  `15029.820` vs `15026.042 ms` (parity). Attention share on this model grows
+  with context (`~20%` at 8k, `>40%` at 32k); split-K keeps `NQ=32` reuse while
+  filling the SMs, so the win is modest at 8k and grows to `14%` at 32k.
+- `decode_tok_s` is measured over `32` generated tokens after a long prefill;
+  `Qwen3.5-9B`/`gemma4` deltas are within run-to-run clock noise (the same
+  decode specializations and `softmax_attn_static.spv` are unchanged). Aggregate
+  `gemma4` `16384` decode was the only notable dip (`10.70 → 9.76 tok/s`);
+  paired short-context decode is within ±2%.
+- All rows reported `"velvet glacier"` verbatim (greedy, 32 tokens; `qwen35`
+  emits ids `271, 861, 16612, 90533`). Peak VRAM did not increase beyond noise
+  (split partials reuse the existing `scores_batch` allocation).
+
+## Design notes / tuning
+
+- `qwen35` (`head_dim=256`, `group=4`, chunk `16`): `bq=4` (`NQ=16`,
+  `tthreads=8`, 16 head-dim pairs/thread), key tile `BK=16`, `q_sh`/V/KV rows
+  loaded once per tile and reused across 16 query vectors; 16-lane
+  branchless unrolled pair loop; `qwen35` 8k attention core `52.6 s → ~9.5 s`.
+- `gemma4`: SWA layers (`nkv=8, hd=256, group=2, window=1024`) use `bq=8`
+  (`NQ=16`), global layers (`nkv=2, hd=512, group=8`) use `bq=1` (`NQ=8`,
+  `T=16`); the per-layer KV page is `k % stride` and `f16` K/V use the
+  split-half `(dim p, dim p+half)` pair layout; `8186` attention core
+  `127.7 s → ~16.7 s`.
+- `qwen3moe`/dense `batch_attn`: `bq = min(8, min(32,4096/hd) / group)`
+  (qwen3 `bq=4, NQ=32`, `T=4`); `TILE=128` keys with vec4 `q_sh4` and
+  qv-major `s_scores4`; split-K targets `>=129` workgroups (`ns=8` for
+  chunk 32, `4`/`2` for dense), partials are `(m,l,acc)` per split merged in a
+  deterministic second pass over the existing `scores_batch` buffer. Empty
+  splits skip the acc write; merge ignores `m=-inf` splits.
+- The profile ablation used temporary no-op shader copies (not committed).
+
+## Verification
+
+- `glslangValidator -V --target-env vulkan1.0 -DBATCH_PREFILL shaders/softmax_attn_static.comp -o shaders/batch_attn.spv` → PASS; `spirv-val` PASS.
+- `glslangValidator -V --target-env vulkan1.0 shaders/qwen35_attn_gate.comp -o shaders/qwen35_attn_gate.spv` + `spirv-val` PASS.
+- `glslangValidator -V --target-env vulkan1.0 shaders/gemma4_attn.comp -o shaders/gemma4_attn.spv` + `spirv-val` PASS.
+- `softmax_attn_static.comp` recompiled without the define is **byte-identical** to `shaders/softmax_attn_static.spv` (decode unchanged).
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl` → `ok: hl/runner.hl (230 functions, 0 diagnostics)`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner` → built.
+
+### Zero-regression P1 (`f16`, exact `generated_ids` vs `main`)
+
+| Check | Antes / Después | Result |
+|---|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16` | `12366, 13, 578, 6864, 315, 9822, 374, 12366, 13, 578, 6864, 315, 9822, 374, 12366, 13` | **16/16 exact**, decode `292.64 → 295.09 tok/s` |
+| `Qwen3.5-9B-Q4_K_M` `P1` 16 tok `f16` | `11751, 13, 198, 760, 6511, 314, 9338, 369` ×2 | **16/16 exact**, decode `50.67 → 51.32 tok/s` |
+| `Qwen3-30B-A3B` `--split-layer 40` `P1` 64 tok `f16` | `12095, 13, 576, 6722, 315, 279, 3639, 4180, 374, 6515, 11, 422, 727, 13, …` | **64/64 exact** (decode-only path), `~80–82 tok/s` |
+| `gemma-4-26B-A4B-it` split `P1` 8 tok `f16` | `45518, 107, 101, 818, 5279, 529, 7001, 563` | **8/8 exact**, decode `58.80 → 58.24 tok/s` |
+| `Qwen3-30B-A3B` / `gemma4` batch `f16` smoke | Llama `P1 --prompt-len 32` f16 IDs exact; qwen3moe `NEEDLE 1024` q8 exact | PASS |
+
+### Reverted / no-win experiments
+
+- Runtime `active_splits` scaling by chunk position (fewer split-K partials at
+  short context) was **reverted**: it did not improve `qwen3moe 3083` and added
+  param plumbing.
+- `qwen35` grid-aware `bq` halving (`bq=2`, grid 32) was **reverted** in favour
+  of `bq=4` (`NQ=16` exact, 16 active head-dim pairs/thread) plus smaller
+  per-shader shared arrays (`b_s_part[2048]`, `b_s_scores[512]`, `BK<=16`).
+- No decode shader/path changes were kept; decode regressions were limited to
+  run-to-run clock variance measured over 32 tokens.
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 -DBATCH_PREFILL \
+  shaders/softmax_attn_static.comp -o shaders/batch_attn.spv
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/qwen35_attn_gate.comp -o shaders/qwen35_attn_gate.spv
+glslangValidator -V --target-env vulkan1.0 \
+  shaders/gemma4_attn.comp -o shaders/gemma4_attn.spv
+for s in batch_attn qwen35_attn_gate gemma4_attn softmax_attn_static; do
+  spirv-val --target-env vulkan1.0 shaders/$s.spv
+done
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+```
+
+---
+
 # Pure Helios (`.hl`) Phase 33A — `--kv-dtype q8_0` for `qwen35`, `gemma4` and `qwen3moe`
 
 `--kv-dtype q8_0` now works for `qwen35`, `gemma4` and `qwen3moe` (in addition

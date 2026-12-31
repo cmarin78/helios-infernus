@@ -1,3 +1,190 @@
+# Pure Helios (`.hl`) Phase 30 — Tiered MoE Expert Cache (VRAM LRU + mmap/RAM Backing)
+
+`hl/runner.hl` adds an opt-in, lossless per-layer VRAM LRU expert cache for
+`qwen3moe`, backed by the already-mmap'd GGUF file (OS page cache / system
+RAM). It lets sparse MoEs larger than one card run on a single 16 GB
+`RTX 4060 Ti` while keeping dense/shared tensors (attention, routers, norms,
+head, KV cache) fully resident. **No shader or `.spv` was changed**: the
+router's selected expert-ID buffer (`route_idx`) is remapped to cache slot
+indices and the existing `moe_ffn_q4k` / `moe_ffn_q6k` shaders are reused
+unchanged.
+
+## CLI and fail-closed rules
+
+- `--expert-cache-slots <N>` (default `0` = disabled, full resident VRAM path
+  unchanged, zero regression).
+- `N` must be `0` or `top_k <= N <= n_experts` (on `Qwen3-30B-A3B`:
+  `top_k = 8`, `n_experts = 128`). `N == n_experts` is accepted; `N < top_k`
+  would leave no evictable slot for a full top-k set and is rejected.
+- Only `qwen3moe` is supported. `qwen2`, `qwen35`, `gemma4` and `llama` fail
+  closed with exit code `1`.
+- `--expert-cache-slots > 0` fails closed when combined with `--split-device`,
+  `--draft` or `--lookup` (single-GPU cache only; dual-GPU/speculative caching
+  is deferred). Passing no `--split-device` with a cached MoE does **not**
+  auto-split: the run uses all layers on `--device`.
+- Prefill in cache mode is token-by-token (the batched-MoE prefill command is
+  bypassed) so every router output is remapped before its MoE dispatch.
+
+| Fail-closed input | Result (exit 1) |
+|---|---|
+| `--expert-cache-slots -1` | `--expert-cache-slots must be >= 0` |
+| `--expert-cache-slots 4` (`< top_k 8`) | `--expert-cache-slots must be >= model top_k (8)` |
+| `--expert-cache-slots 999` (`> n_experts 128`) | `--expert-cache-slots must be <= model n_experts (128)` |
+| `qwen2` / `llama` / `qwen35` / `gemma4` GGUF | `--expert-cache-slots is only supported for qwen3moe models` |
+| `--split-device 1` | `--expert-cache-slots cannot be combined with --split-device` |
+| `--draft <path>` | `--expert-cache-slots cannot be combined with --draft` |
+| `--lookup` | `--expert-cache-slots cannot be combined with --lookup` |
+
+## Architecture (what changed in `hl/runner.hl`)
+
+- **Host/mmap backing:** for cached MoE layers `ffn_gate_exps.weight`,
+  `ffn_up_exps.weight` and `ffn_down_exps.weight` are not uploaded. The loader
+  records each layer's GGUF byte offset and allocates three zeroed slot buffers
+  (`N * per-expert device bytes`) once at startup — no runtime GPU allocations.
+- **Fixed-slot LRU per layer:** per layer state keeps `slot_to_expert` (`-1`
+  empty), `expert_to_slot` (`-1` evicted) and `slot_last_tick`. Deferred
+  experts are counted as hits/misses; hits refresh the slot tick. Missing
+  experts pick the first empty slot or the least-recently-used slot whose
+  current expert is **not** in the current token's top-k (pinning against
+  intra-token thrash); evictions clear the old mapping and increment
+  `expert_cache_evictions`.
+- **Miss path (lossless):** on a miss the expert's Q4_K rows are repacked on
+  the host from mmap into the shader's two-plane layout
+  (`repack_q4_k_cache`, 256-block chunks parallelised over host cores) and
+  Q6_K rows into the word-aligned 212 B layout (`repack_q6_k_range`), then
+  copied into the slot buffer with `std::gpu::buffer_write_bytes(handle,
+  gpu_offset, bytes_handle, src_offset, len)`. `std::gpu` already provides
+  this byte-offset write primitive; **no Helios Core API addition was needed**.
+  Q4_K writes two windows per tensor (qs plane and meta plane); Q6_K writes one
+  contiguous window.
+- **Remapping and execution:** the router still writes expert IDs to
+  `route_idx` and weights to `route_w`. The cache path records `n_layer + 1`
+  pipelined commands: stage 0 = attention+router(0); stage `L` =
+  `moe(L-1)` + attention+router(L); stage `n` = `moe(n-1)` + head. After each
+  stage the host downloads `route_idx` (`top_k * 4 B`), updates the cache,
+  uploads the remapped slot IDs back to `route_idx` with
+  `buffer_write_bytes`, and submits the next stage. This is one host round-trip
+  per layer (not two) and keeps the exact same MoE shaders: push constant
+  `total_rows` is set to `N * rows_per_expert` so the shader's meta-plane base
+  matches the slot buffer layout.
+- **Telemetry (always emitted when `--expert-cache-slots > 0`):**
+  `expert_cache_slots`, `expert_cache_vram_mib`,
+  `expert_cache_total_expert_mib`, `expert_cache_saved_mib`,
+  `expert_cache_hits`, `expert_cache_misses`, `expert_cache_evictions`,
+  `expert_cache_hit_rate`, `expert_cache_tokens`, `expert_cache_dma_ms`,
+  `expert_cache_dma_ms_per_tok`; plus breakdown
+  `expert_cache_repack_ms`, `expert_cache_upload_ms`,
+  `expert_cache_prefill_hits/misses`,
+  `expert_cache_decode_hits/misses/hit_rate`,
+  `expert_cache_decode_dma_ms_per_tok`.
+- **Teardown:** cache stage commands are freed before slot buffers (fixes
+  Vulkan live-command-buffer reference at exit), scratch/route host buffers
+  freed, no orphan `hl-runner`.
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | `--expert-cache-slots`, fail-closed validation, mmap expert offset metadata, per-layer VRAM slot buffers, LRU map/tick state, host Q4_K/Q6_K repack-on-miss, `route_idx` remap, pipelined attention+router / MoE+head stage commands, single-GPU cache run loop, cache telemetry, teardown-order fix. |
+| `hl/README.md` | This Phase 30 section. |
+| `shaders/moe_ffn_q4k.{comp,spv}`, `shaders/moe_ffn_q6k.{comp,spv}` | **Untouched** (byte-identical to Phase 29). |
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+for S in 16 32 48 64; do
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P1 --max-tokens 64 \
+    --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner $MQ --prompt P2 --max-tokens 64 \
+    --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+done
+```
+
+## Measured slot sweep — single RTX 4060 Ti (`--device 0`, no `--split-device`)
+
+`Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf`: 48 layers, `n_embd=2048`,
+`n_experts=128`, `top_k=8`, `expert_ff=768`; 24 down-expert tensors are
+`Q4_K` and 24 are `Q6_K`. Full expert payload is `16776 MiB`; all non-expert
+weights + KV + head stay resident (~1 GiB). Greedy, `f16` KV, 64 generated
+tokens; peak GPU is `nvidia-smi` `memory.used` sampled at 200 ms (idle desktop
+`~157 MiB`); peak RSS is `/proc/<pid>/status VmHWM`.
+
+| slots | prompt | peak GPU MiB | cache VRAM MiB | total hit rate | decode hit rate | misses | evictions | DMA ms/tok | prefill tok/s | decode tok/s | peak RSS MiB |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | P1 | 3097 | 2097 | 0.5446 | 0.5530 | 12066 | 11298 | 960.115 | 0.72 | 0.84 | 8317 |
+| 16 | P2 | 3097 | 2097 | 0.6340 | 0.6469 | 10822 | 10054 | 767.216 | 0.88 | 0.99 | 9223 |
+| 32 | P1 | 5194 | 4194 | 0.8227 | 0.8569 | 4697 | 3161 | 312.278 | 0.93 | 2.45 | 8315 |
+| 32 | P2 | 5194 | 4194 | 0.8298 | 0.8620 | 5032 | 3496 | 300.158 | 1.47 | 2.47 | 9224 |
+| 48 | P1 | 7291 | 6291 | 0.8987 | 0.9402 | 2683 | 428 | 167.861 | 0.88 | 6.25 | 8324 |
+| 48 | P2 | 7291 | 6291 | 0.8895 | 0.9339 | 3268 | 988 | 172.061 | 1.52 | 6.73 | 9229 |
+| 64 | P1 | 9388 | 8388 | 0.9024 | 0.9442 | 2587 | 9 | 147.625 | 0.91 | 7.96 | 8314 |
+| 64 | P2 | 9388 | 8388 | 0.8990 | 0.9456 | 2985 | 193 | 147.971 | 1.75 | 8.38 | 9224 |
+
+- `expert_cache_saved_mib = 8388` at `64` slots (16.4 GiB expert payload
+  reduced to 8.2 GiB of slot buffers; total GPU footprint 9.4 GiB, ~6.9 GiB
+  headroom on the 16 GB card including desktop/ComfyUI).
+- Hot spot: the upload path (`std::gpu::buffer_write_bytes` ~0.6 ms per call,
+  5 calls per miss for Q4_K gate/up qs+meta + down) accounts for most of the
+  per-miss cost; host repack is ~1.3 ms/miss after parallelisation. This is
+  why `tok/s` scales strongly with hit rate (0.84 → 7.96/8.38 tok/s) rather
+  than with raw PCIe bandwidth. No shader edit was made to chase this.
+- **Greedy parity:** every `P1`/`P2` run at slots `16/32/48/64` produced
+  `generated_ids` byte-identical to the full-resident dual-GPU baseline
+  (`--device 0 --split-device 1`, split `40/8`, 81–82 tok/s). 8/8 exact.
+
+## Coding prompt (best slot count 64): steady-state semantic locality
+
+A 269-token, multi-sentence technical/coding prompt (`--prompt-file`, greedy,
+`f16` KV, 64 generated tokens, single RTX 4060 Ti):
+
+| Metric | Value |
+|---|---|
+| prompt / generated tokens | 269 / 64 |
+| prefill | 28231.679 ms, 9.53 tok/s |
+| decode | 5817.621 ms, **11.00 tok/s** |
+| total hits / misses / evictions | 121701 / 6171 / 3099 |
+| total hit rate | **0.9517** |
+| prefill hits / misses | 98799 / 4881 (95.29%) |
+| decode hits / misses / hit rate | 22902 / 1290 / **0.9467** |
+| DMA ms/tok (total / decode) | 72.028 / 68.608 |
+| cache VRAM / expert payload | 8388 / 16776 MiB |
+| peak GPU / peak VmHWM RSS | 9413 / 13271 MiB |
+
+Cold first tokens vs warm steady state (P1 5-token prompt, 64 slots): prefill
+hit rate `1068 / (1068 + 1236) = 0.4636`; decode warms to `0.9442`
+(7.96 tok/s). P2: prefill `0.6896` → decode `0.9456` (8.38 tok/s). On the
+269-token prompt the working set is warm within the prefill itself, so
+prefill throughput (9.53 tok/s) and decode (11.00 tok/s) are close.
+
+## Regression (default `--expert-cache-slots 0`)
+
+| Check | Result |
+|---|---|
+| `Qwen3-30B-A3B` dual-GPU `--device 0 --split-device 1` P1 64 tok `f16` | `split_layer 40/8`, exact 64 IDs vs baseline, `82.52 tok/s` (baseline ~80) |
+| `Qwen3-30B-A3B` dual-GPU P2 64 tok `f16` | exact 64 IDs, `81.61 tok/s` |
+| `Qwen2.5-7B-Instruct Q4_K_M` P1 64 tok `f16`, single GPU | old binary `56.85 tok/s` vs new `57.04 tok/s`, exact 64 IDs |
+| Fail-closed checks | all 10 invalid inputs exit 1 with explicit messages (table above) |
+| Teardown | zero `hl-runner` processes, Vulkan exit clean, `hl/.helios` removed |
+
+## Honest limits
+
+- Single GPU only; `--split-device`, `--draft`, `--lookup` are rejected with
+  the cache. Dual-GPU/speculative expert caches are deferred.
+- Prefill is token-by-token in cache mode; resident batched prefill remains
+  much faster (`~12–36 tok/s` on the resident baseline) but does not apply to
+  the cache path without host routing between layers.
+- Warm-start slots (`experts 0..N-1`) were not preloaded (optional stretch);
+  slots fill lazily on the first misses.
+- `std::gpu::buffer_write_bytes` per-call submit overhead is the remaining
+  bottleneck for miss-heavy tokens; eliminating it would need either a batched
+  copy primitive in Helios Core or a shader/layout change, which this phase
+  intentionally avoided (zero shader edits, zero new GPU allocations at run
+  time).
+
+---
+
 # Pure Helios (`.hl`) Phase 29 — Universal `llama` Architecture Support (Meta Llama 3.x / Mistral)
 
 `hl/gguf.hl`, `hl/runner.hl`, `hl/server.hl` now accept `general.architecture == "llama"`

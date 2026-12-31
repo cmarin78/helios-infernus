@@ -48,7 +48,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--port` | `18090` | Listener port, fail-closed in `1..=65535`. |
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
-| `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32`, `f16` or `q8_0`. `q8_0` is `qwen2`-only (`Qwen2.5-7B`/`14B`); `qwen35`, `gemma4`, `qwen3moe` and non-32-divisible head/kv dims fail closed in the runner. |
+| `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32`, `f16` or `q8_0`. `q8_0` is supported on dense `qwen2` and `llama` models (`Qwen2.5-7B`/`14B`, Llama 3.x, Mistral 7B/Nemo/Small/Devstral llama-arch GGUFs); `qwen35`, `gemma4`, `qwen3moe` and non-32-divisible head/kv dims fail closed in the runner. |
 | `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
 | `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
@@ -57,10 +57,11 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--draft` | *(off)* | Draft GGUF path for speculative decoding. When omitted, serving is non-speculative and responses are byte-identical to before. The file must exist at startup. |
 | `--draft-k` | `4` | Speculative draft horizon (`1..=12`). Passed as `--draft-k` to the runner; the existing batched verify loop runs `k + 1` tokens per pass. |
 | `--draft-device` | same as `--device` | Vulkan device id for the draft model (`>= 0`). A different id from `--device` enables the async dual-GPU overlap path; the same id runs single-GPU speculation. |
-| `--lookup` | *(off)* | Enable prompt-lookup / n-gram speculative decoding on `qwen2` targets (`0.5B`/`7B`/`14B`). Reuses the existing batched verify path with no draft model (`0` draft VRAM). Cannot be combined with `--draft` or `--split-device`. |
+| `--lookup` | *(off)* | Enable prompt-lookup / n-gram speculative decoding on dense `qwen2` and `llama` targets (Qwen2.5 `0.5B`/`7B`/`14B`, Llama 3.x, Mistral llama-arch). Reuses the existing batched verify path with no draft model (`0` draft VRAM). Cannot be combined with `--draft` or `--split-device`. |
 | `--lookup-k` | `6` | Maximum drafted n-gram continuation tokens per verify step (`1..=12`). Passed as `--lookup-k` to the resident runner. |
 | `--lookup-n` | `3` | Maximum n-gram match length tried (`n`, then down to `2`; `2..=5`). Passed as `--lookup-n` to the resident runner. |
 | `--no-prefix-cache` | *(off)* | Disable KV prefix reuse for A/B parity runs. Forwarded to the resident runner; every request then prefills from position `0` with `cached_tokens: 0`. |
+| `--chat-template` | `auto` | Chat template for `/v1/chat/completions`: `auto`, `chatml`, `llama3` or `mistral`. `auto` inspects the model GGUF: `llama3` when arch is `llama` and the vocab contains `<\|start_header_id\|>`/`<\|eot_id\|>` (or the model name contains `llama-3`/`llama3`), `mistral` when arch is `llama` and the name contains `mistral`/`devstral`/`mixtral` (or the vocab contains `[INST]`), otherwise `chatml`. |
 
 Unknown flags, missing values, a missing model/runner/draft file, an
 invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`,
@@ -72,6 +73,48 @@ and requires `--split-device`; `--split-device` combined with `--draft` or
 `qwen3moe` split with speculation. `--lookup` combined with `--draft` is
 rejected explicitly. If the resident runner cannot load the model, the
 server exits before listening and prints the runner error tail.
+
+## Supported architectures and chat templates
+
+The resident runner supports `qwen2` (Qwen2.5 dense), `qwen3moe` (dual-GPU MoE
+split), `qwen35` (DeltaNet + full attention hybrid), `gemma4` (SWA/MoE) and
+`llama` (dense GQA + SwiGLU, Meta Llama 3.1/3.2/3.3, Mistral 7B/CodeLlama and
+llama-arch Mistral Nemo/Small/Devstral conversions, with `f32`/`f16`/`q8_0` KV,
+`--lookup`, tied-embedding output fallback, `q_dim != n_embd` split-QKV path,
+and both GPT-2 `llama-bpe`/`tekken` and SentencePiece tokenizers). Mistral
+Nemo/Small/Devstral use the `gpt2`/`tekken` pre-type through the generic GPT-2
+BPE path (sample-prompt parity verified; dedicated Tekken pre-tokenizer is not
+implemented). Unsupported architectures (`mistral3`, `phi3`, `deepseek2`,
+`gemma3`, etc.) and unsupported `llama` metadata (partial RoPE,
+`rope.scaling.type` other than `none`/`linear`/`llama3`, head dims other than
+`64`/`128`) fail closed with explicit errors.
+
+`--chat-template` formats `/v1/chat/completions` messages:
+
+- `llama3`: `<|begin_of_text|><|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per message followed by `<|start_header_id|>assistant<|end_header_id|>\n\n`.
+- `mistral`: `[INST] {content} [/INST]` per user turn with the system message folded into the first user turn (`system\n\nuser`), assistant turns as ` {content}</s>`; the runner emits the SentencePiece `<s>` BOS from `add_bos_token`.
+- `chatml`: existing Qwen `<|im_start|>role\ncontent<|im_end|>\n` + assistant prefill, byte-identical for Qwen models.
+- `auto` (default): selects `llama3` for Llama-3 vocabs/names, `mistral` for Mistral/Devstral/Mixtral names or `[INST]` vocabs, else `chatml`.
+
+Llama 3.2 1B Instruct Q4_K_M (auto template, f16 KV):
+
+```bash
+L=/home/cmarin78/Documents/Projects/pi/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$L" \
+  --runner target/hl-runner \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192 \
+  --chat-template auto
+```
+
+The server prints the resolved template at startup
+(`hl-server chat-template: llama3`), and `POST /v1/chat/completions` supports
+both `stream: false` and `stream: true`.
 
 ## Run
 

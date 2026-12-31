@@ -90,6 +90,11 @@ struct State {
     q_kind: List<Integer>,
     k_kind: List<Integer>,
     v_kind: List<Integer>,
+    sh_rope: Integer,
+    sh_rope_q8w: Integer,
+    sh_rope_q8q: Integer,
+    stop_ids: List<Integer>,
+    tok_spm: Integer,
     push8: Integer,
     push16: Integer,
     push32: Integer,
@@ -113,6 +118,8 @@ struct State {
     kv_values_layers: List<Integer>,
     kv_staging: Integer,
     pages: Integer,
+    rope_params_buf: Integer,
+    rope_params_host: Integer,
     out_norm: Integer,
     out_w: Integer,
     out_logits: Integer,
@@ -220,6 +227,9 @@ struct ShaderSet {
     sh_moe_q4k: Integer,
     sh_moe_down_q4k: Integer,
     sh_moe_q6k: Integer,
+    sh_rope: Integer,
+    sh_rope_q8w: Integer,
+    sh_rope_q8q: Integer,
     count: Integer
 }
 
@@ -319,6 +329,42 @@ fn require_tensor(names: List<Text>, name: Text) -> Result<Integer, Text> {
         return Error(std::text::concat("missing tensor: ", name));
     }
     return Ok(idx);
+}
+
+fn is_stop_id(ids: List<Integer>, tok: Integer) -> Boolean {
+    let i = 0;
+    while i < std::list::len(ids) {
+        if ids[i] == tok {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn stop_token_ids(mm: Integer, g: gguf::GgufInfo) -> List<Integer> {
+    let out: List<Integer> = [];
+    if g.arch_llama != 0 {
+        if g.eos_token_id >= 0 {
+            std::list::push(out, g.eos_token_id);
+        }
+        let names: List<Text> = [
+            "<|eot_id|>", "<|end_of_text|>", "<|eot|>", "<|im_end|>",
+            "<|endoftext|>", "</s>", "<|eom_id|>", "<|end_of_turn|>"
+        ];
+        let ids = gguf::find_token_ids(mm, g.token_offsets, names);
+        let i = 0;
+        while i < std::list::len(ids) {
+            let id = ids[i];
+            if id >= 0 && !is_stop_id(out, id) {
+                std::list::push(out, id);
+            }
+            i = i + 1;
+        }
+    } else {
+        std::list::push(out, 151645);
+    }
+    return out;
 }
 
 fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
@@ -598,6 +644,83 @@ fn upload_q5_k_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Intege
     return Ok(handle);
 }
 
+// GGUF llama Q/K rows are stored in NORM RoPE pair order (2j, 2j+1); the
+// existing Vulkan kernels apply NEOX RoPE on (j, j + head_dim/2). Permuting
+// the rows of Q/K (and their biases) at upload makes the NEOX rotation and
+// attention dot products bit-equivalent to NORM RoPE without shader changes.
+fn llama_row_src(dest_row: Integer, head_dim: Integer) -> Integer {
+    let head = dest_row / head_dim;
+    let j = dest_row - head * head_dim;
+    let half = head_dim / 2;
+    let local = 2 * j;
+    if j >= half {
+        local = 2 * (j - half) + 1;
+    }
+    return head * head_dim + local;
+}
+
+fn upload_f32_rope_perm(mm: Integer, abs_off: Integer, elems: Integer, head_dim: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
+    let sz = elems * 4;
+    let tmp = std::bytes::new(sz, 0)?;
+    let dr = 0;
+    while dr < elems {
+        let sr = llama_row_src(dr, head_dim);
+        std::bytes::copy_range(tmp, dr * 4, mm, abs_off + sr * 4, 4)?;
+        dr = dr + 1;
+    }
+    let handle = std::gpu::buffer_upload_bytes(tmp, 0, sz, device)?;
+    std::bytes::free(tmp)?;
+    return Ok(handle);
+}
+
+fn upload_qk_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, head_dim: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
+    let blocks_per_row = 0;
+    let row_bytes = 0;
+    let dev_bytes = 0;
+    let is_q4 = 0;
+    if gtype == 8 {
+        blocks_per_row = cols / 32;
+        row_bytes = blocks_per_row * 36;
+        dev_bytes = blocks_per_row * rows * 36;
+    } else if gtype == 12 {
+        blocks_per_row = cols / 256;
+        row_bytes = blocks_per_row * 128;
+        dev_bytes = blocks_per_row * rows * 144;
+        is_q4 = 1;
+    } else if gtype == 14 {
+        blocks_per_row = cols / 256;
+        row_bytes = blocks_per_row * 212;
+        dev_bytes = blocks_per_row * rows * 212;
+    } else {
+        return Error(std::text::concat("runner: unsupported llama Q/K tensor type: ", name));
+    }
+    let blocks = blocks_per_row * rows;
+    let tmp0 = std::bytes::new(dev_bytes, 0)?;
+    if gtype == 8 {
+        repack_q8(mm, abs_off, tmp0, blocks)?;
+    } else if gtype == 12 {
+        repack_q4_k(mm, abs_off, tmp0, blocks)?;
+    } else {
+        repack_q6_k_range(mm, abs_off, tmp0, 0, blocks)?;
+    }
+    let tmp1 = std::bytes::new(dev_bytes, 0)?;
+    let meta_base = blocks * 128;
+    let meta_row = blocks_per_row * 16;
+    let dr = 0;
+    while dr < rows {
+        let sr = llama_row_src(dr, head_dim);
+        std::bytes::copy_range(tmp1, dr * row_bytes, tmp0, sr * row_bytes, row_bytes)?;
+        if is_q4 != 0 {
+            std::bytes::copy_range(tmp1, meta_base + dr * meta_row, tmp0, meta_base + sr * meta_row, meta_row)?;
+        }
+        dr = dr + 1;
+    }
+    let handle = std::gpu::buffer_upload_bytes(tmp1, 0, dev_bytes, device)?;
+    std::bytes::free(tmp0)?;
+    std::bytes::free(tmp1)?;
+    return Ok(handle);
+}
+
 fn upload_quant_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, gtype: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
     if gtype == 7 {
         let blocks = (cols / 32) * rows;
@@ -646,6 +769,9 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
     let o_kind: List<Integer> = [];
     let ff_mode: List<Integer> = [];
     let down_kind: List<Integer> = [];
+    let q_kind: List<Integer> = [];
+    let k_kind: List<Integer> = [];
+    let v_kind: List<Integer> = [];
     let q8_count = 0;
     let q4_count = 0;
     let q6_count = 0;
@@ -658,8 +784,15 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let nq = std::text::concat(prefix, ".attn_q.weight");
         let iq = require_tensor(g.names, nq)?;
         let tq = g.types[iq];
-        check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, g.n_embd, nq)?;
-        std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?);
+        check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, g.q_dim, nq)?;
+        let q_handle = 0;
+        if g.arch_llama != 0 {
+            q_handle = upload_qk_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, g.head_dim, nq, device)?;
+        } else {
+            q_handle = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?;
+        }
+        std::list::push(q_w, q_handle);
+        std::list::push(q_kind, tq);
         if tq == 8 {
             q8_count = q8_count + 1;
         } else if tq == 12 {
@@ -672,7 +805,14 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let ik = require_tensor(g.names, nk)?;
         let tk = g.types[ik];
         check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
-        std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?);
+        let k_handle = 0;
+        if g.arch_llama != 0 {
+            k_handle = upload_qk_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, g.head_dim, nk, device)?;
+        } else {
+            k_handle = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?;
+        }
+        std::list::push(k_w, k_handle);
+        std::list::push(k_kind, tk);
         if tk == 8 {
             q8_count = q8_count + 1;
         } else if tk == 12 {
@@ -686,6 +826,7 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         let tv = g.types[iv];
         check_quant(tv, g.cols[iv], g.rows[iv], g.n_embd, g.kv_dim, nv)?;
         std::list::push(v_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iv], g.cols[iv], g.rows[iv], tv, nv, device)?);
+        std::list::push(v_kind, tv);
         if tv == 8 {
             q8_count = q8_count + 1;
         } else if tv == 12 {
@@ -701,13 +842,13 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         } else if tq == 12 && tk == 12 && tv == 14 {
             std::list::push(qkv_mode, 2);
         } else {
-            return Error("runner: unsupported qkv tensor type combination");
+            std::list::push(qkv_mode, 3);
         }
 
         let no = std::text::concat(prefix, ".attn_output.weight");
         let idx_o = require_tensor(g.names, no)?;
         let to = g.types[idx_o];
-        check_quant(to, g.cols[idx_o], g.rows[idx_o], g.n_embd, g.n_embd, no)?;
+        check_quant(to, g.cols[idx_o], g.rows[idx_o], g.q_dim, g.n_embd, no)?;
         std::list::push(o_kind, to);
         std::list::push(o_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[idx_o], g.cols[idx_o], g.rows[idx_o], to, no, device)?);
         if to == 8 {
@@ -780,21 +921,47 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         f32_count = f32_count + 1;
 
         let nqb = std::text::concat(prefix, ".attn_q.bias");
-        let iqb = require_tensor(g.names, nqb)?;
-        check_f32(g.types[iqb], g.cols[iqb], g.rows[iqb], g.n_embd, nqb)?;
-        std::list::push(q_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqb], g.byte_sizes[iqb], device)?);
+        let iqb = gguf::find_tensor(g.names, nqb);
+        if iqb >= 0 {
+            check_f32(g.types[iqb], g.cols[iqb], g.rows[iqb], g.q_dim, nqb)?;
+            if g.arch_llama != 0 {
+                std::list::push(q_b, upload_f32_rope_perm(mm, g.data_offset + g.rel_offsets[iqb], g.q_dim, g.head_dim, device)?);
+            } else {
+                std::list::push(q_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[iqb], g.byte_sizes[iqb], device)?);
+            }
+        } else if g.arch_llama != 0 {
+            std::list::push(q_b, alloc_gpu_zero(g.q_dim * 4, device)?);
+        } else {
+            return Error(std::text::concat("missing tensor: ", nqb));
+        }
         f32_count = f32_count + 1;
 
         let nkb = std::text::concat(prefix, ".attn_k.bias");
-        let ikb = require_tensor(g.names, nkb)?;
-        check_f32(g.types[ikb], g.cols[ikb], g.rows[ikb], g.kv_dim, nkb)?;
-        std::list::push(k_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikb], g.byte_sizes[ikb], device)?);
+        let ikb = gguf::find_tensor(g.names, nkb);
+        if ikb >= 0 {
+            check_f32(g.types[ikb], g.cols[ikb], g.rows[ikb], g.kv_dim, nkb)?;
+            if g.arch_llama != 0 {
+                std::list::push(k_b, upload_f32_rope_perm(mm, g.data_offset + g.rel_offsets[ikb], g.kv_dim, g.head_dim, device)?);
+            } else {
+                std::list::push(k_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ikb], g.byte_sizes[ikb], device)?);
+            }
+        } else if g.arch_llama != 0 {
+            std::list::push(k_b, alloc_gpu_zero(g.kv_dim * 4, device)?);
+        } else {
+            return Error(std::text::concat("missing tensor: ", nkb));
+        }
         f32_count = f32_count + 1;
 
         let nvb = std::text::concat(prefix, ".attn_v.bias");
-        let ivb = require_tensor(g.names, nvb)?;
-        check_f32(g.types[ivb], g.cols[ivb], g.rows[ivb], g.kv_dim, nvb)?;
-        std::list::push(v_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ivb], g.byte_sizes[ivb], device)?);
+        let ivb = gguf::find_tensor(g.names, nvb);
+        if ivb >= 0 {
+            check_f32(g.types[ivb], g.cols[ivb], g.rows[ivb], g.kv_dim, nvb)?;
+            std::list::push(v_b, upload_f32_raw(mm, g.data_offset + g.rel_offsets[ivb], g.byte_sizes[ivb], device)?);
+        } else if g.arch_llama != 0 {
+            std::list::push(v_b, alloc_gpu_zero(g.kv_dim * 4, device)?);
+        } else {
+            return Error(std::text::concat("missing tensor: ", nvb));
+        }
         f32_count = f32_count + 1;
 
         layer = layer + 1;
@@ -824,9 +991,9 @@ fn upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish: In
         gate_exps: no_list,
         up_exps: no_list,
         down_exps: no_list,
-        q_kind: no_list,
-        k_kind: no_list,
-        v_kind: no_list,
+        q_kind: q_kind,
+        k_kind: k_kind,
+        v_kind: v_kind,
         q8_count: q8_count,
         q4_count: q4_count,
         q6_count: q6_count,
@@ -898,7 +1065,13 @@ fn upload_layer_range_moe(mm: Integer, g: gguf::GgufInfo, start: Integer, finish
         let iq = require_tensor(g.names, nq)?;
         let tq = g.types[iq];
         check_quant(tq, g.cols[iq], g.rows[iq], g.n_embd, g.q_dim, nq)?;
-        std::list::push(q_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?);
+        let q_handle = 0;
+        if g.arch_llama != 0 {
+            q_handle = upload_qk_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, g.head_dim, nq, device)?;
+        } else {
+            q_handle = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[iq], g.cols[iq], g.rows[iq], tq, nq, device)?;
+        }
+        std::list::push(q_w, q_handle);
         std::list::push(q_kind, tq);
         weight_bytes = weight_bytes + quant_dev_bytes(tq, g.cols[iq], g.rows[iq]);
         if tq == 8 {
@@ -913,7 +1086,13 @@ fn upload_layer_range_moe(mm: Integer, g: gguf::GgufInfo, start: Integer, finish
         let ik = require_tensor(g.names, nk)?;
         let tk = g.types[ik];
         check_quant(tk, g.cols[ik], g.rows[ik], g.n_embd, g.kv_dim, nk)?;
-        std::list::push(k_w, upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?);
+        let k_handle = 0;
+        if g.arch_llama != 0 {
+            k_handle = upload_qk_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, g.head_dim, nk, device)?;
+        } else {
+            k_handle = upload_quant_matrix(mm, g.data_offset + g.rel_offsets[ik], g.cols[ik], g.rows[ik], tk, nk, device)?;
+        }
+        std::list::push(k_w, k_handle);
         std::list::push(k_kind, tk);
         weight_bytes = weight_bytes + quant_dev_bytes(tk, g.cols[ik], g.rows[ik]);
         if tk == 8 {
@@ -1090,6 +1269,68 @@ fn fill_rope_tables(theta_bits: Integer, head_dim: Integer, positions: Integer, 
     return Ok(true);
 }
 
+fn fill_rope_tables_llama(g: gguf::GgufInfo, positions: Integer, cos_table: Integer, sin_table: Integer) -> Result<Boolean, Text> {
+    let head_dim = g.head_dim;
+    let half_dim = head_dim / 2;
+    let rope_len = half_dim * 4;
+    let theta = std::bits::f32_from_bits(g.rope_theta_bits);
+    let factors = g.rope_freq_factors_bits;
+    let has_factors = std::list::len(factors) >= half_dim;
+    let scaling = g.rope_scaling_type;
+    let is_linear = scaling == "linear";
+    let is_llama3 = scaling == "llama3";
+    let factor_real = 1.0;
+    if g.rope_scaling_factor_bits >= 0 {
+        factor_real = std::bits::f32_from_bits(g.rope_scaling_factor_bits);
+    }
+    if is_llama3 && factor_real <= 0.0 {
+        return Error("gguf: llama3 rope scaling factor must be positive");
+    }
+    let orig_ctx = std::math::to_real(g.rope_scaling_orig_ctx);
+    let posi = 0;
+    while posi < positions {
+        let posr = std::math::to_real(posi);
+        let ri = 0;
+        while ri < half_dim {
+            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(head_dim);
+            let inv_raw = std::math::pow(theta, -exponent);
+            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
+            if is_linear && factor_real > 0.0 && factor_real != 1.0 {
+                inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv / factor_real));
+            }
+            if has_factors {
+                let ff = std::bits::f32_from_bits(factors[ri]);
+                if ff > 0.0 {
+                    inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv / ff));
+                }
+            } else if is_llama3 {
+                let wavelen = 6.283185307179586 / inv;
+                let low_w = orig_ctx;
+                let high_w = orig_ctx / 4.0;
+                let mult = 1.0;
+                if wavelen > low_w {
+                    mult = 1.0 / factor_real;
+                } else if wavelen >= high_w {
+                    let smooth = (orig_ctx / wavelen - 1.0) / 3.0;
+                    mult = (1.0 - smooth) * (1.0 / factor_real) + smooth;
+                }
+                if mult != 1.0 {
+                    inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv * mult));
+                }
+            }
+            let angle_raw = posr * inv;
+            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
+            let cval = std::math::cos(angle);
+            let sval = std::math::sin(angle);
+            std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, cval)?;
+            std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, sval)?;
+            ri = ri + 1;
+        }
+        posi = posi + 1;
+    }
+    return Ok(true);
+}
+
 fn alloc_gpu_zero(size: Integer, device: Integer) -> Result<Integer, Text> with sys, fs {
     let tmp = std::bytes::new(size, 0)?;
     let handle = std::gpu::buffer_upload_bytes(tmp, 0, size, device)?;
@@ -1105,7 +1346,7 @@ fn load_shader(dir: Text, file: Text, push_bytes: Integer, spec: List<Integer>, 
     return Ok(shader);
 }
 
-fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, need_moe: Boolean, kv_dtype: Integer, device: Integer) -> Result<ShaderSet, Text> with sys, fs {
+fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: Boolean, need_q6: Boolean, need_moe: Boolean, need_split_rope: Boolean, kv_dtype: Integer, device: Integer) -> Result<ShaderSet, Text> with sys, fs {
     let spec_nv: List<Integer> = [0];
     let spec_vq6: List<Integer> = [1];
     let spec_none: List<Integer> = [];
@@ -1192,6 +1433,20 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_moe_q6k = load_shader(spv_dir, "moe_ffn_q6k.spv", 32, spec_moe_q6, device)?;
         shader_count = shader_count + 5;
     }
+    let sh_rope = 0;
+    let sh_rope_q8w = 0;
+    let sh_rope_q8q = 0;
+    if need_split_rope {
+        sh_rope = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_attn, device)?;
+        shader_count = shader_count + 1;
+        if kv_dtype == 2 {
+            let spec_q8w: List<Integer> = [0, 1];
+            let spec_q8q: List<Integer> = [0, 2];
+            sh_rope_q8w = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_q8w, device)?;
+            sh_rope_q8q = load_shader(spv_dir, "batch_rope_kv.spv", 32, spec_q8q, device)?;
+            shader_count = shader_count + 2;
+        }
+    }
     return Ok(record ShaderSet {
         sh_matvec: sh_matvec,
         sh_qkv: sh_qkv,
@@ -1212,6 +1467,9 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_moe_q4k: sh_moe_q4k,
         sh_moe_down_q4k: sh_moe_down_q4k,
         sh_moe_q6k: sh_moe_q6k,
+        sh_rope: sh_rope,
+        sh_rope_q8w: sh_rope_q8w,
+        sh_rope_q8q: sh_rope_q8q,
         count: shader_count
     });
 }
@@ -1501,6 +1759,51 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             ], [qk_grid, 1, 1], st.push32)?;
             std::gpu::cmd_barrier(cmd)?;
         } else {
+            let qkv_mode = st.qkv_mode[layer];
+            if st.q_dim != st.n_embd || qkv_mode == 3 {
+                push::u32_le(st.push8, 0, st.n_embd)?;
+                push::f32_le(st.push8, 4, eps)?;
+                std::gpu::cmd_dispatch(cmd, st.sh_rmsnorm, [
+                    st.x_buf,
+                    st.attn_norm[layer],
+                    st.norm_buf
+                ], [1, 1, 1], st.push8)?;
+                std::gpu::cmd_barrier(cmd)?;
+                dispatch_matvec(st, cmd, st.q_kind[layer], st.q_w[layer], st.norm_buf, st.act_q, st.q_dim, st.n_embd, 0)?;
+                dispatch_matvec(st, cmd, st.k_kind[layer], st.k_w[layer], st.norm_buf, st.k_buf, st.kv_dim, st.n_embd, 0)?;
+                dispatch_matvec(st, cmd, st.v_kind[layer], st.v_w[layer], st.norm_buf, st.v_buf, st.kv_dim, st.n_embd, 0)?;
+                std::gpu::cmd_barrier(cmd)?;
+                push::u32_le(st.push32, 0, st.q_dim)?;
+                push::u32_le(st.push32, 4, st.kv_dim)?;
+                push::u32_le(st.push32, 8, st.head_dim)?;
+                push::u32_le(st.push32, 12, 0)?;
+                push::u32_le(st.push32, 16, st.capacity)?;
+                push::u32_le(st.push32, 20, 1)?;
+                push::u32_le(st.push32, 24, 0)?;
+                push::u32_le(st.push32, 28, 0)?;
+                if st.sh_rope == 0 {
+                    return Error("runner: split QKV path requires batch_rope_kv shader");
+                }
+                let rope_wg = (st.q_dim / 2 + st.kv_dim + 127) / 128;
+                if st.kv_dtype == 2 {
+                    std::gpu::cmd_dispatch(cmd, st.sh_rope_q8w, [
+                        st.act_q, st.k_buf, st.v_buf, st.cos_tbl_gpu, st.sin_tbl_gpu,
+                        st.kv_keys_layers[layer], st.kv_values_layers[layer], st.rope_params_buf
+                    ], [rope_wg, 1, 1], st.push32)?;
+                    std::gpu::cmd_barrier(cmd)?;
+                    let qz_grid = (2 * (st.kv_dim / 32) + 3) / 4;
+                    std::gpu::cmd_dispatch(cmd, st.sh_rope_q8q, [
+                        st.act_q, st.k_buf, st.v_buf, st.cos_tbl_gpu, st.sin_tbl_gpu,
+                        st.kv_keys_layers[layer], st.kv_values_layers[layer], st.rope_params_buf
+                    ], [qz_grid, 1, 1], st.push32)?;
+                } else {
+                    std::gpu::cmd_dispatch(cmd, st.sh_rope, [
+                        st.act_q, st.k_buf, st.v_buf, st.cos_tbl_gpu, st.sin_tbl_gpu,
+                        st.kv_keys_layers[layer], st.kv_values_layers[layer], st.rope_params_buf
+                    ], [rope_wg, 1, 1], st.push32)?;
+                }
+                std::gpu::cmd_barrier(cmd)?;
+            } else {
             push::u32_le(st.push32, 0, st.n_embd)?;
             push::u32_le(st.push32, 4, st.kv_dim)?;
             push::u32_le(st.push32, 8, st.head_dim)?;
@@ -1509,7 +1812,6 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 20, st.capacity)?;
             push::f32_le(st.push32, 24, eps)?;
             push::u32_le(st.push32, 28, 7)?;
-            let qkv_mode = st.qkv_mode[layer];
             if qkv_mode == 0 {
                 let qkv_grid = (st.n_embd / 2 + st.kv_dim + 7) / 8;
                 std::gpu::cmd_dispatch(cmd, st.sh_qkv, [
@@ -1641,6 +1943,7 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                 }
             }
             std::gpu::cmd_barrier(cmd)?;
+            }
         }
 
         push::u32_le(st.push32, 0, st.n_head)?;
@@ -1883,6 +2186,13 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
     push::u32_le(st.params_host, 8, st.kv_sinks)?;
     push::u32_le(st.params_host, 12, st.kv_window)?;
     std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 16)?;
+    if st.sh_rope != 0 {
+        push::u32_le(st.rope_params_host, 0, pos)?;
+        push::u32_le(st.rope_params_host, 4, pos)?;
+        push::u32_le(st.rope_params_host, 8, st.kv_sinks)?;
+        push::u32_le(st.rope_params_host, 12, st.kv_window)?;
+        std::gpu::buffer_write_bytes(st.rope_params_buf, 0, st.rope_params_host, 0, 16)?;
+    }
     let half_dim = st.head_dim / 2;
     let rope_off = pos * half_dim * 4;
     let rope_len = half_dim * 4;
@@ -2086,7 +2396,9 @@ struct Bufs {
     kv_keys_layers: List<Integer>,
     kv_values_layers: List<Integer>,
     kv_staging: Integer,
-    pages: Integer
+    pages: Integer,
+    rope_params_buf: Integer,
+    rope_params_host: Integer
 }
 
 fn spv_dir_path() -> Text {
@@ -2205,9 +2517,22 @@ fn validate_model(g: gguf::GgufInfo) -> Result<ModelMeta, Text> {
     let i_tok = require_tensor(g.names, "token_embd.weight")?;
     let emb_kind = g.types[i_tok];
     check_quant(emb_kind, g.cols[i_tok], g.rows[i_tok], g.n_embd, g.vocab, "token_embd.weight")?;
-    let i_out = require_tensor(g.names, "output.weight")?;
-    let out_kind = g.types[i_out];
-    check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
+    if g.arch_llama != 0 && emb_kind != 8 && emb_kind != 12 && emb_kind != 14 {
+        return Error("gguf: llama token_embd type is not supported (expected Q8_0, Q4_K or Q6_K)");
+    }
+    let i_out = gguf::find_tensor(g.names, "output.weight");
+    let out_kind = 0;
+    if i_out >= 0 {
+        out_kind = g.types[i_out];
+        check_quant(out_kind, g.cols[i_out], g.rows[i_out], g.n_embd, g.vocab, "output.weight")?;
+    } else if g.arch_llama != 0 {
+        out_kind = emb_kind;
+        if out_kind != 8 && out_kind != 12 && out_kind != 14 {
+            return Error("gguf: tied token_embd output requires Q8_0, Q4_K or Q6_K");
+        }
+    } else {
+        return Error("missing tensor: output.weight");
+    }
     let i_onorm = require_tensor(g.names, "output_norm.weight")?;
     check_f32(g.types[i_onorm], g.cols[i_onorm], g.rows[i_onorm], g.n_embd, "output_norm.weight")?;
     let token_embd_abs = g.data_offset + g.rel_offsets[i_tok];
@@ -2278,13 +2603,19 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
     let sin_buf = alloc_gpu_zero(rope_len, device)?;
     let x_host = std::bytes::new(g.n_embd * 4, 0)?;
     let params_host = std::bytes::new(16, 0)?;
+    let rope_params_buf = alloc_gpu_zero(16, device)?;
+    let rope_params_host = std::bytes::new(16, 0)?;
     let idx_host = std::bytes::new(4, 0)?;
     let cos_table = std::bytes::new(num_positions * rope_len, 0)?;
     let sin_table = std::bytes::new(num_positions * rope_len, 0)?;
-    fill_rope_tables(g.rope_theta_bits, g.head_dim, num_positions, cos_table, sin_table)?;
+    if g.arch_llama != 0 {
+        fill_rope_tables_llama(g, num_positions, cos_table, sin_table)?;
+    } else {
+        fill_rope_tables(g.rope_theta_bits, g.head_dim, num_positions, cos_table, sin_table)?;
+    }
     let cos_tbl_gpu = 0;
     let sin_tbl_gpu = 0;
-    if g.arch_moe != 0 {
+    if g.arch_moe != 0 || g.arch_llama != 0 {
         let tbl_len = num_positions * rope_len;
         cos_tbl_gpu = std::gpu::buffer_upload_bytes(cos_table, 0, tbl_len, device)?;
         sin_tbl_gpu = std::gpu::buffer_upload_bytes(sin_table, 0, tbl_len, device)?;
@@ -2302,6 +2633,9 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
         route_idx = alloc_gpu_zero(g.top_k * 4, device)?;
         route_w = alloc_gpu_zero(g.top_k * 4, device)?;
         moe_hidden = alloc_gpu_zero(g.top_k * g.expert_ff * 4, device)?;
+    } else if g.arch_llama != 0 {
+        k_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
+        v_buf = alloc_gpu_zero(g.kv_dim * 4, device)?;
     }
     let scores = alloc_gpu_zero(g.n_head * 32 * (g.head_dim + 2) * 4, device)?;
     let kv_elem_bytes = 4;
@@ -2367,7 +2701,9 @@ fn alloc_bufs(g: gguf::GgufInfo, kv_layers: Integer, capacity: Integer, num_posi
         kv_keys_layers: kv_keys_layers,
         kv_values_layers: kv_values_layers,
         kv_staging: kv_staging,
-        pages: pages
+        pages: pages,
+        rope_params_buf: rope_params_buf,
+        rope_params_host: rope_params_host
     });
 }
 
@@ -2385,8 +2721,8 @@ fn default_moe_data(g: gguf::GgufInfo, bf: Bufs, sh: ShaderSet) -> MoeData {
         sh_moe_q4k: 0,
         sh_moe_down_q4k: 0,
         sh_moe_q6k: 0,
-        k_buf: 0,
-        v_buf: 0,
+        k_buf: bf.k_buf,
+        v_buf: bf.v_buf,
         route_idx: 0,
         route_w: 0,
         moe_hidden: 0,
@@ -2402,7 +2738,11 @@ fn default_moe_data(g: gguf::GgufInfo, bf: Bufs, sh: ShaderSet) -> MoeData {
     };
 }
 
-fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer, device: Integer, er: EmbedRes, md: MoeData) -> State {
+fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, sh: ShaderSet, bf: Bufs, ld: LayerData, out_norm: Integer, out_w: Integer, out_logits: Integer, out_argmax: Integer, device: Integer, er: EmbedRes, md: MoeData, stop_ids: List<Integer>) -> State {
+    let tok_spm = 0;
+    if g.arch_llama != 0 && g.tok_model == "llama" {
+        tok_spm = 1;
+    }
     return record State {
         device: device,
         n_layer: std::list::len(ld.q_w),
@@ -2450,6 +2790,11 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         sh_moe_q4k: md.sh_moe_q4k,
         sh_moe_down_q4k: md.sh_moe_down_q4k,
         sh_moe_q6k: md.sh_moe_q6k,
+        sh_rope: sh.sh_rope,
+        sh_rope_q8w: sh.sh_rope_q8w,
+        sh_rope_q8q: sh.sh_rope_q8q,
+        stop_ids: stop_ids,
+        tok_spm: tok_spm,
         k_buf: md.k_buf,
         v_buf: md.v_buf,
         route_idx: md.route_idx,
@@ -2478,6 +2823,8 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         kv_values_layers: bf.kv_values_layers,
         kv_staging: bf.kv_staging,
         pages: bf.pages,
+        rope_params_buf: bf.rope_params_buf,
+        rope_params_host: bf.rope_params_host,
         out_norm: out_norm,
         out_w: out_w,
         out_logits: out_logits,
@@ -2508,9 +2855,9 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         gate_exps: md.gate_exps,
         up_exps: md.up_exps,
         down_exps: md.down_exps,
-        q_kind: md.q_kind,
-        k_kind: md.k_kind,
-        v_kind: md.v_kind
+        q_kind: ld.q_kind,
+        k_kind: ld.k_kind,
+        v_kind: ld.v_kind
     };
 }
 
@@ -2574,6 +2921,9 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     if st.moe_hidden != 0 {
         std::gpu::buffer_free(st.moe_hidden)?;
     }
+    if st.rope_params_buf != 0 {
+        std::gpu::buffer_free(st.rope_params_buf)?;
+    }
     std::gpu::buffer_free(st.scores)?;
     free_gpu_list(st.kv_keys_layers)?;
     free_gpu_list(st.kv_values_layers)?;
@@ -2627,11 +2977,21 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     if st.sh_moe_q6k != 0 {
         std::gpu::shader_free(st.sh_moe_q6k)?;
     }
+    if st.sh_rope != 0 {
+        std::gpu::shader_free(st.sh_rope)?;
+    }
+    if st.sh_rope_q8w != 0 {
+        std::gpu::shader_free(st.sh_rope_q8w)?;
+    }
+    if st.sh_rope_q8q != 0 {
+        std::gpu::shader_free(st.sh_rope_q8q)?;
+    }
     std::gpu::shader_free(st.sh_rmsnorm)?;
     std::gpu::shader_free(st.sh_attn)?;
     std::gpu::shader_free(st.sh_argmax)?;
     std::bytes::free(st.x_host)?;
     std::bytes::free(st.params_host)?;
+    std::bytes::free(st.rope_params_host)?;
     std::bytes::free(st.idx_host)?;
     std::bytes::free(st.cos_table)?;
     std::bytes::free(st.sin_table)?;
@@ -7071,7 +7431,38 @@ struct Tokenizer {
     vocab: Text,
     b2u: List<Text>,
     special_names: List<Text>,
-    special_ids: List<Integer>
+    special_ids: List<Integer>,
+    is_spm: Integer,
+    spm_scores_bits: List<Integer>,
+    byte_ids: List<Integer>,
+    pre_llama3: Integer,
+    auto_bos: Integer,
+    bos_id: Integer,
+    add_space_prefix: Integer
+}
+
+struct TkMeta {
+    model: Text,
+    pre: Text,
+    rank: Text,
+    has_merges: Integer,
+    scores_bits: List<Integer>,
+    add_bos: Integer,
+    bos_id: Integer,
+    add_space_prefix: Integer
+}
+
+fn tc_meta_int(mm: Integer, pos: Integer, vtype: Integer) -> Result<Integer, Text> {
+    if vtype == 0 || vtype == 1 || vtype == 7 {
+        return Ok(std::bytes::get(mm, pos)?);
+    }
+    if vtype == 4 {
+        return Ok(std::bytes::read_u32_le(mm, pos)?);
+    }
+    if vtype == 10 {
+        return Ok(tc_u64_le(mm, pos)?);
+    }
+    return Error("tokenizer: metadata key has an unexpected integer type");
 }
 
 fn tc_u64_le(mm: Integer, pos: Integer) -> Result<Integer, Text> {
@@ -7148,12 +7539,18 @@ fn tc_skip_value(mm: Integer, pos: Integer, vtype: Integer, limit: Integer) -> R
     return Error("tokenizer: unsupported metadata value type");
 }
 
-fn tc_load_rank_map(mm: Integer, kv_count: Integer) -> Result<Text, Text> {
+fn tc_load_meta(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<TkMeta, Text> {
     let limit = std::bytes::len(mm)?;
     let pos = 24;
     let kvi = 0;
     let rank = std::map::new();
-    let found = false;
+    let has_merges = 0;
+    let scores_bits: List<Integer> = [];
+    let model = "";
+    let pre = "";
+    let add_bos = -1;
+    let bos_id = -1;
+    let add_space_prefix = -1;
     while kvi < kv_count {
         let klen = tc_u64_le(mm, pos)?;
         pos = pos + 8;
@@ -7179,17 +7576,68 @@ fn tc_load_rank_map(mm: Integer, kv_count: Integer) -> Result<Text, Text> {
                 cur = cur + 8 + slen;
                 idx = idx + 1;
             }
-            found = true;
+            has_merges = 1;
             pos = cur;
+        } else if key == "tokenizer.ggml.model" {
+            if vtype != 8 {
+                return Error("tokenizer: tokenizer.ggml.model is not a string");
+            }
+            let slen = tc_u64_le(mm, pos)?;
+            if pos + 8 + slen > limit {
+                return Error("tokenizer: model string extends past the end of the file");
+            }
+            model = std::bytes::to_text(mm, pos + 8, slen)?;
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
+        } else if key == "tokenizer.ggml.pre" {
+            if vtype != 8 {
+                return Error("tokenizer: tokenizer.ggml.pre is not a string");
+            }
+            let slen = tc_u64_le(mm, pos)?;
+            if pos + 8 + slen > limit {
+                return Error("tokenizer: pre string extends past the end of the file");
+            }
+            pre = std::bytes::to_text(mm, pos + 8, slen)?;
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
+        } else if key == "tokenizer.ggml.scores" && vtype == 9 {
+            let et = std::bytes::read_u32_le(mm, pos)?;
+            if et != 6 {
+                return Error("tokenizer: scores is not an f32 array");
+            }
+            let count = tc_u64_le(mm, pos + 4)?;
+            let cur = pos + 12;
+            if cur + count * 4 > limit {
+                return Error("tokenizer: scores array extends past the end of the file");
+            }
+            let si = 0;
+            while si < count {
+                std::list::push(scores_bits, std::bytes::read_u32_le(mm, cur + si * 4)?);
+                si = si + 1;
+            }
+            pos = cur + count * 4;
+        } else if key == "tokenizer.ggml.add_bos_token" {
+            add_bos = tc_meta_int(mm, pos, vtype)?;
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
+        } else if key == "tokenizer.ggml.bos_token_id" {
+            bos_id = tc_meta_int(mm, pos, vtype)?;
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
+        } else if key == "tokenizer.ggml.add_space_prefix" {
+            add_space_prefix = tc_meta_int(mm, pos, vtype)?;
+            pos = tc_skip_value(mm, pos, vtype, limit)?;
         } else {
             pos = tc_skip_value(mm, pos, vtype, limit)?;
         }
         kvi = kvi + 1;
     }
-    if !found {
-        return Error("tokenizer: model has no tokenizer.ggml.merges (GPT-2/Qwen byte-level BPE required)");
-    }
-    return Ok(rank);
+    return Ok(record TkMeta {
+        model: model,
+        pre: pre,
+        rank: rank,
+        has_merges: has_merges,
+        scores_bits: scores_bits,
+        add_bos: add_bos,
+        bos_id: bos_id,
+        add_space_prefix: add_space_prefix
+    });
 }
 
 fn tc_load_vocab(mm: Integer, offsets: List<Integer>) -> Result<Text, Text> {
@@ -7273,10 +7721,75 @@ fn tc_b2u() -> List<Text> {
     return table;
 }
 
-fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<Tokenizer, Text> {
-    let rank = tc_load_rank_map(mm, kv_count)?;
+fn tc_hex_nibble(b: Integer) -> Integer {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return -1;
+}
+
+fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>, arch_llama: Integer) -> Result<Tokenizer, Text> {
+    let meta = tc_load_meta(mm, kv_count, offsets)?;
     let vocab = tc_load_vocab(mm, offsets)?;
-    let b2u = tc_b2u();
+    let n_tokens = std::list::len(offsets);
+    let rank = meta.rank;
+    let b2u: List<Text> = [];
+    let is_spm = 0;
+    let pre_llama3 = 0;
+    let spm_scores_bits: List<Integer> = [];
+    let byte_ids: List<Integer> = [];
+    if meta.model == "llama" {
+        is_spm = 1;
+        if std::list::len(meta.scores_bits) != n_tokens {
+            return Error("tokenizer: SentencePiece scores are missing or have the wrong length");
+        }
+        spm_scores_bits = meta.scores_bits;
+        byte_ids = std::list::repeat(256, -1);
+        let vi = 0;
+        while vi < n_tokens {
+            let txt = gguf::token_text(mm, offsets, vi)?;
+            let ub = std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(txt))?;
+            if std::list::len(ub) == 6 && ub[0] == 60 && ub[1] == 48 && ub[2] == 120 && ub[5] == 62 {
+                let hi = tc_hex_nibble(ub[3]);
+                let lo = tc_hex_nibble(ub[4]);
+                if hi >= 0 && lo >= 0 {
+                    std::list::set(byte_ids, hi * 16 + lo, vi);
+                }
+            }
+            vi = vi + 1;
+        }
+    } else {
+        if meta.model != "" && meta.model != "gpt2" {
+            return Error(std::text::concat("tokenizer: unsupported tokenizer model: ", meta.model));
+        }
+        if meta.has_merges == 0 {
+            return Error("tokenizer: model has no tokenizer.ggml.merges (GPT-2/Qwen byte-level BPE required)");
+        }
+        b2u = tc_b2u();
+        if meta.pre == "llama-bpe" || meta.pre == "llama3" || meta.pre == "llama-v3" {
+            pre_llama3 = 1;
+        }
+    }
+    let auto_bos = 0;
+    if arch_llama != 0 && meta.bos_id >= 0 {
+        if is_spm != 0 {
+            if meta.add_bos != 0 {
+                auto_bos = 1;
+            }
+        } else if meta.add_bos == 1 {
+            auto_bos = 1;
+        }
+    }
+    let add_space_prefix = 1;
+    if is_spm != 0 && meta.add_space_prefix == 0 {
+        add_space_prefix = 0;
+    }
     let candidates: List<Text> = [
         "<|im_start|>", "<|im_end|>", "<|endoftext|>",
         "<think>", "</think>",
@@ -7284,7 +7797,12 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<To
         "<|image_pad|>", "<|video_pad|>",
         "<tool_call>", "</tool_call>",
         "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
-        "<|repo_name|>", "<|file_sep|>"
+        "<|repo_name|>", "<|file_sep|>",
+        "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>",
+        "<|end_header_id|>", "<|eot_id|>", "<|eom_id|>", "<|python_tag|>",
+        "<|finetune_right_pad_id|>",
+        "<s>", "</s>", "<unk>", "<pad>", "[INST]", "[/INST]",
+        "[TOOL_CALLS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"
     ];
     let sn: List<Text> = [];
     let si: List<Integer> = [];
@@ -7304,7 +7822,14 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Result<To
         vocab: vocab,
         b2u: b2u,
         special_names: sn,
-        special_ids: si
+        special_ids: si,
+        is_spm: is_spm,
+        spm_scores_bits: spm_scores_bits,
+        byte_ids: byte_ids,
+        pre_llama3: pre_llama3,
+        auto_bos: auto_bos,
+        bos_id: meta.bos_id,
+        add_space_prefix: add_space_prefix
     });
 }
 
@@ -7445,10 +7970,18 @@ fn tc_encode_plain(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
             i = k2;
             continue;
         }
-        // 3. \p{N}
+        // 3. \p{N}{1,3} for llama-bpe, \p{N} otherwise
         if tc_is_digit(b) {
-            tc_append_chunk(tok, bytes, i, i + 1, out)?;
-            i = i + 1;
+            let kd = i + 1;
+            if tok.pre_llama3 != 0 {
+                let cnt = 1;
+                while kd < n && cnt < 3 && tc_is_digit(bytes[kd]) {
+                    kd = kd + 1;
+                    cnt = cnt + 1;
+                }
+            }
+            tc_append_chunk(tok, bytes, i, kd, out)?;
+            i = kd;
             continue;
         }
         // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
@@ -7520,7 +8053,334 @@ fn tc_encode_plain(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
     return Ok(out);
 }
 
+fn tc_append_ids(out: List<Integer>, ids: List<Integer>) -> Boolean {
+    let k = 0;
+    while k < std::list::len(ids) {
+        std::list::push(out, ids[k]);
+        k = k + 1;
+    }
+    return true;
+}
+
+fn spm_better(sa: Real, la: Integer, sb: Real, lb: Integer) -> Boolean {
+    if sa > sb {
+        return true;
+    }
+    if sa < sb {
+        return false;
+    }
+    return la < lb;
+}
+
+fn spm_push(hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer, score: Real, left: Integer, right: Integer, size: Integer) -> Integer {
+    let idx = hsize;
+    if idx < std::list::len(hs) {
+        std::list::set(hs, idx, score);
+        std::list::set(hl, idx, left);
+        std::list::set(hr, idx, right);
+        std::list::set(hz, idx, size);
+    } else {
+        std::list::push(hs, score);
+        std::list::push(hl, left);
+        std::list::push(hr, right);
+        std::list::push(hz, size);
+    }
+    let n = idx + 1;
+    let cur = idx;
+    let bubbling = true;
+    while bubbling && cur > 0 {
+        let par = (cur - 1) / 2;
+        let cs = std::list::get(hs, cur);
+        let cl = std::list::get(hl, cur);
+        let cr = std::list::get(hr, cur);
+        let cz = std::list::get(hz, cur);
+        let ps = std::list::get(hs, par);
+        let pl = std::list::get(hl, par);
+        if spm_better(cs, cl, ps, pl) {
+            let pr = std::list::get(hr, par);
+            let pz = std::list::get(hz, par);
+            std::list::set(hs, par, cs);
+            std::list::set(hl, par, cl);
+            std::list::set(hr, par, cr);
+            std::list::set(hz, par, cz);
+            std::list::set(hs, cur, ps);
+            std::list::set(hl, cur, pl);
+            std::list::set(hr, cur, pr);
+            std::list::set(hz, cur, pz);
+            cur = par;
+        } else {
+            bubbling = false;
+        }
+    }
+    return n;
+}
+
+struct SpmPop {
+    score: Real,
+    left: Integer,
+    right: Integer,
+    size: Integer,
+    hsize: Integer
+}
+
+fn spm_pop(hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer) -> SpmPop {
+    let ts = std::list::get(hs, 0);
+    let tl = std::list::get(hl, 0);
+    let tr = std::list::get(hr, 0);
+    let tz = std::list::get(hz, 0);
+    let n = hsize - 1;
+    if n > 0 {
+        let ls = std::list::get(hs, n);
+        let ll = std::list::get(hl, n);
+        let lr = std::list::get(hr, n);
+        let lz = std::list::get(hz, n);
+        std::list::set(hs, 0, ls);
+        std::list::set(hl, 0, ll);
+        std::list::set(hr, 0, lr);
+        std::list::set(hz, 0, lz);
+        let cur = 0;
+        let sinking = true;
+        while sinking {
+            let l = cur * 2 + 1;
+            if l >= n {
+                sinking = false;
+            } else {
+                let r = l + 1;
+                let best = l;
+                if r < n && spm_better(std::list::get(hs, r), std::list::get(hl, r), std::list::get(hs, l), std::list::get(hl, l)) {
+                    best = r;
+                }
+                if spm_better(std::list::get(hs, best), std::list::get(hl, best), std::list::get(hs, cur), std::list::get(hl, cur)) {
+                    let as0 = std::list::get(hs, cur);
+                    let al = std::list::get(hl, cur);
+                    let ar = std::list::get(hr, cur);
+                    let az = std::list::get(hz, cur);
+                    let bs = std::list::get(hs, best);
+                    let bl = std::list::get(hl, best);
+                    let br = std::list::get(hr, best);
+                    let bz = std::list::get(hz, best);
+                    std::list::set(hs, cur, bs);
+                    std::list::set(hl, cur, bl);
+                    std::list::set(hr, cur, br);
+                    std::list::set(hz, cur, bz);
+                    std::list::set(hs, best, as0);
+                    std::list::set(hl, best, al);
+                    std::list::set(hr, best, ar);
+                    std::list::set(hz, best, az);
+                    cur = best;
+                } else {
+                    sinking = false;
+                }
+            }
+        }
+    }
+    return record SpmPop { score: ts, left: tl, right: tr, size: tz, hsize: n };
+}
+
+fn spm_try_add(s_text: List<Text>, s_len: List<Integer>, s_alive: List<Integer>, vocab: Text, scores_bits: List<Integer>, hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer, left: Integer, right: Integer) -> Integer {
+    if left < 0 || right < 0 {
+        return hsize;
+    }
+    if s_alive[left] == 0 || s_alive[right] == 0 {
+        return hsize;
+    }
+    let txt = s_text[left] + s_text[right];
+    let id = -1;
+    match std::map::get(vocab, txt) {
+        case Ok(v): { id = std::math::to_int(v); }
+        case Error(_): { id = -1; }
+    }
+    if id < 0 || id >= std::list::len(scores_bits) {
+        return hsize;
+    }
+    let score = std::bits::f32_from_bits(scores_bits[id]);
+    let sz = s_len[left] + s_len[right];
+    return spm_push(hs, hl, hr, hz, hsize, score, left, right, sz);
+}
+
+fn tc_encode_spm_segment(tok: Tokenizer, text: Text, add_prefix: Boolean) -> Result<List<Integer>, Text> {
+    let bytes: List<Integer> = [];
+    if std::text::length(text) > 0 {
+        match std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(text)) {
+            case Ok(bs): { bytes = bs; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+    }
+    let norm: List<Integer> = [];
+    if add_prefix && tok.add_space_prefix != 0 {
+        std::list::push(norm, 226);
+        std::list::push(norm, 150);
+        std::list::push(norm, 129);
+    }
+    let bi = 0;
+    while bi < std::list::len(bytes) {
+        if bytes[bi] == 32 {
+            std::list::push(norm, 226);
+            std::list::push(norm, 150);
+            std::list::push(norm, 129);
+        } else {
+            std::list::push(norm, bytes[bi]);
+        }
+        bi = bi + 1;
+    }
+    let s_text: List<Text> = [];
+    let s_len: List<Integer> = [];
+    let s_alive: List<Integer> = [];
+    let s_prev: List<Integer> = [];
+    let s_next: List<Integer> = [];
+    let nsym = 0;
+    let off = 0;
+    let nbytes = std::list::len(norm);
+    while off < nbytes {
+        let b0 = norm[off];
+        let clen = 1;
+        if b0 >= 240 {
+            clen = 4;
+        } else if b0 >= 224 {
+            clen = 3;
+        } else if b0 >= 192 {
+            clen = 2;
+        }
+        if off + clen > nbytes {
+            clen = 1;
+        }
+        let chunk: List<Integer> = [];
+        let j = 0;
+        while j < clen {
+            std::list::push(chunk, norm[off + j]);
+            j = j + 1;
+        }
+        let piece = "";
+        match std::crypto::base64url_decode(std::crypto::base64url_encode_bytes(chunk)) {
+            case Ok(t): { piece = t; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+        std::list::push(s_text, piece);
+        std::list::push(s_len, clen);
+        std::list::push(s_alive, 1);
+        std::list::push(s_prev, nsym - 1);
+        std::list::push(s_next, -1);
+        if nsym > 0 {
+            std::list::set(s_next, nsym - 1, nsym);
+        }
+        nsym = nsym + 1;
+        off = off + clen;
+    }
+    let hs: List<Real> = [];
+    let hl: List<Integer> = [];
+    let hr: List<Integer> = [];
+    let hz: List<Integer> = [];
+    let hsize = 0;
+    let ai = 1;
+    while ai < nsym {
+        hsize = spm_try_add(s_text, s_len, s_alive, tok.vocab, tok.spm_scores_bits, hs, hl, hr, hz, hsize, ai - 1, ai);
+        ai = ai + 1;
+    }
+    while hsize > 0 {
+        let item = spm_pop(hs, hl, hr, hz, hsize);
+        hsize = item.hsize;
+        let left = item.left;
+        let right = item.right;
+        if s_alive[left] != 0 && s_alive[right] != 0 && s_len[left] + s_len[right] == item.size && s_next[left] == right {
+            let merged = s_text[left] + s_text[right];
+            std::list::set(s_text, left, merged);
+            std::list::set(s_len, left, s_len[left] + s_len[right]);
+            std::list::set(s_alive, right, 0);
+            let nxt = s_next[right];
+            std::list::set(s_next, left, nxt);
+            if nxt >= 0 {
+                std::list::set(s_prev, nxt, left);
+            }
+            let prevl = s_prev[left];
+            hsize = spm_try_add(s_text, s_len, s_alive, tok.vocab, tok.spm_scores_bits, hs, hl, hr, hz, hsize, prevl, left);
+            hsize = spm_try_add(s_text, s_len, s_alive, tok.vocab, tok.spm_scores_bits, hs, hl, hr, hz, hsize, left, nxt);
+        }
+    }
+    let out: List<Integer> = [];
+    let ci = 0;
+    while ci >= 0 && ci < nsym {
+        if s_alive[ci] != 0 {
+            let txt = s_text[ci];
+            let id = -1;
+            match std::map::get(tok.vocab, txt) {
+                case Ok(v): { id = std::math::to_int(v); }
+                case Error(_): { id = -1; }
+            }
+            if id >= 0 {
+                std::list::push(out, id);
+            } else {
+                match std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(txt)) {
+                    case Ok(ub): {
+                        let bj = 0;
+                        while bj < std::list::len(ub) {
+                            let bid = tok.byte_ids[ub[bj]];
+                            if bid < 0 {
+                                return Error("tokenizer: SentencePiece byte fallback token is missing");
+                            }
+                            std::list::push(out, bid);
+                            bj = bj + 1;
+                        }
+                    }
+                    case Error(e): { return Error("tokenizer: " + e); }
+                }
+            }
+        }
+        ci = s_next[ci];
+    }
+    return Ok(out);
+}
+
+fn tc_encode_spm(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    let out: List<Integer> = [];
+    if tok.auto_bos != 0 && tok.bos_id >= 0 {
+        std::list::push(out, tok.bos_id);
+    }
+    let rem = text;
+    let prev_special = true;
+    while std::text::length(rem) > 0 {
+        let best_pos = -1;
+        let best_idx = -1;
+        let best_name = "";
+        let si = 0;
+        while si < std::list::len(tok.special_names) {
+            let name = tok.special_names[si];
+            match std::text::index_of(rem, name) {
+                case Ok(p): {
+                    if best_pos < 0 || p < best_pos {
+                        best_pos = p;
+                        best_idx = si;
+                        best_name = name;
+                    }
+                }
+                case Error(_): { }
+            }
+            si = si + 1;
+        }
+        if best_pos < 0 {
+            let ids = tc_encode_spm_segment(tok, rem, prev_special)?;
+            let _a = tc_append_ids(out, ids);
+            prev_special = false;
+            rem = "";
+        } else {
+            if best_pos > 0 {
+                let prefix = std::text::slice(rem, 0, best_pos);
+                let ids = tc_encode_spm_segment(tok, prefix, prev_special)?;
+                let _a = tc_append_ids(out, ids);
+                prev_special = false;
+            }
+            std::list::push(out, tok.special_ids[best_idx]);
+            prev_special = true;
+            let skip = best_pos + std::text::length(best_name);
+            rem = std::text::slice(rem, skip, std::text::length(rem));
+        }
+    }
+    return Ok(out);
+}
+
 fn tc_encode(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    if tok.is_spm != 0 {
+        return tc_encode_spm(tok, text);
+    }
     let out: List<Integer> = [];
     let rem = text;
     while std::text::length(rem) > 0 {
@@ -7563,6 +8423,13 @@ fn tc_encode(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
             std::list::push(out, tok.special_ids[best_idx]);
             let skip = best_pos + std::text::length(best_name);
             rem = std::text::slice(rem, skip, std::text::length(rem));
+        }
+    }
+    if tok.auto_bos != 0 && tok.bos_id >= 0 {
+        if std::list::len(out) == 0 || out[0] != tok.bos_id {
+            let nb: List<Integer> = [tok.bos_id];
+            let _a = tc_append_ids(nb, out);
+            return Ok(nb);
         }
     }
     return Ok(out);
@@ -7899,11 +8766,46 @@ fn detok_cp_to_byte(cp: Integer) -> Integer {
     return -1;
 }
 
-fn detok_token_bytes(mm: Integer, offsets: List<Integer>, id: Integer) -> Result<List<Integer>, Text> {
+fn detok_hex_val(b: Integer) -> Integer {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 87;
+    }
+    return -1;
+}
+
+fn detok_token_bytes(mm: Integer, offsets: List<Integer>, id: Integer, tok_model: Text) -> Result<List<Integer>, Text> {
     let raw = gguf::token_text(mm, offsets, id)?;
     let enc = std::crypto::base64url_encode(raw);
     let ub = std::crypto::base64url_decode_bytes(enc)?;
     let out: List<Integer> = [];
+    if tok_model == "llama" {
+        let n = std::list::len(ub);
+        if n == 6 && ub[0] == 60 && ub[1] == 48 && ub[2] == 120 && ub[5] == 62 {
+            let hi = detok_hex_val(ub[3]);
+            let lo = detok_hex_val(ub[4]);
+            if hi >= 0 && lo >= 0 {
+                std::list::push(out, hi * 16 + lo);
+                return Ok(out);
+            }
+        }
+        let i = 0;
+        while i < n {
+            if i + 2 < n && ub[i] == 226 && ub[i + 1] == 150 && ub[i + 2] == 129 {
+                std::list::push(out, 32);
+                i = i + 3;
+            } else {
+                std::list::push(out, ub[i]);
+                i = i + 1;
+            }
+        }
+        return Ok(out);
+    }
     let n = std::list::len(ub);
     let i = 0;
     while i < n {
@@ -8145,7 +9047,7 @@ fn prompt_ids_for(name: Text) -> Result<List<Integer>, Text> {
 // `k` continuation tokens from the matched history to `drafts` (stopping
 // before EOS). Returns the matched n-gram length (0 when no match).
 // `drafts` is truncated in place so the decode hot loop reuses its storage.
-fn lookup_fill_drafts(tokens: List<Integer>, k: Integer, n_max: Integer, window: Integer, drafts: List<Integer>) -> Integer {
+fn lookup_fill_drafts(tokens: List<Integer>, k: Integer, n_max: Integer, window: Integer, drafts: List<Integer>, stop_ids: List<Integer>) -> Integer {
     let _d0 = std::list::truncate(drafts, 0);
     let total = std::list::len(tokens);
     if k < 1 || total < 2 {
@@ -8187,7 +9089,7 @@ fn lookup_fill_drafts(tokens: List<Integer>, k: Integer, n_max: Integer, window:
                 let stopped = false;
                 while i < stop_at && !stopped {
                     let tok = tokens[i];
-                    if tok == 151645 {
+                    if is_stop_id(stop_ids, tok) {
                         stopped = true;
                     } else {
                         std::list::push(drafts, tok);
@@ -8450,30 +9352,14 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer, with_head: Boolean) -> 
     }
     let eps = std::bits::f32_from_bits(st.eps_bits);
     let scale = 1.0 / std::math::sqrt(std::math::to_real(st.head_dim));
-    let rope_wg = (batch * ((st.n_embd / 2) + st.kv_dim) + 127) / 128;
+    let rope_wg = (batch * ((st.q_dim / 2) + st.kv_dim) + 127) / 128;
     let swiglu_n = batch * st.n_ff;
     let swiglu_wg = (swiglu_n + 63) / 64;
     let layer = 0;
     while layer < st.n_layer {
-        let qkind = 12;
-        let kkind = 12;
-        let vkind = 12;
-        let qm = st.qkv_mode[layer];
-        if qm == 0 {
-            qkind = 8;
-            kkind = 8;
-            vkind = 8;
-        } else if qm == 1 {
-            qkind = 12;
-            kkind = 12;
-            vkind = 12;
-        } else if qm == 2 {
-            qkind = 12;
-            kkind = 12;
-            vkind = 14;
-        } else {
-            return Error("batch: unsupported qkv layer mode");
-        }
+        let qkind = st.q_kind[layer];
+        let kkind = st.k_kind[layer];
+        let vkind = st.v_kind[layer];
         let okind = st.o_kind[layer];
         let ffkind = 12;
         if st.ff_mode[layer] == 0 {
@@ -8492,13 +9378,13 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer, with_head: Boolean) -> 
         std::gpu::cmd_barrier(cmd)?;
 
         // 2. Batched Q/K/V projections with their biases.
-        dispatch_batch_matmul(st, b, cmd, qkind, st.q_w[layer], b.norm_batch, b.q_batch, st.n_embd, st.n_embd, 1, batch, st.q_b[layer], st.n_embd, st.n_embd)?;
+        dispatch_batch_matmul(st, b, cmd, qkind, st.q_w[layer], b.norm_batch, b.q_batch, st.q_dim, st.n_embd, 1, batch, st.q_b[layer], st.n_embd, st.q_dim)?;
         dispatch_batch_matmul(st, b, cmd, kkind, st.k_w[layer], b.norm_batch, b.k_batch, st.kv_dim, st.n_embd, 1, batch, st.k_b[layer], st.n_embd, st.kv_dim)?;
         dispatch_batch_matmul(st, b, cmd, vkind, st.v_w[layer], b.norm_batch, b.v_batch, st.kv_dim, st.n_embd, 1, batch, st.v_b[layer], st.n_embd, st.kv_dim)?;
         std::gpu::cmd_barrier(cmd)?;
 
         // 3. Batched RoPE + KV cache store.
-        push::u32_le(st.push32, 0, st.n_embd)?;
+        push::u32_le(st.push32, 0, st.q_dim)?;
         push::u32_le(st.push32, 4, st.kv_dim)?;
         push::u32_le(st.push32, 8, st.head_dim)?;
         push::u32_le(st.push32, 12, 0)?;
@@ -8524,13 +9410,13 @@ fn record_batch_cmd(st: State, b: Batch, batch: Integer, with_head: Boolean) -> 
         push::u32_le(st.push32, 12, st.kv_dim)?;
         push::u32_le(st.push32, 16, 0)?;
         push::u32_le(st.push32, 20, st.capacity)?;
-        push::u32_le(st.push32, 24, st.n_embd)?;
+        push::u32_le(st.push32, 24, st.q_dim)?;
         push::f32_le(st.push32, 28, scale)?;
         std::gpu::cmd_dispatch(cmd, b.sh_attn, [b.q_batch, st.kv_keys_layers[layer], st.kv_values_layers[layer], st.pages, b.scores_batch, b.attn_batch, b.bparams_buf], [st.n_head_kv, batch, 1], st.push32)?;
         std::gpu::cmd_barrier(cmd)?;
 
         // 5. Batched attention output projection + residual.
-        dispatch_batch_matmul(st, b, cmd, okind, st.o_w[layer], b.attn_batch, b.x_batch, st.n_embd, st.n_embd, 2, batch, 0, st.n_embd, st.n_embd)?;
+        dispatch_batch_matmul(st, b, cmd, okind, st.o_w[layer], b.attn_batch, b.x_batch, st.n_embd, st.q_dim, 2, batch, 0, st.q_dim, st.n_embd)?;
         std::gpu::cmd_barrier(cmd)?;
 
         // 6. RMSNorm(ffn_norm) for every token in the batch.
@@ -9098,11 +9984,18 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
 
     let meta = validate_model(g)?;
     let out_kind = meta.out_kind;
-    let i_out = require_tensor(g.names, "output.weight")?;
+    let i_out = gguf::find_tensor(g.names, "output.weight");
+    if i_out < 0 {
+        if g.arch_llama == 0 {
+            return Error("missing tensor: output.weight");
+        }
+        i_out = require_tensor(g.names, "token_embd.weight")?;
+    }
     let i_onorm = require_tensor(g.names, "output_norm.weight")?;
+    let stop_ids = stop_token_ids(mm, g);
 
     let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, false, kv_dtype, device)?;
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, false, g.arch_llama != 0, kv_dtype, device)?;
     print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(sh.count))));
     let bf = alloc_bufs(g, g.n_layer, capacity, positions, kv_dtype, kv_sinks, kv_window, device)?;
     let ld = upload_layer_range(mm, g, 0, g.n_layer, device)?;
@@ -9139,7 +10032,7 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
             er_ready = record EmbedRes { shader: esh, emb_buf: eb, tok_buf: tb, tok_host: th };
         }
     }
-    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out, device, er_ready, default_moe_data(g, bf, sh));
+    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, logits_buf, argmax_out, device, er_ready, default_moe_data(g, bf, sh), stop_ids);
     let fwd_cmd = record_forward(st, true)?;
     std::gpu::cmd_submit_wait(fwd_cmd)?;
     print(std::text::concat(label, "replayable_forward_cmds: 1"));
@@ -9174,8 +10067,9 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
 
     let meta = validate_model(g)?;
     let out_kind = meta.out_kind;
+    let stop_ids: List<Integer> = [151645];
     let need = scan_needs(g);
-    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, true, kv_dtype, device)?;
+    let sh = load_shader_set(spv_dir, argmax_spv, need.q8, need.q4, need.q6, true, false, kv_dtype, device)?;
     print(std::text::concat(label, std::text::concat("shaders_loaded: ", std::text::from_int(sh.count))));
     let bf = alloc_bufs(g, layer_end - layer_start, capacity, positions, kv_dtype, kv_sinks, kv_window, device)?;
     let ld = upload_layer_range_moe(mm, g, layer_start, layer_end, device)?;
@@ -9244,7 +10138,7 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
         k_kind: ld.k_kind,
         v_kind: ld.v_kind
     };
-    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, out_logits, out_argmax, device, er, md);
+    let st = make_state(g, meta, mm, capacity, positions, kv_dtype, kv_sinks, kv_window, sh, bf, ld, out_norm, out_w, out_logits, out_argmax, device, er, md, stop_ids);
     let split_head = profile_head && with_head;
     let head_cmd = 0;
     if split_head {
@@ -9346,7 +10240,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         }
         let pmm = std::bytes::from_mmap(model_path)?;
         let pg = gguf::parse(pmm)?;
-        let tok_static = tc_build(pmm, pg.metadata_count, pg.token_offsets)?;
+        let tok_static = tc_build(pmm, pg.metadata_count, pg.token_offsets, 0)?;
         static_prompt = tc_encode(tok_static, ptext)?;
         std::bytes::free(pmm)?;
     }
@@ -9464,11 +10358,18 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         vocab: "",
         b2u: empty_ts,
         special_names: empty_ts,
-        special_ids: empty_is
+        special_ids: empty_is,
+        is_spm: 0,
+        spm_scores_bits: empty_is,
+        byte_ids: empty_is,
+        pre_llama3: 0,
+        auto_bos: 0,
+        bos_id: -1,
+        add_space_prefix: 1
     };
     let tok_ctx = tok_ctx_q;
     if serve_mode {
-        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets)?;
+        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets, g.arch_llama)?;
     }
     let load_ms_total = std::math::round(std::math::to_real(t_load_end - t_start) / 1000000.0) / 1000.0;
     let listener = "";
@@ -9686,7 +10587,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 running = false;
             } else {
                 std::list::push(generated, tok);
-                let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok, g.tok_model)?;
                 let acc = detok_accumulate(gen_pending, tbytes)?;
                 gen_pending = acc.pending;
                 if acc.has_piece {
@@ -9890,10 +10791,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         if std::text::length(ptext) == 0 {
             return Error("prompt text is empty");
         }
-        let tok_static = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets)?;
+        let tok_static = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
         static_prompt = tc_encode(tok_static, ptext)?;
     }
-    std::bytes::free(probe_mm)?;
     let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
     let prompt: List<Integer> = [];
     if serve_mode {
@@ -9901,13 +10801,30 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     } else if has_static_text {
         prompt = static_prompt;
     } else if pname_trim == "needle" || pname_trim == "needle-recall" {
+        if probe_g.arch_llama != 0 {
+            return Error("NEEDLE prompt is not supported for llama models; use P1, P2 or --prompt-text");
+        }
         let target = args.prompt_len;
         if target <= 0 {
             target = 3072;
         }
         prompt = needle_prompt_ids(target);
     } else {
-        let base_prompt = prompt_ids_for(args.prompt_name)?;
+        let base_prompt: List<Integer> = [];
+        if probe_g.arch_llama != 0 {
+            let ptext_llama = "";
+            if pname_trim == "p1" || pname_trim == "the capital of france is" {
+                ptext_llama = "The capital of France is";
+            } else if pname_trim == "p2" || pname_trim == "fn fibonacci(n: u64) -> u64 {" {
+                ptext_llama = "fn fibonacci(n: u64) -> u64 {";
+            } else {
+                return Error("unknown --prompt (use P1 or P2)");
+            }
+            let tok_llama = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
+            base_prompt = tc_encode(tok_llama, ptext_llama)?;
+        } else {
+            base_prompt = prompt_ids_for(args.prompt_name)?;
+        }
         let base_len = std::list::len(base_prompt);
         if args.prompt_len > 0 {
             let expanded: List<Integer> = [];
@@ -9921,6 +10838,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             prompt = base_prompt;
         }
     }
+    std::bytes::free(probe_mm)?;
     let prompt_len = std::list::len(prompt);
     let positions = 32;
     if serve_mode {
@@ -10277,10 +11195,17 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         vocab: "",
         b2u: empty_ts,
         special_names: empty_ts,
-        special_ids: empty_is
+        special_ids: empty_is,
+        is_spm: 0,
+        spm_scores_bits: empty_is,
+        byte_ids: empty_is,
+        pre_llama3: 0,
+        auto_bos: 0,
+        bos_id: -1,
+        add_space_prefix: 1
     };
     if serve_mode {
-        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets)?;
+        tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets, g.arch_llama)?;
     }
     let load_ms_total = std::math::round(std::math::to_real(t_load_end - t_start) / 1000000.0) / 1000.0;
     let listener = "";
@@ -10570,12 +11495,12 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             // Emit the pending greedy token when the KV frontier is caught up.
             if fed == std::list::len(all_tokens) {
                 let tok = pending;
-                if tok == 151645 {
+                if is_stop_id(st.stop_ids, tok) {
                     running = false;
                 } else {
                     std::list::push(generated, tok);
                     std::list::push(all_tokens, tok);
-                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok, g.tok_model)?;
                     let acc = detok_accumulate(gen_pending, tbytes)?;
                     gen_pending = acc.pending;
                     if acc.has_piece {
@@ -10599,7 +11524,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 }
                 let d = 0;
                 if k_eff > 0 {
-                    let _match = lookup_fill_drafts(all_tokens, k_eff, lookup_n, 8192, drafts);
+                    let _match = lookup_fill_drafts(all_tokens, k_eff, lookup_n, 8192, drafts, st.stop_ids);
                     d = std::list::len(drafts);
                 } else {
                     let _d0 = std::list::truncate(drafts, 0);
@@ -10652,12 +11577,12 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     let ei = 0;
                     while ei < accepted && !stopped {
                         let tok = drafts[ei];
-                        if tok == 151645 {
+                        if is_stop_id(st.stop_ids, tok) {
                             stopped = true;
                         } else {
                             std::list::push(generated, tok);
                             std::list::push(all_tokens, tok);
-                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok, g.tok_model)?;
                             let acc = detok_accumulate(gen_pending, tbytes)?;
                             gen_pending = acc.pending;
                             if acc.has_piece {
@@ -10671,12 +11596,12 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                         ei = ei + 1;
                     }
                     if !stopped {
-                        if next_tok == 151645 {
+                        if is_stop_id(st.stop_ids, next_tok) {
                             stopped = true;
                         } else {
                             std::list::push(generated, next_tok);
                             std::list::push(all_tokens, next_tok);
-                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, next_tok)?;
+                            let tbytes = detok_token_bytes(st.mm, g.token_offsets, next_tok, g.tok_model)?;
                             let acc = detok_accumulate(gen_pending, tbytes)?;
                             gen_pending = acc.pending;
                             if acc.has_piece {
@@ -10705,11 +11630,11 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         let current_index = first_index;
         while step < max_tokens && running {
             let tok = current_index;
-            if tok == 151645 {
+            if is_stop_id(st.stop_ids, tok) {
                 running = false;
             } else {
                 std::list::push(generated, tok);
-                let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok, g.tok_model)?;
                 let acc = detok_accumulate(gen_pending, tbytes)?;
                 gen_pending = acc.pending;
                 if acc.has_piece {
@@ -10872,7 +11797,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 }
                 if predicted == drafts[ci] {
                     accepted = accepted + 1;
-                    if drafts[ci] == 151645 {
+                    if is_stop_id(st.stop_ids, drafts[ci]) {
                         stop_in_draft = true;
                         decided = true;
                     }
@@ -10898,12 +11823,12 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             let ei = 0;
             while ei < accepted && !stopped {
                 let tok = drafts[ei];
-                if tok == 151645 {
+                if is_stop_id(st.stop_ids, tok) {
                     stopped = true;
                 } else {
                     std::list::push(generated, tok);
                     std::list::push(all_tokens, tok);
-                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok)?;
+                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, tok, g.tok_model)?;
                     let acc = detok_accumulate(gen_pending, tbytes)?;
                     gen_pending = acc.pending;
                     if acc.has_piece {
@@ -10917,12 +11842,12 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 ei = ei + 1;
             }
             if !stopped && !stop_in_draft {
-                if next_token == 151645 {
+                if is_stop_id(st.stop_ids, next_token) {
                     stopped = true;
                 } else {
                     std::list::push(generated, next_token);
                     std::list::push(all_tokens, next_token);
-                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, next_token)?;
+                    let tbytes = detok_token_bytes(st.mm, g.token_offsets, next_token, g.tok_model)?;
                     let acc = detok_accumulate(gen_pending, tbytes)?;
                     gen_pending = acc.pending;
                     if acc.has_piece {

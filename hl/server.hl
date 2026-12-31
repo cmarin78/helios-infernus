@@ -9,6 +9,8 @@
 // Effects: net (listener + runner socket), sys (runner process, signals),
 // fs (startup validation and runner socket cleanup), time (timestamps).
 
+import gguf;
+
 struct ServerConfig {
     host: Text,
     port: Integer,
@@ -26,7 +28,8 @@ struct ServerConfig {
     lookup_n: Integer,
     split_device: Integer,
     split_layer: Integer,
-    no_prefix_cache: Boolean
+    no_prefix_cache: Boolean,
+    chat_template: Text
 }
 
 struct GenOptions {
@@ -172,6 +175,37 @@ fn map_text(request: Text, key: Text) -> Text {
     return out;
 }
 
+fn resolve_chat_template(model_path: Text) -> Text with fs {
+    let out = "chatml";
+    match std::bytes::from_mmap(model_path) {
+        case Ok(mm): {
+            match gguf::parse(mm) {
+                case Ok(g): {
+                    if g.arch_llama != 0 {
+                        let name = std::text::to_lower(basename(model_path));
+                        let names: List<Text> = ["<|start_header_id|>", "<|eot_id|>", "[INST]"];
+                        let ids = gguf::find_token_ids(mm, g.token_offsets, names);
+                        let has_l3 = ids[0] >= 0 && ids[1] >= 0;
+                        let name_l3 = std::text::contains(name, "llama-3") || std::text::contains(name, "llama3");
+                        if has_l3 || name_l3 {
+                            out = "llama3";
+                        } else if std::text::contains(name, "mistral") || std::text::contains(name, "devstral") || std::text::contains(name, "mixtral") || ids[2] >= 0 {
+                            out = "mistral";
+                        }
+                    }
+                }
+                case Error(_e): { }
+            }
+            match std::bytes::free(mm) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        case Error(_e): { }
+    }
+    return out;
+}
+
 fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let host = "127.0.0.1";
     let port = 18090;
@@ -190,6 +224,7 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     let split_device = -1;
     let split_layer = -1;
     let no_prefix_cache = false;
+    let chat_template = "auto";
     let split_device_set = false;
     let split_layer_set = false;
     let argv = std::env::args();
@@ -296,6 +331,15 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
                 case Ok(v): { split_layer = v; split_layer_set = true; }
                 case Error(e): { return Error("bad --split-layer: " + e); }
             }
+        } else if a == "--chat-template" {
+            i = i + 1;
+            if i >= n { return Error("missing value for --chat-template"); }
+            let v = std::list::get(argv, i);
+            if v == "auto" || v == "chatml" || v == "llama3" || v == "mistral" {
+                chat_template = v;
+            } else {
+                return Error("--chat-template must be auto, chatml, llama3 or mistral: " + v);
+            }
         } else {
             return Error("unknown argument: " + a);
         }
@@ -373,6 +417,9 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     if !std::filesystem::exists(runner_path) {
         return Error("runner binary not found: " + runner_path);
     }
+    if chat_template == "auto" {
+        chat_template = resolve_chat_template(model_path);
+    }
     return Ok(record ServerConfig {
         host: host,
         port: port,
@@ -390,7 +437,8 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
         lookup_n: lookup_n,
         split_device: split_device,
         split_layer: split_layer,
-        no_prefix_cache: no_prefix_cache
+        no_prefix_cache: no_prefix_cache,
+        chat_template: chat_template
     });
 }
 
@@ -579,7 +627,7 @@ fn parse_enable_thinking(body: Text) -> Result<Boolean, Text> {
     return Ok(enabled);
 }
 
-fn extract_chat_prompt(body: Text, enable_thinking: Boolean) -> Result<Text, Text> {
+fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text, tools_text: Text) -> Result<Text, Text> {
     let messages_raw = "";
     match std::json::get(body, "messages") {
         case Ok(v): { messages_raw = v; }
@@ -589,6 +637,18 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean) -> Result<Text, Tex
         return Error("messages must be an array");
     }
     let prompt = "";
+    let system_text = "";
+    let first_user = true;
+    if chat_template == "llama3" {
+        prompt = "<|begin_of_text|>";
+        if tools_text != "" {
+            prompt = prompt + "<|start_header_id|>system<|end_header_id|>\n\n" + tools_text + "<|eot_id|>";
+        }
+    } else if chat_template == "mistral" {
+        if tools_text != "" {
+            system_text = tools_text;
+        }
+    }
     let count = 0;
     let i = 0;
     let more = true;
@@ -620,7 +680,33 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean) -> Result<Text, Tex
             if content == "" {
                 return Error("message content must not be empty");
             }
-            prompt = prompt + "<|im_start|>" + msg_role + "\n" + content + "<|im_end|>\n";
+            if chat_template == "llama3" {
+                prompt = prompt + "<|start_header_id|>" + msg_role + "<|end_header_id|>\n\n" + content + "<|eot_id|>";
+            } else if chat_template == "mistral" {
+                if msg_role == "system" {
+                    if system_text == "" {
+                        system_text = content;
+                    } else {
+                        system_text = system_text + "\n\n" + content;
+                    }
+                } else if msg_role == "assistant" {
+                    prompt = prompt + " " + content + "</s>";
+                } else {
+                    if first_user {
+                        if system_text != "" {
+                            prompt = prompt + "[INST] " + system_text + "\n\n" + content + " [/INST]";
+                            system_text = "";
+                        } else {
+                            prompt = prompt + "[INST] " + content + " [/INST]";
+                        }
+                        first_user = false;
+                    } else {
+                        prompt = prompt + "[INST] " + content + " [/INST]";
+                    }
+                }
+            } else {
+                prompt = prompt + "<|im_start|>" + msg_role + "\n" + content + "<|im_end|>\n";
+            }
             count = count + 1;
         } else {
             more = false;
@@ -640,8 +726,16 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean) -> Result<Text, Tex
     if count == 0 {
         return Error("messages must be a non-empty array");
     }
-    prompt = prompt + "<|im_start|>assistant\n";
-    if !enable_thinking {
+    if chat_template == "llama3" {
+        prompt = prompt + "<|start_header_id|>assistant<|end_header_id|>\n\n";
+    } else if chat_template == "mistral" {
+        if first_user && system_text != "" {
+            prompt = prompt + "[INST] " + system_text + " [/INST]";
+        }
+    } else {
+        prompt = prompt + "<|im_start|>assistant\n";
+    }
+    if chat_template == "chatml" && !enable_thinking {
         // Exact Qwen3.5 chat-template non-thinking prefill (`<think>\n\n</think>\n\n`);
         // a single newline leaves a stray `</think>` token at generation start.
         prompt = prompt + "<think>\n\n</think>\n\n";
@@ -696,7 +790,7 @@ fn extract_completion_prompt(body: Text) -> Result<Text, Text> {
     return Ok(prompt_raw);
 }
 
-fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
+fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<GenRequest, Text> {
     if std::text::length(body) > 1048576 {
         return Error("request body too large (max 1048576 bytes)");
     }
@@ -726,12 +820,16 @@ fn build_chat_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
         case Ok(v): { enable_thinking = v; }
         case Error(e): { return Error(e); }
     }
+    let tools_text = "";
+    if tools_present && chat_template != "chatml" {
+        tools_text = "You are a helpful assistant. You have access to the following tools. When you need to call a tool, respond ONLY with a JSON object {\"name\": <tool name>, \"arguments\": <arguments>} using the exact argument names and types of the schema. Do not write any other text.\nAvailable tools (JSON schemas):\n" + tools_json;
+    }
     let prompt = "";
-    match extract_chat_prompt(body, enable_thinking) {
+    match extract_chat_prompt(body, enable_thinking, chat_template, tools_text) {
         case Ok(p): { prompt = p; }
         case Error(e): { return Error(e); }
     }
-    if tools_present {
+    if tools_present && chat_template == "chatml" {
         let tool_system = "<|im_start|>system\nYou are a helpful assistant. You have access to the following tools. When you need to call a tool, respond ONLY with a single <tool_call>{\"name\":\"<tool name>\",\"arguments\":{...}}</tool_call> block using the exact argument names and types of the schema. Do not write any other text.\nAvailable tools (JSON schemas):\n" + tools_json + "<|im_end|>\n";
         prompt = tool_system + prompt;
     }
@@ -1675,7 +1773,7 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
         tools_json: "",
         stops: empty_stops
     };
-    match build_chat_request(body, cfg.max_tokens_cap) {
+    match build_chat_request(body, cfg.max_tokens_cap, cfg.chat_template) {
         case Ok(r): { req = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -2268,6 +2366,7 @@ fn serve_main() -> Result<Text, Text> with net, sys, fs, time {
     print("hl-server model: " + cfg.model_path);
     print("hl-server runner: " + cfg.runner_path);
     print("hl-server kv-dtype: " + cfg.kv_dtype);
+    print("hl-server chat-template: " + cfg.chat_template);
     print("hl-server ctx: " + std::text::from_int(cfg.ctx));
     print("hl-server max-tokens cap: " + std::text::from_int(cfg.max_tokens_cap));
     print("hl-server device: " + std::text::from_int(cfg.device));

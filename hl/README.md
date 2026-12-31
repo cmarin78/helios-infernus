@@ -1,3 +1,108 @@
+# Pure Helios (`.hl`) Phase 29 — Universal `llama` Architecture Support (Meta Llama 3.x / Mistral)
+
+`hl/gguf.hl`, `hl/runner.hl`, `hl/server.hl` now accept `general.architecture == "llama"`
+GGUFs (Meta Llama 3.1/3.2/3.3, Mistral 7B / Nemo 12B / Mistral Small 24B / Devstral 24B
+and compatible CodeLlama / LM Studio / Unsloth conversions) and reuse the existing
+dense Vulkan GQA / SwiGLU / NeoX-RoPE kernels. No shader was changed.
+
+## Supported architectures
+
+| Architecture | Runner path | Notes |
+|---|---|---|
+| `qwen2` | dense fused QKV (`qwen2`/Qwen2.5) | `f32`/`f16`/`q8_0` KV, `--lookup` |
+| `qwen3moe` | MoE dual-GPU split | unchanged |
+| `qwen35` | DeltaNet + full-attention hybrid | unchanged |
+| `gemma4` | Gemma4 SWA/MoE | unchanged |
+| `llama` | dense GQA + SwiGLU (new) | `f32`/`f16`/`q8_0` KV, `--lookup`, tied `token_embd` output fallback, `q_dim == n_embd` fused QKV and `q_dim != n_embd` split QKV (`rmsnorm` + matvec + `batch_rope_kv`) |
+
+`llama` metadata parsed: `llama.{block_count, embedding_length, feed_forward_length,
+context_length, attention.head_count, attention.head_count_kv, attention.key_length,
+attention.value_length, attention.layer_norm_rms_epsilon, rope.freq_base,
+rope.dimension_count}`, plus `llama.rope.scaling.{type,factor,original_context_length}`.
+RoPE supports `none`/absent, `linear`, `llama3` smooth frequency scaling and the
+`rope_freqs.weight` F32 factor tensor (used by Llama 3.2 Unsloth/LM Studio GGUFs);
+any other scaling type fails closed at parse time. Partial `rope.dimension_count`
+and head dims other than `64`/`128` fail closed. `Q8_0`, `Q4_K`, `Q6_K` weights are
+accepted; unsupported tensor types error explicitly. `llama` without
+`output.weight` uses `token_embd.weight` as the tied output head.
+
+Tokenizers: GPT-2 byte-level BPE (`tokenizer.ggml.model == "gpt2"`, `pre == "llama-bpe"`,
+degrees `1..3` digit grouping, Llama-3 special tokens `<|begin_of_text|>`,
+`<|start_header_id|>`, `<|end_header_id|>`, `<|eot_id|>`, `<|end_of_text|>`) and
+SentencePiece (`model == "llama"`, `tokenizer.ggml.scores` scored merges, `▁` →
+space, `<0xXX>` byte fallback, BOS emission from `add_bos_token`/`bos_token_id`).
+Detokenization is model-aware: GPT-2 byte-level for Llama 3/Qwen and raw UTF-8 +
+`▁`/`<0xXX>` for SentencePiece. Stop sets include `<|eot_id|>`, `<|end_of_text|>`,
+`<|eom_id|>` and `</s>`/`<|end_of_text|>`-style EOS tokens found in the vocabulary.
+
+## Changes (Phase 29)
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | Accepts `llama` architecture; parses all `llama.*` model/rope metadata; reads `rope_freqs.weight` F32 factors; parses tokenizer model/pre/bos/eos flags; validates rope scaling, head dim and tokenizer limits with explicit errors; adds `find_token_ids`. |
+| `hl/runner.hl` | Zero-initialized bias buffers when `llama` Q/K/V biases are absent; tied `output.weight` fallback; llama RoPE table generator (`rope_freqs.weight`/linear/llama3); split QKV + `batch_rope_kv` path for `q_dim != n_embd` and unsupported fused combos; generalized batched Q/K/V/attention/O strides for `q_dim`; per-model stop-token set; `f16`/`q8_0` KV and `--lookup` on llama; GPT-2 llama3 special tokens/digit grouping and SentencePiece encoder (scored heap merges, byte fallback) + model-aware detokenizer; P1/P2 tokenized from text for llama; explicit error for NEEDLE on llama. |
+| `hl/server.hl` | Adds `--chat-template auto|chatml|llama3|mistral` (default `auto`); auto resolves `llama3` for llama models with `<|start_header_id|>`/`<|eot_id|>` or `llama-3`/`llama3` names, `mistral` for `mistral`/`devstral`/`mixtral` names or `[INST]` vocab, else `chatml`; formats Llama-3 messages with `<|begin_of_text|>` headers and `<|eot_id|>` ends, Mistral with `[INST] … [/INST]` folding system into the first user turn; keeps Qwen `chatml` byte-identical. |
+| `hl/README.md`, `hl/README_SERVER.md` | This section, supported architectures and `--chat-template` documentation. |
+
+## Chat templates (`hl/server.hl`)
+
+- `llama3`: `<|begin_of_text|><|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per message, then `<|start_header_id|>assistant<|end_header_id|>\n\n`.
+- `mistral`: `[INST] {content} [/INST]` per user turn (system folded into the first user turn as `system\n\nuser`), assistant turns as ` {content}</s>`; the runner adds the SentencePiece `<s>` BOS from `add_bos_token`.
+- `chatml`: existing Qwen `<|im_start|>role\ncontent<|im_end|>\n` and assistant prefill, byte-identical for Qwen models.
+
+## Verified (Phase 29)
+
+Model: `Llama-3.2-1B-Instruct-Q4_K_M.gguf` (Unsloth, `807,694,368 B`,
+sha256 `3f5a22...862dcc1`): `general.architecture = llama`, 16 layers,
+`n_embd = 2048`, `n_ff = 8192`, 32 heads / 8 KV heads, `head_dim = 64`,
+vocab `128256`, `rope.freq_base = 500000`, `rope_freqs.weight` F32[32],
+`tokenizer.ggml.model = gpt2`, `pre = llama-bpe`, `bos = 128000`,
+`eos = 128009` (`<|eot_id|>`), `add_bos_token = true`, no `output.weight`
+(tied `token_embd` Q6_K head).
+
+| Check | Result |
+|---|---|
+| `P1` greedy 32 tokens vs `llama.cpp` b12284 CUDA | exact text + exact 32 token IDs (`12366, 13, 578, 6864, 315, 9822, 374, ...`) |
+| `P2` greedy 32 tokens vs `llama.cpp` b12284 CUDA | exact text + exact 32 token IDs (`720, 262, 422, 308, 2717, 220, 15, ...`) |
+| Llama 1B `P1` 64 tok, `ctx 8192`, `kv-dtype f16` | prefill `235.37 tok/s`, decode `278.84 tok/s`, `kv_bytes_alloc = 256 MiB`, peak GPU used `1211 MiB` (idle `157 MiB`) |
+| Llama 1B `P1` 64 tok, `ctx 8192`, `kv-dtype q8_0` | prefill `233.34 tok/s`, decode `274.72 tok/s`, `kv_bytes_alloc = 144 MiB`, peak GPU used `1099 MiB`; 64 generated IDs identical to `f16` |
+| Llama 1B `P2` 64 tok `--lookup --lookup-k 6 --lookup-n 3` | identical IDs to no-lookup; `lookup_hits 10`, `lookup_drafted 53`, `lookup_accepted 7`, `spec_gamma 0.1321` |
+| `hl-server --chat-template auto` on Llama 1B | resolved `llama3`; non-stream and `stream: true` both `'4'` with `finish_reason: stop`, `completion_tokens: 1` (EOS `<|eot_id|>` stopped exactly); Chat UI `GET /` 37,543 B; Spanish prompt no mojibake; `SIGTERM` teardown clean |
+| Qwen2.5-7B `P1` 32 tok `f16` regression | `generated_ids` identical to baseline; `58.24 tok/s` vs `58.01 tok/s` pre-change baseline |
+
+SentencePiece tokenization was also checked against `llama-tokenize` on a
+synthetic Mistral-7B-Instruct-v0.3 tokenizer model (`[INST] Hello [/INST]`,
+`[INST] SYS\n\nHello [/INST]` and varied text/whitespace/byte-fallback prompts:
+exact IDs including `<s>` BOS, `▁` and `<0x0A>`). Llama-3 BPE tokenization
+was checked against `llama-tokenize` on the real Llama 3.2 model (P1/P2 and the
+full Llama-3 chat header prompt: exact IDs). The `q_dim != n_embd` split-QKV +
+`batch_rope_kv` path was smoke-tested for single-token and batched prefill on
+synthetic `llama` models (`f16` and `q8_0` KV), and the Mistral-Small-24B
+(llama arch, `gpt2`/`tekken`, 131,072 vocab, 269,443 merges) tokenizer was
+checked on synthetic weights against `llama-tokenize` for 11 sample prompts
+(exact IDs).
+
+### Known gaps
+
+- `llama` with `head_dim` other than `64`/`128`, partial `rope.dimension_count`,
+  or `rope.scaling.type` other than `none`/`linear`/`llama3` fails closed.
+- `llama.attention.sliding_window` is parsed but not enforced (full causal
+  attention is used; exact for prompts inside the window).
+- Architectures outside `qwen2`/`qwen3moe`/`qwen35`/`gemma4`/`llama` fail
+  closed: confirmed `gemma3` (Gemma-3-4B-It) and `phi3` (Phi-3-mini) GGUF
+  metadata; newer Mistral conversions that use `mistral3` (or multimodal
+  projectors) are likewise rejected.
+- Tensor types beyond Q8_0/Q4_K/Q6_K for dense weights (Q5_K/Q3_K/IQ*),
+  tied-output `token_embd` types outside Q8_0/Q4_K/Q6_K, and tokenizer models
+  other than `gpt2`/`llama` are rejected explicitly.
+- Mistral Nemo/Small/Devstral llama-arch conversions use the `gpt2`/`tekken`
+  tokenizer pre-type; they load through the generic GPT-2 BPE path and matched
+  on sample prompts, but the dedicated Tekken pre-tokenizer (`ignore_merges`,
+  case-run regex) is not separately implemented, so exotic inputs may
+  tokenize differently from `llama.cpp`.
+
+---
+
 # Pure Helios (`.hl`) Phase 28 — Batched Prefill Chunking, Shared-Projection Tuning & Tile Study
 
 Phase 28 raises the dense batched-prefill chunk from `16` to `32`/`64` tokens

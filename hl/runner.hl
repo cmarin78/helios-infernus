@@ -72,6 +72,7 @@ struct State {
     sh_attn: Integer,
     sh_argmax: Integer,
     sh_qk_norm: Integer,
+    sh_qk_qz: Integer,
     sh_moe_router: Integer,
     sh_moe_q4k: Integer,
     sh_moe_down_q4k: Integer,
@@ -270,6 +271,7 @@ struct ShaderSet {
     sh_attn: Integer,
     sh_argmax: Integer,
     sh_qk_norm: Integer,
+    sh_qk_qz: Integer,
     sh_moe_router: Integer,
     sh_moe_q4k: Integer,
     sh_moe_down_q4k: Integer,
@@ -319,6 +321,11 @@ struct Batch {
     sin_gpu: Integer,
     bparams_buf: Integer,
     bparams_host: Integer,
+    q8_stage: Integer,
+    q8_norm_params: Integer,
+    q8_norm_params_host: Integer,
+    q8_quant_params: Integer,
+    q8_quant_params_host: Integer,
     push4: Integer,
     cmds: List<Integer>,
     prefill_cmds: List<Integer>,
@@ -1493,6 +1500,10 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
     if kv_dtype == 2 {
         spec_attn = [0, 1];
     }
+    let spec_qkn: List<Integer> = [];
+    if kv_dtype == 1 {
+        spec_qkn = [1];
+    }
     let spec_q4qkv0: List<Integer> = [];
     if kv_dtype == 1 {
         spec_q4qkv0 = [0, 1];
@@ -1512,6 +1523,7 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
     let sh_q4_qkv1_qz = 0;
     let sh_qkv_qz = 0;
     let sh_qk_norm = 0;
+    let sh_qk_qz = 0;
     let sh_moe_router = 0;
     let sh_moe_q4k = 0;
     let sh_moe_down_q4k = 0;
@@ -1554,12 +1566,17 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         let spec_moe_up: List<Integer> = [0, 0];
         let spec_moe_down: List<Integer> = [1, 0];
         let spec_moe_q6: List<Integer> = [0];
-        sh_qk_norm = load_shader(spv_dir, "qk_norm.spv", 32, spec_attn, device)?;
+        sh_qk_norm = load_shader(spv_dir, "qk_norm.spv", 32, spec_qkn, device)?;
         sh_moe_router = load_shader(spv_dir, "moe_router.spv", 32, spec_none, device)?;
         sh_moe_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_moe_up, device)?;
         sh_moe_down_q4k = load_shader(spv_dir, "moe_ffn_q4k.spv", 32, spec_moe_down, device)?;
         sh_moe_q6k = load_shader(spv_dir, "moe_ffn_q6k.spv", 32, spec_moe_q6, device)?;
         shader_count = shader_count + 5;
+        if kv_dtype == 2 {
+            let spec_qz: List<Integer> = [0, 0, 2];
+            sh_qk_qz = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_qz, device)?;
+            shader_count = shader_count + 1;
+        }
     }
     let sh_rope = 0;
     let sh_rope_q8w = 0;
@@ -1591,6 +1608,7 @@ fn load_shader_set(spv_dir: Text, argmax_spv: Text, need_q8: Boolean, need_q4: B
         sh_attn: sh_attn,
         sh_argmax: sh_argmax,
         sh_qk_norm: sh_qk_norm,
+        sh_qk_qz: sh_qk_qz,
         sh_moe_router: sh_moe_router,
         sh_moe_q4k: sh_moe_q4k,
         sh_moe_down_q4k: sh_moe_down_q4k,
@@ -1827,6 +1845,25 @@ fn dispatch_matvec(st: State, cmd: Integer, kind: Integer, weight: Integer, x: I
 // persistent params/cos/sin buffers, refreshed in place per token with
 // std::gpu::buffer_write_bytes, so every buffer handle and push constant
 // stays fixed across tokens. The final dispatch runs greedy argmax on GPU.
+fn record_moe_q8_quantize(st: State, cmd: Integer, layer: Integer, eps: Real) -> Result<Boolean, Text> with sys, fs {
+    let qz_grid = (2 * (st.kv_dim / 32) + 7) / 8;
+    push::u32_le(st.push32, 0, st.n_embd)?;
+    push::u32_le(st.push32, 4, st.kv_dim)?;
+    push::u32_le(st.push32, 8, st.head_dim)?;
+    push::u32_le(st.push32, 12, 0)?;
+    push::u32_le(st.push32, 16, 0)?;
+    push::u32_le(st.push32, 20, st.capacity)?;
+    push::f32_le(st.push32, 24, eps)?;
+    push::u32_le(st.push32, 28, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_qk_qz, [
+        st.q_w[layer], st.k_w[layer], st.v_w[layer], st.x_buf, st.attn_norm[layer],
+        st.act_q, st.cos_buf, st.sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer],
+        st.kv_staging, st.k_buf, st.v_buf, st.x_buf, st.rope_params_buf
+    ], [qz_grid, 1, 1], st.push32)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(true);
+}
+
 fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> with sys, fs {
     let eps = std::bits::f32_from_bits(st.eps_bits);
     let cmd = std::gpu::cmd_begin(st.device)?;
@@ -1867,11 +1904,21 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
             push::u32_le(st.push32, 4, st.n_head_kv)?;
             push::u32_le(st.push32, 8, st.head_dim)?;
             push::u32_le(st.push32, 12, 0)?;
-            push::u32_le(st.push32, 16, st.capacity)?;
+            if st.kv_dtype == 2 {
+                push::u32_le(st.push32, 16, 1)?;
+            } else {
+                push::u32_le(st.push32, 16, st.capacity)?;
+            }
             push::u32_le(st.push32, 20, st.kv_dim)?;
             push::f32_le(st.push32, 24, eps)?;
             push::u32_le(st.push32, 28, 0)?;
             let qk_grid = st.n_head + st.n_head_kv;
+            let qk_keys = st.kv_keys_layers[layer];
+            let qk_values = st.kv_values_layers[layer];
+            if st.kv_dtype == 2 {
+                qk_keys = st.k_buf;
+                qk_values = st.v_buf;
+            }
             std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
                 st.act_q,
                 st.k_buf,
@@ -1880,12 +1927,15 @@ fn record_forward(st: State, include_head: Boolean) -> Result<Integer, Text> wit
                 st.k_norm_w[layer],
                 st.cos_tbl_gpu,
                 st.sin_tbl_gpu,
-                st.kv_keys_layers[layer],
-                st.kv_values_layers[layer],
+                qk_keys,
+                qk_values,
                 st.kv_staging,
                 st.params_buf
             ], [qk_grid, 1, 1], st.push32)?;
             std::gpu::cmd_barrier(cmd)?;
+            if st.kv_dtype == 2 {
+                record_moe_q8_quantize(st, cmd, layer, eps)?;
+            }
         } else {
             let qkv_mode = st.qkv_mode[layer];
             if st.q_dim != st.n_embd || qkv_mode == 3 {
@@ -2323,11 +2373,21 @@ fn record_cache_pre_layer(st: State, cmd: Integer, layer: Integer, eps: Real, sc
     push::u32_le(st.push32, 4, st.n_head_kv)?;
     push::u32_le(st.push32, 8, st.head_dim)?;
     push::u32_le(st.push32, 12, 0)?;
-    push::u32_le(st.push32, 16, st.capacity)?;
+    if st.kv_dtype == 2 {
+        push::u32_le(st.push32, 16, 1)?;
+    } else {
+        push::u32_le(st.push32, 16, st.capacity)?;
+    }
     push::u32_le(st.push32, 20, st.kv_dim)?;
     push::f32_le(st.push32, 24, eps)?;
     push::u32_le(st.push32, 28, 0)?;
     let qk_grid = st.n_head + st.n_head_kv;
+    let qk_keys = st.kv_keys_layers[layer];
+    let qk_values = st.kv_values_layers[layer];
+    if st.kv_dtype == 2 {
+        qk_keys = st.k_buf;
+        qk_values = st.v_buf;
+    }
     std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
         st.act_q,
         st.k_buf,
@@ -2336,12 +2396,15 @@ fn record_cache_pre_layer(st: State, cmd: Integer, layer: Integer, eps: Real, sc
         st.k_norm_w[layer],
         st.cos_tbl_gpu,
         st.sin_tbl_gpu,
-        st.kv_keys_layers[layer],
-        st.kv_values_layers[layer],
+        qk_keys,
+        qk_values,
         st.kv_staging,
         st.params_buf
     ], [qk_grid, 1, 1], st.push32)?;
     std::gpu::cmd_barrier(cmd)?;
+    if st.kv_dtype == 2 {
+        record_moe_q8_quantize(st, cmd, layer, eps)?;
+    }
 
     push::u32_le(st.push32, 0, st.n_head)?;
     push::u32_le(st.push32, 4, st.n_head_kv)?;
@@ -2788,6 +2851,22 @@ fn cache_touch_layer(st: State, layer: Integer, tick: Integer) -> Result<Boolean
     return Ok(true);
 }
 
+fn moe_q8_store_page(st: State, page: Integer) -> Integer {
+    if st.is_moe != 0 && st.kv_dtype == 2 {
+        return 0;
+    }
+    return page;
+}
+
+fn write_moe_q8_store_params(st: State, page: Integer, pos: Integer) -> Result<Boolean, Text> with sys, fs {
+    push::u32_le(st.rope_params_host, 0, page)?;
+    push::u32_le(st.rope_params_host, 4, pos)?;
+    push::u32_le(st.rope_params_host, 8, st.kv_sinks)?;
+    push::u32_le(st.rope_params_host, 12, st.kv_window)?;
+    std::gpu::buffer_write_bytes(st.rope_params_buf, 0, st.rope_params_host, 0, 16)?;
+    return Ok(true);
+}
+
 fn run_cached_shard(st: State, tick: Integer) -> Result<Boolean, Text> with sys, fs, time {
     if std::list::len(st.cache_cmds) < st.n_layer + 1 {
         return Error("runner: expert cache stage commands are missing");
@@ -2811,11 +2890,14 @@ fn run_token_cached_once(st: State, token_id: Integer, pos: Integer, want_index:
             page = st.kv_sinks + (pos - st.kv_sinks) % st.kv_window;
         }
     }
-    push::u32_le(st.params_host, 0, page)?;
+    push::u32_le(st.params_host, 0, moe_q8_store_page(st, page))?;
     push::u32_le(st.params_host, 4, pos)?;
     push::u32_le(st.params_host, 8, st.kv_sinks)?;
     push::u32_le(st.params_host, 12, st.kv_window)?;
     std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 16)?;
+    if st.is_moe != 0 && st.kv_dtype == 2 {
+        write_moe_q8_store_params(st, page, pos)?;
+    }
     run_cached_shard(st, tick)?;
     let idx = -1;
     if want_index {
@@ -2846,12 +2928,16 @@ fn run_token_cached_split_once(st0: State, st1: State, token_id: Integer, pos: I
             page = st0.kv_sinks + (pos - st0.kv_sinks) % st0.kv_window;
         }
     }
-    push::u32_le(st0.params_host, 0, page)?;
+    push::u32_le(st0.params_host, 0, moe_q8_store_page(st0, page))?;
     push::u32_le(st0.params_host, 4, pos)?;
     push::u32_le(st0.params_host, 8, st0.kv_sinks)?;
     push::u32_le(st0.params_host, 12, st0.kv_window)?;
     std::gpu::buffer_write_bytes(st0.params_buf, 0, st0.params_host, 0, 16)?;
     std::gpu::buffer_write_bytes(st1.params_buf, 0, st0.params_host, 0, 16)?;
+    if st0.is_moe != 0 && st0.kv_dtype == 2 {
+        write_moe_q8_store_params(st0, page, pos)?;
+        write_moe_q8_store_params(st1, page, pos)?;
+    }
     let warm_fence = 0;
     if warm_cmd != 0 {
         warm_fence = std::gpu::cmd_submit(warm_cmd)?;
@@ -2902,7 +2988,7 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
             page = st.kv_sinks + (pos - st.kv_sinks) % st.kv_window;
         }
     }
-    push::u32_le(st.params_host, 0, page)?;
+    push::u32_le(st.params_host, 0, moe_q8_store_page(st, page))?;
     push::u32_le(st.params_host, 4, pos)?;
     push::u32_le(st.params_host, 8, st.kv_sinks)?;
     push::u32_le(st.params_host, 12, st.kv_window)?;
@@ -2913,6 +2999,8 @@ fn run_token(st: State, fwd_cmd: Integer, token_id: Integer, pos: Integer, want_
         push::u32_le(st.rope_params_host, 8, st.kv_sinks)?;
         push::u32_le(st.rope_params_host, 12, st.kv_window)?;
         std::gpu::buffer_write_bytes(st.rope_params_buf, 0, st.rope_params_host, 0, 16)?;
+    } else if st.is_moe != 0 && st.kv_dtype == 2 {
+        write_moe_q8_store_params(st, page, pos)?;
     }
     let half_dim = st.head_dim / 2;
     let rope_off = pos * half_dim * 4;
@@ -2993,12 +3081,16 @@ fn run_token_split(st0: State, cmd0: Integer, st1: State, cmd1: Integer, head_cm
             page = st0.kv_sinks + (pos - st0.kv_sinks) % st0.kv_window;
         }
     }
-    push::u32_le(st0.params_host, 0, page)?;
+    push::u32_le(st0.params_host, 0, moe_q8_store_page(st0, page))?;
     push::u32_le(st0.params_host, 4, pos)?;
     push::u32_le(st0.params_host, 8, st0.kv_sinks)?;
     push::u32_le(st0.params_host, 12, st0.kv_window)?;
     std::gpu::buffer_write_bytes(st0.params_buf, 0, st0.params_host, 0, 16)?;
     std::gpu::buffer_write_bytes(st1.params_buf, 0, st0.params_host, 0, 16)?;
+    if st0.is_moe != 0 && st0.kv_dtype == 2 {
+        write_moe_q8_store_params(st0, page, pos)?;
+        write_moe_q8_store_params(st1, page, pos)?;
+    }
     dequant_embedding(st0, token_id)?;
     std::gpu::buffer_write_bytes(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
     let t_dev0_0 = std::datetime::monotonic_ns();
@@ -3532,6 +3624,7 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         sh_attn: sh.sh_attn,
         sh_argmax: sh.sh_argmax,
         sh_qk_norm: md.sh_qk_norm,
+        sh_qk_qz: sh.sh_qk_qz,
         sh_moe_router: md.sh_moe_router,
         sh_moe_q4k: md.sh_moe_q4k,
         sh_moe_down_q4k: md.sh_moe_down_q4k,
@@ -3754,6 +3847,9 @@ fn free_state(st: State) -> Result<Boolean, Text> with sys, fs {
     if st.sh_qk_norm != 0 {
         std::gpu::shader_free(st.sh_qk_norm)?;
     }
+    if st.sh_qk_qz != 0 {
+        std::gpu::shader_free(st.sh_qk_qz)?;
+    }
     if st.sh_moe_router != 0 {
         std::gpu::shader_free(st.sh_moe_router)?;
     }
@@ -3856,8 +3952,8 @@ struct Q35Bufs {
     attn_out_buf: Integer,
     scores_buf: Integer,
     ffn_out_buf: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     conv_state: Integer,
     ssm_state: Integer,
     out_logits: Integer,
@@ -3932,8 +4028,8 @@ struct Q35State {
     attn_out_buf: Integer,
     scores_buf: Integer,
     ffn_out_buf: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     conv_state: Integer,
     ssm_state: Integer,
     out_norm: Integer,
@@ -4271,13 +4367,20 @@ fn q35_alloc_bufs(g: gguf::GgufInfo, n_full: Integer, n_linear: Integer, capacit
     if kvn < 1 {
         kvn = 1;
     }
-    let kv_elem_b = 4;
-    if kv_f16 != 0 {
-        kv_elem_b = 2;
+    let kv_layer_bytes = capacity * g.kv_dim * 4;
+    if kv_f16 == 1 {
+        kv_layer_bytes = capacity * g.kv_dim * 2;
+    } else if kv_f16 == 2 {
+        kv_layer_bytes = capacity * (g.kv_dim / 32) * 36;
     }
-    let kv_bytes = kvn * capacity * g.kv_dim * kv_elem_b;
-    let kv_keys = alloc_gpu_zero(kv_bytes, device)?;
-    let kv_values = alloc_gpu_zero(kv_bytes, device)?;
+    let kv_keys_layers: List<Integer> = [];
+    let kv_values_layers: List<Integer> = [];
+    let kv_alloc_i = 0;
+    while kv_alloc_i < kvn {
+        std::list::push(kv_keys_layers, alloc_gpu_zero(kv_layer_bytes, device)?);
+        std::list::push(kv_values_layers, alloc_gpu_zero(kv_layer_bytes, device)?);
+        kv_alloc_i = kv_alloc_i + 1;
+    }
     let conv_bytes = n_linear * 3 * conv_dim * 4;
     if conv_bytes < 4 {
         conv_bytes = 4;
@@ -4316,8 +4419,8 @@ fn q35_alloc_bufs(g: gguf::GgufInfo, n_full: Integer, n_linear: Integer, capacit
         attn_out_buf: attn_out_buf,
         scores_buf: scores_buf,
         ffn_out_buf: ffn_out_buf,
-        kv_keys: kv_keys,
-        kv_values: kv_values,
+        kv_keys_layers: kv_keys_layers,
+        kv_values_layers: kv_values_layers,
         conv_state: conv_state,
         ssm_state: ssm_state,
         out_logits: out_logits,
@@ -4424,7 +4527,7 @@ fn q35_record_forward(st: Q35State) -> Result<Integer, Text> with sys, fs {
             push::u32_le(st.push32, 4, st.n_head_kv)?;
             push::u32_le(st.push32, 8, st.head_dim)?;
             push::u32_le(st.push32, 12, st.kv_dim)?;
-            push::u32_le(st.push32, 16, slot)?;
+            push::u32_le(st.push32, 16, 0)?;
             push::u32_le(st.push32, 20, st.capacity)?;
             push::u32_le(st.push32, 24, st.rope_dim)?;
             push::f32_le(st.push32, 28, scale)?;
@@ -4436,8 +4539,8 @@ fn q35_record_forward(st: Q35State) -> Result<Integer, Text> with sys, fs {
                 st.k_norm_w[layer],
                 st.cos_buf,
                 st.sin_buf,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[slot],
+                st.kv_values_layers[slot],
                 st.gate_buf,
                 st.params_buf,
                 st.attn_out_buf,
@@ -4452,8 +4555,8 @@ fn q35_record_forward(st: Q35State) -> Result<Integer, Text> with sys, fs {
                 st.k_norm_w[layer],
                 st.cos_buf,
                 st.sin_buf,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[slot],
+                st.kv_values_layers[slot],
                 st.gate_buf,
                 st.params_buf,
                 st.attn_out_buf,
@@ -4762,11 +4865,12 @@ fn record_q35_batch_cmd(st: Q35State, qb: Q35Batch, batch: Integer, group: Integ
     let n_v_heads = st.ssm_v_heads;
     let n_k_heads = st.ssm_k_heads;
     let key_dim = st.ssm_key_dim;
-    let kv_elem_b = 4;
-    if st.kv_f16 != 0 {
-        kv_elem_b = 2;
+    let kv_layer_bytes = st.capacity * kv_dim * 4;
+    if st.kv_f16 == 1 {
+        kv_layer_bytes = st.capacity * kv_dim * 2;
+    } else if st.kv_f16 == 2 {
+        kv_layer_bytes = st.capacity * (kv_dim / 32) * 36;
     }
-    let kv_bytes = st.n_full * st.capacity * kv_dim * kv_elem_b;
     let conv_bytes = st.n_linear * 3 * conv_dim * 4;
     if conv_bytes < 4 {
         conv_bytes = 4;
@@ -4864,30 +4968,30 @@ fn record_q35_batch_cmd(st: Q35State, qb: Q35Batch, batch: Integer, group: Integ
                 push::u32_le(qb.push32, 4, st.n_head_kv)?;
                 push::u32_le(qb.push32, 8, st.head_dim)?;
                 push::u32_le(qb.push32, 12, kv_dim)?;
-                push::u32_le(qb.push32, 16, slot)?;
+                push::u32_le(qb.push32, 16, 0)?;
                 push::u32_le(qb.push32, 20, st.capacity)?;
                 push::u32_le(qb.push32, 24, st.rope_dim)?;
                 push::f32_le(qb.push32, 28, scale)?;
                 std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn_prep, [
                     qb.qfull_batch, qb.k_batch, qb.v_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                    qb.cos_buf, qb.sin_buf, st.kv_keys, st.kv_values, qb.agate_batch,
+                    qb.cos_buf, qb.sin_buf, st.kv_keys_layers[slot], st.kv_values_layers[slot], qb.agate_batch,
                     qb.params_buf, qb.attn_batch, st.scores_buf
                 ], [
                     qf_off, kv_off, kv_off, 0, 0, pr_off, pr_off, 0, 0, ag_off, pr_off, ag_off, 0
                 ], [
                     qfull_stride_b, kv_stride_b, kv_stride_b, st.head_dim * 4, st.head_dim * 4,
-                    256, 256, kv_bytes, kv_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
+                    256, 256, kv_layer_bytes, kv_layer_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
                 ], [st.n_head + st.n_head_kv, 1, 1], qb.push32)?;
                 std::gpu::cmd_barrier(cmd)?;
                 std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn_core, [
                     qb.qfull_batch, qb.k_batch, qb.v_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                    qb.cos_buf, qb.sin_buf, st.kv_keys, st.kv_values, qb.agate_batch,
+                    qb.cos_buf, qb.sin_buf, st.kv_keys_layers[slot], st.kv_values_layers[slot], qb.agate_batch,
                     qb.params_buf, qb.attn_batch, st.scores_buf
                 ], [
                     qf_off, kv_off, kv_off, 0, 0, pr_off, pr_off, 0, 0, ag_off, pr_off, ag_off, 0
                 ], [
                     qfull_stride_b, kv_stride_b, kv_stride_b, st.head_dim * 4, st.head_dim * 4,
-                    256, 256, kv_bytes, kv_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
+                    256, 256, kv_layer_bytes, kv_layer_bytes, qdim_stride_b, 256, qdim_stride_b, score_bytes
                 ], [st.n_head, 1, 1], qb.push32)?;
                 std::gpu::cmd_barrier(cmd)?;
                 t = t + 1;
@@ -5071,8 +5175,8 @@ fn q35_free_state(st: Q35State) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(st.attn_out_buf)?;
     std::gpu::buffer_free(st.scores_buf)?;
     std::gpu::buffer_free(st.ffn_out_buf)?;
-    std::gpu::buffer_free(st.kv_keys)?;
-    std::gpu::buffer_free(st.kv_values)?;
+    free_gpu_list(st.kv_keys_layers)?;
+    free_gpu_list(st.kv_values_layers)?;
     std::gpu::buffer_free(st.conv_state)?;
     std::gpu::buffer_free(st.ssm_state)?;
     std::gpu::buffer_free(st.out_w)?;
@@ -5135,11 +5239,16 @@ fn q35_load_model(model_path: Text, label: Text, device: Integer, capacity: Inte
     let spec_core_f32: List<Integer> = [1, 0];
     let spec_prep_f16: List<Integer> = [0, 1];
     let spec_core_f16: List<Integer> = [1, 1];
+    let spec_prep_q8: List<Integer> = [0, 0, 1];
+    let spec_core_q8: List<Integer> = [1, 0, 1];
     let spec_prep = spec_prep_f32;
     let spec_core = spec_core_f32;
-    if kv_f16 != 0 {
+    if kv_f16 == 1 {
         spec_prep = spec_prep_f16;
         spec_core = spec_core_f16;
+    } else if kv_f16 == 2 {
+        spec_prep = spec_prep_q8;
+        spec_core = spec_core_q8;
     }
     let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none, device)?;
     let sh_argmax = load_shader("", argmax_spv_path(), 8, spec_none, device)?;
@@ -5250,8 +5359,8 @@ fn q35_load_model(model_path: Text, label: Text, device: Integer, capacity: Inte
         attn_out_buf: bf.attn_out_buf,
         scores_buf: bf.scores_buf,
         ffn_out_buf: bf.ffn_out_buf,
-        kv_keys: bf.kv_keys,
-        kv_values: bf.kv_values,
+        kv_keys_layers: bf.kv_keys_layers,
+        kv_values_layers: bf.kv_values_layers,
         conv_state: bf.conv_state,
         ssm_state: bf.ssm_state,
         out_norm: out_norm,
@@ -5469,13 +5578,16 @@ struct G4Bufs {
     gate_buf: Integer,
     up_buf: Integer,
     scores_buf: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     kv_base: List<Integer>,
     kv_stride: List<Integer>,
     kv_words: Integer,
     kv_swa_words: Integer,
     kv_full_words: Integer,
+    kv_stage: Integer,
+    swa_page_buf: Integer,
+    swa_page_host: Integer,
     cos_swa_buf: Integer,
     sin_swa_buf: Integer,
     cos_full_buf: Integer,
@@ -5514,6 +5626,8 @@ struct G4State {
     active_full_pairs: Integer,
     swa_rope_len: Integer,
     full_rope_len: Integer,
+    rope_theta_bits: Integer,
+    rope_theta_swa_bits: Integer,
     eos_token_id: Integer,
     bos_token_id: Integer,
     mm: Integer,
@@ -5530,6 +5644,7 @@ struct G4State {
     sh_qk_norm: Integer,
     sh_post_norm: Integer,
     sh_attn: Integer,
+    sh_q8_store: Integer,
     sh_moe_router: Integer,
     sh_moe_up: Integer,
     sh_moe_down_q5: Integer,
@@ -5551,13 +5666,16 @@ struct G4State {
     gate_buf: Integer,
     up_buf: Integer,
     scores_buf: Integer,
-    kv_keys: Integer,
-    kv_values: Integer,
+    kv_keys_layers: List<Integer>,
+    kv_values_layers: List<Integer>,
     kv_base: List<Integer>,
     kv_stride: List<Integer>,
     kv_words: Integer,
     kv_swa_words: Integer,
     kv_full_words: Integer,
+    kv_stage: Integer,
+    swa_page_buf: Integer,
+    swa_page_host: Integer,
     cos_swa_buf: Integer,
     sin_swa_buf: Integer,
     cos_full_buf: Integer,
@@ -5619,32 +5737,25 @@ struct G4Loaded {
     warm_cmd: Integer
 }
 
-fn fill_rope_tables_g4(theta_bits: Integer, head_dim: Integer, active_pairs: Integer, positions: Integer, cos_table: Integer, sin_table: Integer) -> Result<Boolean, Text> {
+fn fill_rope_row_g4(theta_bits: Integer, head_dim: Integer, active_pairs: Integer, pos: Integer, cos_row: Integer, sin_row: Integer, dst_off: Integer) -> Result<Boolean, Text> {
     let half_dim = head_dim / 2;
-    let rope_len = half_dim * 4;
     let theta = std::bits::f32_from_bits(theta_bits);
-    let posi = 0;
-    while posi < positions {
-        let posr = std::math::to_real(posi);
-        let ri = 0;
-        while ri < half_dim {
-            if ri < active_pairs {
-                let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(head_dim);
-                let inv_raw = std::math::pow(theta, -exponent);
-                let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
-                let angle_raw = posr * inv;
-                let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
-                let cval = std::math::cos(angle);
-                let sval = std::math::sin(angle);
-                std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, cval)?;
-                std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, sval)?;
-            } else {
-                std::bytes::write_f32(cos_table, posi * rope_len + ri * 4, 1.0)?;
-                std::bytes::write_f32(sin_table, posi * rope_len + ri * 4, 0.0)?;
-            }
-            ri = ri + 1;
+    let posr = std::math::to_real(pos);
+    let ri = 0;
+    while ri < half_dim {
+        if ri < active_pairs {
+            let exponent = (2.0 * std::math::to_real(ri)) / std::math::to_real(head_dim);
+            let inv_raw = std::math::pow(theta, -exponent);
+            let inv = std::bits::f32_from_bits(std::bits::f32_to_bits(inv_raw));
+            let angle_raw = posr * inv;
+            let angle = std::bits::f32_from_bits(std::bits::f32_to_bits(angle_raw));
+            std::bytes::write_f32(cos_row, dst_off + ri * 4, std::math::cos(angle))?;
+            std::bytes::write_f32(sin_row, dst_off + ri * 4, std::math::sin(angle))?;
+        } else {
+            std::bytes::write_f32(cos_row, dst_off + ri * 4, 1.0)?;
+            std::bytes::write_f32(sin_row, dst_off + ri * 4, 0.0)?;
         }
-        posi = posi + 1;
+        ri = ri + 1;
     }
     return Ok(true);
 }
@@ -5933,6 +6044,30 @@ fn g4_upload_layer_range(mm: Integer, g: gguf::GgufInfo, start: Integer, finish:
     });
 }
 
+fn g4_kv_layer_bytes_g(g: gguf::GgufInfo, gl: Integer, capacity: Integer, kv_f16: Integer) -> Integer {
+    let swa = gguf::gemma4_is_swa(g, gl);
+    let hd = gguf::gemma4_head_dim(g, gl);
+    let nkv = gguf::gemma4_head_count_kv(g, gl);
+    let kvd = nkv * hd;
+    let stride = capacity;
+    if swa {
+        if stride > g.swa_window {
+            stride = g.swa_window;
+        }
+    }
+    let row_bytes = kvd * 4;
+    if kv_f16 == 1 {
+        row_bytes = kvd * 2;
+    } else if kv_f16 == 2 {
+        row_bytes = (kvd / 32) * 36;
+    }
+    let bytes = 2 * stride * row_bytes;
+    if bytes < 4 {
+        bytes = 4;
+    }
+    return bytes;
+}
+
 fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, capacity: Integer, positions: Integer, kv_f16: Integer, active_full: Integer, device: Integer) -> Result<G4Bufs, Text> with sys, fs {
     let push4 = std::bytes::new(4, 0)?;
     let push8 = std::bytes::new(8, 0)?;
@@ -5958,6 +6093,8 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, ca
 
     let kv_base: List<Integer> = [];
     let kv_stride: List<Integer> = [];
+    let kv_keys_layers: List<Integer> = [];
+    let kv_values_layers: List<Integer> = [];
     let words_total = 0;
     let swa_words = 0;
     let full_words = 0;
@@ -5969,17 +6106,22 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, ca
         let hd = gguf::gemma4_head_dim(g, gl);
         let nkv = gguf::gemma4_head_count_kv(g, gl);
         let kvd = nkv * hd;
+        if kv_f16 == 2 && (hd % 32 != 0 || kvd % 32 != 0) {
+            return Error("--kv-dtype q8_0 requires gemma4 head_dim and kv_dim to be multiples of 32");
+        }
         let stride = capacity;
         if swa {
             if stride > g.swa_window {
                 stride = g.swa_window;
             }
         }
-        std::list::push(kv_base, words_total);
+        std::list::push(kv_base, 0);
         std::list::push(kv_stride, stride);
         let row_words = kvd;
-        if kv_f16 != 0 {
+        if kv_f16 == 1 {
             row_words = kvd / 2;
+        } else if kv_f16 == 2 {
+            row_words = (kvd / 32) * 9;
         }
         let w = stride * row_words;
         words_total = words_total + w;
@@ -5988,25 +6130,35 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, ca
         } else {
             full_words = full_words + w;
         }
+        let mut_bytes = w * 4;
+        if mut_bytes < 4 {
+            mut_bytes = 4;
+        }
+        std::list::push(kv_keys_layers, alloc_gpu_zero(mut_bytes, device)?);
+        std::list::push(kv_values_layers, alloc_gpu_zero(mut_bytes, device)?);
         li = li + 1;
     }
-    let kv_bytes = words_total * 4;
-    if kv_bytes < 4 {
-        kv_bytes = 4;
+    let kv_stage = 0;
+    let swa_page_buf = 0;
+    let swa_page_host = 0;
+    if kv_f16 == 2 {
+        let stage_bytes = 2 * g.kv_dim * 4;
+        if stage_bytes < 4 {
+            stage_bytes = 4;
+        }
+        kv_stage = alloc_gpu_zero(stage_bytes, device)?;
+        swa_page_buf = alloc_gpu_zero(256, device)?;
+        swa_page_host = std::bytes::new(256, 0)?;
     }
-    let kv_keys = alloc_gpu_zero(kv_bytes, device)?;
-    let kv_values = alloc_gpu_zero(kv_bytes, device)?;
 
     let swa_half = g.key_length_swa / 2;
     let full_half = g.head_dim / 2;
     let swa_rope_len = swa_half * 4;
     let full_rope_len = full_half * 4;
-    let cos_table_swa = std::bytes::new(positions * swa_rope_len, 0)?;
-    let sin_table_swa = std::bytes::new(positions * swa_rope_len, 0)?;
-    let cos_table_full = std::bytes::new(positions * full_rope_len, 0)?;
-    let sin_table_full = std::bytes::new(positions * full_rope_len, 0)?;
-    fill_rope_tables_g4(g.rope_theta_swa_bits, g.key_length_swa, swa_half, positions, cos_table_swa, sin_table_swa)?;
-    fill_rope_tables_g4(g.rope_theta_bits, g.head_dim, active_full, positions, cos_table_full, sin_table_full)?;
+    let cos_table_swa = std::bytes::new(swa_rope_len, 0)?;
+    let sin_table_swa = std::bytes::new(swa_rope_len, 0)?;
+    let cos_table_full = std::bytes::new(full_rope_len, 0)?;
+    let sin_table_full = std::bytes::new(full_rope_len, 0)?;
     let cos_swa_buf = alloc_gpu_zero(swa_rope_len, device)?;
     let sin_swa_buf = alloc_gpu_zero(swa_rope_len, device)?;
     let cos_full_buf = alloc_gpu_zero(full_rope_len, device)?;
@@ -6044,13 +6196,16 @@ fn g4_alloc_bufs(g: gguf::GgufInfo, layer_start: Integer, layer_end: Integer, ca
         gate_buf: gate_buf,
         up_buf: up_buf,
         scores_buf: scores_buf,
-        kv_keys: kv_keys,
-        kv_values: kv_values,
+        kv_keys_layers: kv_keys_layers,
+        kv_values_layers: kv_values_layers,
         kv_base: kv_base,
         kv_stride: kv_stride,
         kv_words: words_total,
         kv_swa_words: swa_words,
         kv_full_words: full_words,
+        kv_stage: kv_stage,
+        swa_page_buf: swa_page_buf,
+        swa_page_host: swa_page_host,
         cos_swa_buf: cos_swa_buf,
         sin_swa_buf: sin_swa_buf,
         cos_full_buf: cos_full_buf,
@@ -6099,6 +6254,47 @@ fn g4_dispatch_matvec(st: G4State, cmd: Integer, kind: Integer, weight: Integer,
     return Ok(true);
 }
 
+fn g4_kv_layer_bytes(st: G4State, layer: Integer) -> Integer {
+    let kvd = st.kv_dim_l[layer];
+    let stride = st.kv_stride[layer];
+    let row_words = kvd;
+    if st.kv_f16 == 1 {
+        row_words = kvd / 2;
+    } else if st.kv_f16 == 2 {
+        row_words = (kvd / 32) * 9;
+    }
+    let b = stride * row_words * 4;
+    if b < 4 {
+        b = 4;
+    }
+    return b;
+}
+
+fn g4_record_q8_store(st: G4State, cmd: Integer, layer: Integer, kvd: Integer, hd: Integer, eps: Real) -> Result<Boolean, Text> with sys, fs {
+    let stride = st.kv_stride[layer];
+    let params = st.params_buf;
+    if st.swa_l[layer] != 0 {
+        params = st.swa_page_buf;
+    }
+    let qz_grid = (2 * (kvd / 32) + 7) / 8;
+    push::u32_le(st.push32, 0, 0)?;
+    push::u32_le(st.push32, 4, kvd)?;
+    push::u32_le(st.push32, 8, hd)?;
+    push::u32_le(st.push32, 12, 0)?;
+    push::u32_le(st.push32, 16, 0)?;
+    push::u32_le(st.push32, 20, stride)?;
+    push::f32_le(st.push32, 24, eps)?;
+    push::u32_le(st.push32, 28, 0)?;
+    std::gpu::cmd_dispatch(cmd, st.sh_q8_store, [
+        st.q_buf, st.k_buf, st.v_buf, st.x_buf, st.attn_norm[layer],
+        st.attn_out_buf, st.cos_full_buf, st.sin_full_buf,
+        st.kv_keys_layers[layer], st.kv_values_layers[layer], st.kv_stage,
+        st.q_buf, st.k_buf, st.v_buf, params
+    ], [qz_grid, 1, 1], st.push32)?;
+    std::gpu::cmd_barrier(cmd)?;
+    return Ok(true);
+}
+
 fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
     let eps = std::bits::f32_from_bits(st.eps_bits);
     let cmd = std::gpu::cmd_begin(st.device)?;
@@ -6133,25 +6329,55 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
         push::u32_le(st.push32, 4, nkv)?;
         push::u32_le(st.push32, 8, hd)?;
         push::u32_le(st.push32, 12, kvd)?;
-        push::u32_le(st.push32, 16, st.kv_base[layer])?;
-        push::u32_le(st.push32, 20, st.kv_stride[layer])?;
+        if st.kv_f16 == 2 {
+            push::u32_le(st.push32, 16, 0)?;
+            push::u32_le(st.push32, 20, 1)?;
+        } else {
+            push::u32_le(st.push32, 16, st.kv_base[layer])?;
+            push::u32_le(st.push32, 20, st.kv_stride[layer])?;
+        }
         push::u32_le(st.push32, 24, 0)?;
         push::u32_le(st.push32, 28, st.eps_bits)?;
-        std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
-            st.q_buf,
-            st.k_buf,
-            vsrc,
-            st.q_norm_w[layer],
-            st.k_norm_w[layer],
-            cos_buf,
-            sin_buf,
-            st.kv_keys,
-            st.kv_values,
-            st.params_buf,
-            st.x_buf,
-            st.attn_norm[layer]
-        ], [st.n_head + nkv, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
+        if st.kv_f16 == 2 {
+            let rope_b = hd * 2;
+            std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
+                st.q_buf,
+                st.k_buf,
+                vsrc,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                cos_buf,
+                sin_buf,
+                st.kv_stage,
+                st.kv_stage,
+                st.params_buf,
+                st.x_buf,
+                st.attn_norm[layer]
+            ], [
+                0, 0, 0, 0, 0, 0, 0, 0, kvd * 4, 0, 0, 0
+            ], [
+                qd * 4, kvd * 4, kvd * 4, hd * 4, hd * 4,
+                rope_b, rope_b, kvd * 4, kvd * 4, 16, st.n_embd * 4, st.n_embd * 4
+            ], [st.n_head + nkv, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+            g4_record_q8_store(st, cmd, layer, kvd, hd, eps)?;
+        } else {
+            std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
+                st.q_buf,
+                st.k_buf,
+                vsrc,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                cos_buf,
+                sin_buf,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
+                st.params_buf,
+                st.x_buf,
+                st.attn_norm[layer]
+            ], [st.n_head + nkv, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
 
         let window = 0;
         if swa != 0 {
@@ -6167,8 +6393,8 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
         push::u32_le(st.push32, 28, st.capacity)?;
         std::gpu::cmd_dispatch(cmd, st.sh_attn, [
             st.q_buf,
-            st.kv_keys,
-            st.kv_values,
+            st.kv_keys_layers[layer],
+            st.kv_values_layers[layer],
             st.params_buf,
             st.attn_out_buf,
             st.scores_buf
@@ -6194,8 +6420,8 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
             st.k_norm_w[layer],
             cos_buf,
             sin_buf,
-            st.kv_keys,
-            st.kv_values,
+            st.kv_keys_layers[layer],
+            st.kv_values_layers[layer],
             st.params_buf,
             st.x_buf,
             st.post_attn_norm[layer]
@@ -6316,8 +6542,8 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
                 st.k_norm_w[layer],
                 cos_buf,
                 sin_buf,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.params_buf,
                 st.moe_m_buf,
                 st.post_ffw_norm_2[layer]
@@ -6334,8 +6560,8 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
                 st.k_norm_w[layer],
                 cos_buf,
                 sin_buf,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.params_buf,
                 st.x_buf,
                 st.post_ffw_norm[layer]
@@ -6370,8 +6596,8 @@ fn g4_record_forward(st: G4State) -> Result<Integer, Text> with sys, fs {
                 st.k_norm_w[layer],
                 cos_buf,
                 sin_buf,
-                st.kv_keys,
-                st.kv_values,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
                 st.params_buf,
                 st.x_buf,
                 st.post_ffw_norm[layer]
@@ -6475,12 +6701,23 @@ fn g4_prepare_token(st: G4State, token_id: Integer, pos: Integer, do_embed: Bool
     push::u32_le(st.params_host, 8, 0)?;
     push::u32_le(st.params_host, 12, 0)?;
     std::gpu::buffer_write_bytes(st.params_buf, 0, st.params_host, 0, 16)?;
-    let swa_off = pos * st.swa_rope_len;
-    std::gpu::buffer_write_bytes(st.cos_swa_buf, 0, st.cos_table_swa, swa_off, st.swa_rope_len)?;
-    std::gpu::buffer_write_bytes(st.sin_swa_buf, 0, st.sin_table_swa, swa_off, st.swa_rope_len)?;
-    let full_off = pos * st.full_rope_len;
-    std::gpu::buffer_write_bytes(st.cos_full_buf, 0, st.cos_table_full, full_off, st.full_rope_len)?;
-    std::gpu::buffer_write_bytes(st.sin_full_buf, 0, st.sin_table_full, full_off, st.full_rope_len)?;
+    fill_rope_row_g4(st.rope_theta_swa_bits, st.swa_rope_len / 2, st.swa_rope_len / 2, pos, st.cos_table_swa, st.sin_table_swa, 0)?;
+    fill_rope_row_g4(st.rope_theta_bits, st.full_rope_len / 2, st.active_full_pairs, pos, st.cos_table_full, st.sin_table_full, 0)?;
+    if st.kv_f16 == 2 {
+        let swa_stride = st.capacity;
+        if st.swa_window < swa_stride {
+            swa_stride = st.swa_window;
+        }
+        push::u32_le(st.swa_page_host, 0, pos % swa_stride)?;
+        push::u32_le(st.swa_page_host, 4, pos)?;
+        push::u32_le(st.swa_page_host, 8, 0)?;
+        push::u32_le(st.swa_page_host, 12, 0)?;
+        std::gpu::buffer_write_bytes(st.swa_page_buf, 0, st.swa_page_host, 0, 16)?;
+    }
+    std::gpu::buffer_write_bytes(st.cos_swa_buf, 0, st.cos_table_swa, 0, st.swa_rope_len)?;
+    std::gpu::buffer_write_bytes(st.sin_swa_buf, 0, st.sin_table_swa, 0, st.swa_rope_len)?;
+    std::gpu::buffer_write_bytes(st.cos_full_buf, 0, st.cos_table_full, 0, st.full_rope_len)?;
+    std::gpu::buffer_write_bytes(st.sin_full_buf, 0, st.sin_table_full, 0, st.full_rope_len)?;
     return Ok(true);
 }
 
@@ -6606,6 +6843,9 @@ struct G4Batch {
     moe_e_batch: Integer,
     params_buf: Integer,
     params_host: Integer,
+    q8_stage: Integer,
+    swa_page_buf: Integer,
+    swa_page_host: Integer,
     cos_swa_buf: Integer,
     sin_swa_buf: Integer,
     cos_full_buf: Integer,
@@ -6717,6 +6957,14 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
     }
     let params_buf = alloc_gpu_zero(bmax * 256, device)?;
     let params_host = std::bytes::new(bmax * 256, 0)?;
+    let q8_stage = 0;
+    let swa_page_buf = 0;
+    let swa_page_host = 0;
+    if st.kv_f16 == 2 {
+        q8_stage = alloc_gpu_zero(bmax * 2 * kvmax * 4, device)?;
+        swa_page_buf = alloc_gpu_zero(bmax * 256, device)?;
+        swa_page_host = std::bytes::new(bmax * 256, 0)?;
+    }
     let swa_bytes = bmax * st.swa_rope_len;
     let full_bytes = bmax * st.full_rope_len;
     let cos_swa_buf = alloc_gpu_zero(swa_bytes, device)?;
@@ -6753,6 +7001,9 @@ fn create_g4_batch(st: G4State, spv_dir: Text, bmax: Integer) -> Result<G4Batch,
         moe_e_batch: moe_e_batch,
         params_buf: params_buf,
         params_host: params_host,
+        q8_stage: q8_stage,
+        swa_page_buf: swa_page_buf,
+        swa_page_host: swa_page_host,
         cos_swa_buf: cos_swa_buf,
         sin_swa_buf: sin_swa_buf,
         cos_full_buf: cos_full_buf,
@@ -6782,7 +7033,6 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
     let nff_stride_b = n_ff * 4;
     let q_stride_b = gb.q_stride * 4;
     let kv_stride_b = gb.kv_stride * 4;
-    let kv_bytes = st.kv_words * 4;
     let score_bytes = st.n_head * st.capacity * 4;
     let layer = group * 8;
     let layer_end = layer + 8;
@@ -6799,6 +7049,7 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
         if swa == 0 {
             rope = st.full_rope_len;
         }
+        let kv_layer_bytes = g4_kv_layer_bytes(st, layer);
         push::u32_le(gb.push16, 0, n_embd)?;
         push::u32_le(gb.push16, 4, batch)?;
         push::f32_le(gb.push16, 8, eps)?;
@@ -6824,32 +7075,97 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
         if swa != 0 {
             v_src = gb.v_batch;
         }
-        push::u32_le(gb.push32, 0, st.n_head)?;
-        push::u32_le(gb.push32, 4, nkv)?;
-        push::u32_le(gb.push32, 8, hd)?;
-        push::u32_le(gb.push32, 12, kvd)?;
-        push::u32_le(gb.push32, 16, st.kv_base[layer])?;
-        push::u32_le(gb.push32, 20, st.kv_stride[layer])?;
-        push::u32_le(gb.push32, 24, 0)?;
-        push::u32_le(gb.push32, 28, st.eps_bits)?;
         let t = 0;
-        while t < batch {
-            let x_off = t * x_stride_b;
-            let q_off = t * q_stride_b;
-            let kv_off = t * kv_stride_b;
-            let pr_off = t * 256;
-            let rope_off = t * rope;
-            std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
-                gb.q_batch, gb.k_batch, v_src, st.q_norm_w[layer], st.k_norm_w[layer],
-                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.attn_norm[layer]
-            ], [
-                q_off, kv_off, kv_off, 0, 0, rope_off, rope_off, 0, 0, pr_off, x_off, 0
-            ], [
-                q_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
-            ], [st.n_head + nkv, 1, 1], gb.push32)?;
-            std::gpu::cmd_barrier(cmd)?;
-            t = t + 1;
+        if st.kv_f16 == 2 {
+            let stage_tok_b = 2 * gb.kv_stride * 4;
+            push::u32_le(gb.push32, 0, st.n_head)?;
+            push::u32_le(gb.push32, 4, nkv)?;
+            push::u32_le(gb.push32, 8, hd)?;
+            push::u32_le(gb.push32, 12, kvd)?;
+            push::u32_le(gb.push32, 16, 0)?;
+            push::u32_le(gb.push32, 20, 1)?;
+            push::u32_le(gb.push32, 24, 0)?;
+            push::u32_le(gb.push32, 28, st.eps_bits)?;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                let q_off = t * q_stride_b;
+                let kv_off = t * kv_stride_b;
+                let pr_off = t * 256;
+                let rope_off = t * rope;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
+                    gb.q_batch, gb.k_batch, v_src, st.q_norm_w[layer], st.k_norm_w[layer],
+                    cos_buf, sin_buf, gb.q8_stage, gb.q8_stage, gb.params_buf, gb.x_batch, st.attn_norm[layer]
+                ], [
+                    q_off, kv_off, kv_off, 0, 0, rope_off, rope_off,
+                    t * stage_tok_b, t * stage_tok_b + kvd * 4, pr_off, x_off, 0
+                ], [
+                    q_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                    rope, rope, kvd * 4, kvd * 4, 256, x_stride_b, x_stride_b
+                ], [st.n_head + nkv, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+            let qz_grid = (2 * (kvd / 32) + 7) / 8;
+            let qp_buf = gb.params_buf;
+            if swa != 0 {
+                qp_buf = gb.swa_page_buf;
+            }
+            t = 0;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                let q_off = t * q_stride_b;
+                let kv_off = t * kv_stride_b;
+                let pr_off = t * 256;
+                push::u32_le(gb.push32, 0, 0)?;
+                push::u32_le(gb.push32, 4, kvd)?;
+                push::u32_le(gb.push32, 8, hd)?;
+                push::u32_le(gb.push32, 12, 0)?;
+                push::u32_le(gb.push32, 16, 0)?;
+                push::u32_le(gb.push32, 20, st.kv_stride[layer])?;
+                push::f32_le(gb.push32, 24, eps)?;
+                push::u32_le(gb.push32, 28, 0)?;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_q8_store, [
+                    gb.q_batch, gb.k_batch, gb.v_batch, gb.x_batch, st.attn_norm[layer],
+                    gb.attn_batch, cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer],
+                    gb.q8_stage, gb.q_batch, gb.k_batch, gb.v_batch, qp_buf
+                ], [
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    t * stage_tok_b, 0, 0, 0, pr_off
+                ], [
+                    q_stride_b, kv_stride_b, kv_stride_b, x_stride_b, st.n_embd * 4,
+                    q_stride_b, rope, rope, kv_layer_bytes, kv_layer_bytes,
+                    stage_tok_b, q_stride_b, kv_stride_b, kv_stride_b, 256
+                ], [qz_grid, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
+        } else {
+            push::u32_le(gb.push32, 0, st.n_head)?;
+            push::u32_le(gb.push32, 4, nkv)?;
+            push::u32_le(gb.push32, 8, hd)?;
+            push::u32_le(gb.push32, 12, kvd)?;
+            push::u32_le(gb.push32, 16, st.kv_base[layer])?;
+            push::u32_le(gb.push32, 20, st.kv_stride[layer])?;
+            push::u32_le(gb.push32, 24, 0)?;
+            push::u32_le(gb.push32, 28, st.eps_bits)?;
+            while t < batch {
+                let x_off = t * x_stride_b;
+                let q_off = t * q_stride_b;
+                let kv_off = t * kv_stride_b;
+                let pr_off = t * 256;
+                let rope_off = t * rope;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
+                    gb.q_batch, gb.k_batch, v_src, st.q_norm_w[layer], st.k_norm_w[layer],
+                    cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.x_batch, st.attn_norm[layer]
+                ], [
+                    q_off, kv_off, kv_off, 0, 0, rope_off, rope_off, 0, 0, pr_off, x_off, 0
+                ], [
+                    q_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
+                    rope, rope, kv_layer_bytes, kv_layer_bytes, 256, x_stride_b, x_stride_b
+                ], [st.n_head + nkv, 1, 1], gb.push32)?;
+                std::gpu::cmd_barrier(cmd)?;
+                t = t + 1;
+            }
         }
         push::u32_le(gb.push32, 0, st.n_head)?;
         push::u32_le(gb.push32, 4, nkv)?;
@@ -6864,11 +7180,11 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
             let q_off = t * q_stride_b;
             let pr_off = t * 256;
             std::gpu::cmd_dispatch_offsets(cmd, st.sh_attn, [
-                gb.q_batch, st.kv_keys, st.kv_values, gb.params_buf, gb.attn_batch, st.scores_buf
+                gb.q_batch, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.attn_batch, st.scores_buf
             ], [
                 q_off, 0, 0, pr_off, q_off, 0
             ], [
-                q_stride_b, kv_bytes, kv_bytes, 256, q_stride_b, score_bytes
+                q_stride_b, kv_layer_bytes, kv_layer_bytes, 256, q_stride_b, score_bytes
             ], [st.n_head, 1, 1], gb.push32)?;
             std::gpu::cmd_barrier(cmd)?;
             t = t + 1;
@@ -6889,12 +7205,12 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
             let x_off = t * x_stride_b;
             std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
                 gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_attn_norm[layer]
+                cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.x_batch, st.post_attn_norm[layer]
             ], [
                 x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
             ], [
                 x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                rope, rope, kv_layer_bytes, kv_layer_bytes, 256, x_stride_b, x_stride_b
             ], [1, 1, 1], gb.push32)?;
             std::gpu::cmd_barrier(cmd)?;
             t = t + 1;
@@ -7006,12 +7322,12 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
                 let x_off = t * x_stride_b;
                 std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
                     gb.moe_e_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.moe_m_batch, st.post_ffw_norm_2[layer]
+                    cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.moe_m_batch, st.post_ffw_norm_2[layer]
                 ], [
                     x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
                 ], [
                     x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                    rope, rope, kv_layer_bytes, kv_layer_bytes, 256, x_stride_b, x_stride_b
                 ], [1, 1, 1], gb.push32)?;
                 std::gpu::cmd_barrier(cmd)?;
                 t = t + 1;
@@ -7023,12 +7339,12 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
                 let x_off = t * x_stride_b;
                 std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
                     gb.moe_m_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
+                    cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
                 ], [
                     x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
                 ], [
                     x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                    rope, rope, kv_layer_bytes, kv_layer_bytes, 256, x_stride_b, x_stride_b
                 ], [1, 1, 1], gb.push32)?;
                 std::gpu::cmd_barrier(cmd)?;
                 t = t + 1;
@@ -7049,12 +7365,12 @@ fn record_g4_batch_cmd(st: G4State, gb: G4Batch, batch: Integer, group: Integer)
                 let x_off = t * x_stride_b;
                 std::gpu::cmd_dispatch_offsets(cmd, st.sh_post_norm, [
                     gb.norm_batch, gb.k_batch, gb.k_batch, st.q_norm_w[layer], st.k_norm_w[layer],
-                    cos_buf, sin_buf, st.kv_keys, st.kv_values, gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
+                    cos_buf, sin_buf, st.kv_keys_layers[layer], st.kv_values_layers[layer], gb.params_buf, gb.x_batch, st.post_ffw_norm[layer]
                 ], [
                     x_off, 0, 0, 0, 0, 0, 0, 0, 0, 0, x_off, 0
                 ], [
                     x_stride_b, kv_stride_b, kv_stride_b, hd * 4, hd * 4,
-                    rope, rope, kv_bytes, kv_bytes, 256, x_stride_b, x_stride_b
+                    rope, rope, kv_layer_bytes, kv_layer_bytes, 256, x_stride_b, x_stride_b
                 ], [1, 1, 1], gb.push32)?;
                 std::gpu::cmd_barrier(cmd)?;
                 t = t + 1;
@@ -7106,14 +7422,33 @@ fn g4_batch_prepare(st: G4State, gb: G4Batch, tokens: List<Integer>, token_start
         t = t + 1;
     }
     std::gpu::buffer_write_bytes(gb.params_buf, 0, gb.params_host, 0, batch * 256)?;
+    if gb.q8_stage != 0 {
+        let swa_stride = st.capacity;
+        if st.swa_window < swa_stride {
+            swa_stride = st.swa_window;
+        }
+        t = 0;
+        while t < batch {
+            let pos = start_pos + t;
+            push::u32_le(gb.swa_page_host, t * 256 + 0, pos % swa_stride)?;
+            push::u32_le(gb.swa_page_host, t * 256 + 4, pos)?;
+            push::u32_le(gb.swa_page_host, t * 256 + 8, 0)?;
+            push::u32_le(gb.swa_page_host, t * 256 + 12, 0)?;
+            t = t + 1;
+        }
+        std::gpu::buffer_write_bytes(gb.swa_page_buf, 0, gb.swa_page_host, 0, batch * 256)?;
+    }
     let swa_len = batch * st.swa_rope_len;
-    std::bytes::copy_range(gb.cos_swa_host, 0, st.cos_table_swa, start_pos * st.swa_rope_len, swa_len)?;
-    std::bytes::copy_range(gb.sin_swa_host, 0, st.sin_table_swa, start_pos * st.swa_rope_len, swa_len)?;
+    let full_len = batch * st.full_rope_len;
+    t = 0;
+    while t < batch {
+        let pos = start_pos + t;
+        fill_rope_row_g4(st.rope_theta_swa_bits, st.swa_rope_len / 2, st.swa_rope_len / 2, pos, gb.cos_swa_host, gb.sin_swa_host, t * st.swa_rope_len)?;
+        fill_rope_row_g4(st.rope_theta_bits, st.full_rope_len / 2, st.active_full_pairs, pos, gb.cos_full_host, gb.sin_full_host, t * st.full_rope_len)?;
+        t = t + 1;
+    }
     std::gpu::buffer_write_bytes(gb.cos_swa_buf, 0, gb.cos_swa_host, 0, swa_len)?;
     std::gpu::buffer_write_bytes(gb.sin_swa_buf, 0, gb.sin_swa_host, 0, swa_len)?;
-    let full_len = batch * st.full_rope_len;
-    std::bytes::copy_range(gb.cos_full_host, 0, st.cos_table_full, start_pos * st.full_rope_len, full_len)?;
-    std::bytes::copy_range(gb.sin_full_host, 0, st.sin_table_full, start_pos * st.full_rope_len, full_len)?;
     std::gpu::buffer_write_bytes(gb.cos_full_buf, 0, gb.cos_full_host, 0, full_len)?;
     std::gpu::buffer_write_bytes(gb.sin_full_buf, 0, gb.sin_full_host, 0, full_len)?;
     return Ok(true);
@@ -7197,6 +7532,11 @@ fn g4_free_batch(gb: G4Batch) -> Result<Boolean, Text> with sys, fs {
         std::gpu::buffer_free(gb.moe_e_batch)?;
     }
     std::gpu::buffer_free(gb.params_buf)?;
+    if gb.q8_stage != 0 {
+        std::gpu::buffer_free(gb.q8_stage)?;
+        std::gpu::buffer_free(gb.swa_page_buf)?;
+        std::bytes::free(gb.swa_page_host)?;
+    }
     std::gpu::buffer_free(gb.cos_swa_buf)?;
     std::gpu::buffer_free(gb.sin_swa_buf)?;
     std::gpu::buffer_free(gb.cos_full_buf)?;
@@ -7264,8 +7604,13 @@ fn g4_free_state(st: G4State) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(st.gate_buf)?;
     std::gpu::buffer_free(st.up_buf)?;
     std::gpu::buffer_free(st.scores_buf)?;
-    std::gpu::buffer_free(st.kv_keys)?;
-    std::gpu::buffer_free(st.kv_values)?;
+    g4_free_list(st.kv_keys_layers)?;
+    g4_free_list(st.kv_values_layers)?;
+    if st.kv_stage != 0 {
+        std::gpu::buffer_free(st.kv_stage)?;
+        std::gpu::buffer_free(st.swa_page_buf)?;
+        std::bytes::free(st.swa_page_host)?;
+    }
     std::gpu::buffer_free(st.cos_swa_buf)?;
     std::gpu::buffer_free(st.sin_swa_buf)?;
     std::gpu::buffer_free(st.cos_full_buf)?;
@@ -7291,6 +7636,9 @@ fn g4_free_state(st: G4State) -> Result<Boolean, Text> with sys, fs {
     std::gpu::shader_free(st.sh_qk_norm)?;
     std::gpu::shader_free(st.sh_post_norm)?;
     std::gpu::shader_free(st.sh_attn)?;
+    if st.sh_q8_store != 0 {
+        std::gpu::shader_free(st.sh_q8_store)?;
+    }
     if st.sh_moe_router != 0 {
         std::gpu::shader_free(st.sh_moe_router)?;
         std::gpu::shader_free(st.sh_moe_up)?;
@@ -7400,13 +7748,17 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
     let spec_post: List<Integer> = [1, 0];
     let spec_attn_f32: List<Integer> = [0];
     let spec_attn_f16: List<Integer> = [1];
+    let spec_attn_q8: List<Integer> = [0, 1];
     let spec_q5: List<Integer> = [0];
     let spec_q8d: List<Integer> = [1];
     let spec_qk = spec_qk_f32;
     let spec_attn = spec_attn_f32;
-    if kv_f16 != 0 {
+    if kv_f16 == 1 {
         spec_qk = spec_qk_f16;
         spec_attn = spec_attn_f16;
+    } else if kv_f16 == 2 {
+        spec_qk = spec_qk_f32;
+        spec_attn = spec_attn_q8;
     }
     let sh_rmsnorm = load_shader(spv_dir, "rmsnorm.spv", 8, spec_none, device)?;
     let sh_argmax = load_shader("", argmax_spv_path(), 8, spec_none, device)?;
@@ -7418,6 +7770,12 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
     let sh_post_norm = load_shader(spv_dir, "gemma4_qk_norm.spv", 32, spec_post, device)?;
     let sh_attn = load_shader(spv_dir, "gemma4_attn.spv", 32, spec_attn, device)?;
     let shader_count = 9;
+    let sh_q8_store = 0;
+    if kv_f16 == 2 {
+        let spec_q8z: List<Integer> = [0, 0, 2];
+        sh_q8_store = load_shader(spv_dir, "q8_0_qkv.spv", 32, spec_q8z, device)?;
+        shader_count = shader_count + 1;
+    }
     let sh_moe_router = 0;
     let sh_moe_up = 0;
     let sh_moe_down_q5 = 0;
@@ -7504,6 +7862,8 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
         active_full_pairs: active_full,
         swa_rope_len: (g.key_length_swa / 2) * 4,
         full_rope_len: (g.head_dim / 2) * 4,
+        rope_theta_bits: g.rope_theta_bits,
+        rope_theta_swa_bits: g.rope_theta_swa_bits,
         eos_token_id: g.eos_token_id,
         bos_token_id: g.bos_token_id,
         mm: mm,
@@ -7520,6 +7880,7 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
         sh_qk_norm: sh_qk_norm,
         sh_post_norm: sh_post_norm,
         sh_attn: sh_attn,
+        sh_q8_store: sh_q8_store,
         sh_moe_router: sh_moe_router,
         sh_moe_up: sh_moe_up,
         sh_moe_down_q5: sh_moe_down_q5,
@@ -7541,13 +7902,16 @@ fn g4_load_shard(model_path: Text, label: Text, device: Integer, layer_start: In
         gate_buf: bf.gate_buf,
         up_buf: bf.up_buf,
         scores_buf: bf.scores_buf,
-        kv_keys: bf.kv_keys,
-        kv_values: bf.kv_values,
+        kv_keys_layers: bf.kv_keys_layers,
+        kv_values_layers: bf.kv_values_layers,
         kv_base: bf.kv_base,
         kv_stride: bf.kv_stride,
         kv_words: bf.kv_words,
         kv_swa_words: bf.kv_swa_words,
         kv_full_words: bf.kv_full_words,
+        kv_stage: bf.kv_stage,
+        swa_page_buf: bf.swa_page_buf,
+        swa_page_host: bf.swa_page_host,
         cos_swa_buf: bf.cos_swa_buf,
         sin_swa_buf: bf.sin_swa_buf,
         cos_full_buf: bf.cos_full_buf,
@@ -7887,38 +8251,63 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         is_split = 1;
         if split_layer == 0 {
             split_layer = (n_layer_total * 5) / 8;
-            let kv_elem_b = 4;
-            if kv_f16 == 1 {
-                kv_elem_b = 2;
-            }
-            let kv_per_layer = 2 * probe_kv_dim * capacity * kv_elem_b;
-            let stride = ss.layer_bytes + kv_per_layer;
-            if stride > 0 {
+            if n_layer_total > 1 && ss.layer_bytes > 0 {
+                let prefix: List<Integer> = std::list::repeat(n_layer_total + 1, 0);
+                let li_k = 0;
+                while li_k < n_layer_total {
+                    let kvb = g4_kv_layer_bytes_g(probe_g, li_k, capacity, kv_f16);
+                    std::list::set(prefix, li_k + 1, prefix[li_k] + kvb);
+                    li_k = li_k + 1;
+                }
                 let reserve = 1610612736;
                 let free_split = device_free_vram(split_device);
-                if free_split > 0 {
+                let free_primary = device_free_vram(device);
+                let target = split_layer;
+                let best = -1;
+                let best_score = -1000000000;
+                if free_split > 0 && free_primary > 0 {
                     auto_vram_guard = 1;
-                    let usable = free_split - reserve - ss.head_bytes;
-                    let max_layers = usable / stride;
-                    if usable < 0 || max_layers < 1 {
-                        max_layers = 1;
+                    let usable1 = free_split - reserve - ss.head_bytes;
+                    let usable0 = free_primary - reserve;
+                    let s = 1;
+                    while s < n_layer_total {
+                        let dev0 = s * ss.layer_bytes + prefix[s];
+                        let dev1 = (n_layer_total - s) * ss.layer_bytes
+                            + (prefix[n_layer_total] - prefix[s]) + ss.head_bytes;
+                        if dev0 <= usable0 && dev1 <= usable1 {
+                            let d = s - target;
+                            let score = -d * d;
+                            if best < 0 || score > best_score {
+                                best = s;
+                                best_score = score;
+                            }
+                        }
+                        s = s + 1;
                     }
-                    let needed = n_layer_total - split_layer;
-                    if needed > max_layers {
-                        split_layer = n_layer_total - max_layers;
+                    if best < 0 {
+                        // No split fits both cards; keep the 5/8 default so
+                        // the load fails loudly on the observed oversubscription.
+                        best = target;
+                    }
+                } else if free_split > 0 {
+                    auto_vram_guard = 1;
+                    let usable1 = free_split - reserve - ss.head_bytes;
+                    let min_s = n_layer_total - 1;
+                    let s = 1;
+                    while s < n_layer_total {
+                        let dev1 = (n_layer_total - s) * ss.layer_bytes
+                            + (prefix[n_layer_total] - prefix[s]) + ss.head_bytes;
+                        if dev1 <= usable1 && s < min_s {
+                            min_s = s;
+                        }
+                        s = s + 1;
+                    }
+                    if min_s < split_layer {
+                        split_layer = min_s;
                     }
                 }
-                let free_primary = device_free_vram(device);
-                if free_primary > 0 {
-                    auto_vram_guard = 1;
-                    let usable0 = free_primary - reserve;
-                    let max0 = usable0 / stride;
-                    if usable0 < 0 || max0 < 1 {
-                        max0 = 1;
-                    }
-                    if split_layer > max0 {
-                        split_layer = max0;
-                    }
+                if best > 0 {
+                    split_layer = best;
                 }
             }
             if split_layer < 1 {
@@ -8011,8 +8400,10 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         }
     }
     let kv_dtype_name = "f32";
-    if st0.kv_f16 != 0 {
+    if st0.kv_f16 == 1 {
         kv_dtype_name = "f16";
+    } else if st0.kv_f16 == 2 {
+        kv_dtype_name = "q8_0";
     }
     print(std::text::concat("kv_dtype: ", kv_dtype_name));
     print("kv_sinks: 0");
@@ -10868,6 +11259,18 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
     let sin_gpu = std::gpu::buffer_upload_bytes(st.sin_table, 0, cos_len, device)?;
     let bparams_buf = alloc_gpu_zero(16, device)?;
     let bparams_host = std::bytes::new(16, 0)?;
+    let q8_stage = 0;
+    let q8_norm_params = 0;
+    let q8_norm_params_host = 0;
+    let q8_quant_params = 0;
+    let q8_quant_params_host = 0;
+    if st.kv_dtype == 2 && st.is_moe != 0 {
+        q8_stage = alloc_gpu_zero(bmax * 2 * st.kv_dim * 4, device)?;
+        q8_norm_params = alloc_gpu_zero(bmax * 256, device)?;
+        q8_norm_params_host = std::bytes::new(bmax * 256, 0)?;
+        q8_quant_params = alloc_gpu_zero(bmax * 256, device)?;
+        q8_quant_params_host = std::bytes::new(bmax * 256, 0)?;
+    }
     let push4 = std::bytes::new(4, 0)?;
     let idx_host = std::bytes::new(bmax * 4, 0)?;
     let x_host = std::bytes::new(bmax * st.n_embd * 4, 0)?;
@@ -10929,6 +11332,11 @@ fn create_batch(st: State, spv_dir: Text, bmax: Integer, capacity: Integer, need
         sin_gpu: sin_gpu,
         bparams_buf: bparams_buf,
         bparams_host: bparams_host,
+        q8_stage: q8_stage,
+        q8_norm_params: q8_norm_params,
+        q8_norm_params_host: q8_norm_params_host,
+        q8_quant_params: q8_quant_params,
+        q8_quant_params_host: q8_quant_params_host,
         push4: push4,
         cmds: cmds,
         prefill_cmds: prefill_cmds,
@@ -11114,29 +11522,112 @@ fn record_batch_moe_cmd(st: State, b: Batch, batch: Integer) -> Result<Integer, 
         dispatch_batch_matmul(st, b, cmd, st.v_kind[layer], st.v_w[layer], b.norm_batch, b.v_batch, st.kv_dim, st.n_embd, 0, batch, 0, st.n_embd, st.kv_dim)?;
         std::gpu::cmd_barrier(cmd)?;
 
-        push::u32_le(st.push32, 0, st.n_head)?;
-        push::u32_le(st.push32, 4, st.n_head_kv)?;
-        push::u32_le(st.push32, 8, st.head_dim)?;
-        push::u32_le(st.push32, 12, 0)?;
-        push::u32_le(st.push32, 16, st.capacity)?;
-        push::u32_le(st.push32, 20, st.kv_dim)?;
-        push::f32_le(st.push32, 24, eps)?;
-        push::u32_le(st.push32, 28, batch)?;
-        let qk_grid = batch * (st.n_head + st.n_head_kv);
-        std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
-            b.q_batch,
-            b.k_batch,
-            b.v_batch,
-            st.q_norm_w[layer],
-            st.k_norm_w[layer],
-            st.cos_tbl_gpu,
-            st.sin_tbl_gpu,
-            st.kv_keys_layers[layer],
-            st.kv_values_layers[layer],
-            st.kv_staging,
-            b.bparams_buf
-        ], [qk_grid, 1, 1], st.push32)?;
-        std::gpu::cmd_barrier(cmd)?;
+        if st.kv_dtype == 2 {
+            let heads_total = st.n_head + st.n_head_kv;
+            let q_row_b = st.q_dim * 4;
+            let kv_row_b = st.kv_dim * 4;
+            let stage_tok_b = 2 * st.kv_dim * 4;
+            let hd_bytes = st.head_dim * 4;
+            let cos_bytes = st.positions * (st.head_dim / 2) * 4;
+            let t = 0;
+            while t < batch {
+                push::u32_le(st.push32, 0, st.n_head)?;
+                push::u32_le(st.push32, 4, st.n_head_kv)?;
+                push::u32_le(st.push32, 8, st.head_dim)?;
+                push::u32_le(st.push32, 12, 0)?;
+                push::u32_le(st.push32, 16, 1)?;
+                push::u32_le(st.push32, 20, st.kv_dim)?;
+                push::f32_le(st.push32, 24, eps)?;
+                push::u32_le(st.push32, 28, 0)?;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_norm, [
+                    b.q_batch,
+                    b.k_batch,
+                    b.v_batch,
+                    st.q_norm_w[layer],
+                    st.k_norm_w[layer],
+                    st.cos_tbl_gpu,
+                    st.sin_tbl_gpu,
+                    b.k_batch,
+                    b.v_batch,
+                    b.q8_stage,
+                    b.q8_norm_params
+                ], [
+                    t * q_row_b, t * kv_row_b, t * kv_row_b, 0, 0, 0, 0,
+                    t * kv_row_b, t * kv_row_b, t * stage_tok_b, t * 256
+                ], [
+                    q_row_b, kv_row_b, kv_row_b, hd_bytes, hd_bytes,
+                    cos_bytes, cos_bytes, kv_row_b, kv_row_b, stage_tok_b, 256
+                ], [heads_total, 1, 1], st.push32)?;
+                t = t + 1;
+            }
+            std::gpu::cmd_barrier(cmd)?;
+            let qz_grid = (2 * (st.kv_dim / 32) + 7) / 8;
+            let kv_q8_layer = st.capacity * (st.kv_dim / 32) * 36;
+            let seed_q = b.q_batch;
+            let seed_k = b.k_batch;
+            let seed_v = b.v_batch;
+            t = 0;
+            while t < batch {
+                push::u32_le(st.push32, 0, st.n_embd)?;
+                push::u32_le(st.push32, 4, st.kv_dim)?;
+                push::u32_le(st.push32, 8, st.head_dim)?;
+                push::u32_le(st.push32, 12, 0)?;
+                push::u32_le(st.push32, 16, 0)?;
+                push::u32_le(st.push32, 20, st.capacity)?;
+                push::f32_le(st.push32, 24, eps)?;
+                push::u32_le(st.push32, 28, 0)?;
+                std::gpu::cmd_dispatch_offsets(cmd, st.sh_qk_qz, [
+                    seed_q,
+                    seed_k,
+                    seed_v,
+                    b.x_batch,
+                    st.attn_norm[layer],
+                    b.attn_batch,
+                    b.cos_gpu,
+                    b.sin_gpu,
+                    st.kv_keys_layers[layer],
+                    st.kv_values_layers[layer],
+                    b.q8_stage,
+                    seed_q,
+                    seed_k,
+                    seed_v,
+                    b.q8_quant_params
+                ], [
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    t * stage_tok_b, 0, 0, 0, t * 256
+                ], [
+                    q_row_b, kv_row_b, kv_row_b, st.n_embd * 4, st.n_embd * 4,
+                    st.q_dim * 4, cos_bytes, cos_bytes, kv_q8_layer, kv_q8_layer,
+                    stage_tok_b, q_row_b, kv_row_b, kv_row_b, 256
+                ], [qz_grid, 1, 1], st.push32)?;
+                t = t + 1;
+            }
+            std::gpu::cmd_barrier(cmd)?;
+        } else {
+            push::u32_le(st.push32, 0, st.n_head)?;
+            push::u32_le(st.push32, 4, st.n_head_kv)?;
+            push::u32_le(st.push32, 8, st.head_dim)?;
+            push::u32_le(st.push32, 12, 0)?;
+            push::u32_le(st.push32, 16, st.capacity)?;
+            push::u32_le(st.push32, 20, st.kv_dim)?;
+            push::f32_le(st.push32, 24, eps)?;
+            push::u32_le(st.push32, 28, batch)?;
+            let qk_grid = batch * (st.n_head + st.n_head_kv);
+            std::gpu::cmd_dispatch(cmd, st.sh_qk_norm, [
+                b.q_batch,
+                b.k_batch,
+                b.v_batch,
+                st.q_norm_w[layer],
+                st.k_norm_w[layer],
+                st.cos_tbl_gpu,
+                st.sin_tbl_gpu,
+                st.kv_keys_layers[layer],
+                st.kv_values_layers[layer],
+                st.kv_staging,
+                b.bparams_buf
+            ], [qk_grid, 1, 1], st.push32)?;
+            std::gpu::cmd_barrier(cmd)?;
+        }
 
         push::u32_le(st.push32, 0, st.n_head)?;
         push::u32_le(st.push32, 4, st.n_head_kv)?;
@@ -11272,6 +11763,33 @@ fn write_batch_params(b: Batch, start_pos: Integer, sinks: Integer, window: Inte
     return Ok(true);
 }
 
+fn write_moe_q8_batch_params(b: Batch, start_pos: Integer, batch: Integer, sinks: Integer, window: Integer) -> Result<Boolean, Text> with sys, fs {
+    if b.q8_stage == 0 {
+        return Ok(true);
+    }
+    let t = 0;
+    while t < batch {
+        let pos = start_pos + t;
+        let page = pos;
+        if sinks > 0 && window > 0 && pos >= sinks {
+            page = sinks + (pos - sinks) % window;
+        }
+        let o = t * 256;
+        push::u32_le(b.q8_norm_params_host, o + 0, 0)?;
+        push::u32_le(b.q8_norm_params_host, o + 4, pos)?;
+        push::u32_le(b.q8_norm_params_host, o + 8, sinks)?;
+        push::u32_le(b.q8_norm_params_host, o + 12, window)?;
+        push::u32_le(b.q8_quant_params_host, o + 0, page)?;
+        push::u32_le(b.q8_quant_params_host, o + 4, pos)?;
+        push::u32_le(b.q8_quant_params_host, o + 8, sinks)?;
+        push::u32_le(b.q8_quant_params_host, o + 12, window)?;
+        t = t + 1;
+    }
+    std::gpu::buffer_write_bytes(b.q8_norm_params, 0, b.q8_norm_params_host, 0, batch * 256)?;
+    std::gpu::buffer_write_bytes(b.q8_quant_params, 0, b.q8_quant_params_host, 0, batch * 256)?;
+    return Ok(true);
+}
+
 fn run_batch_moe_chunk(st0: State, b0: Batch, st1: State, b1: Batch, tokens: List<Integer>, token_start: Integer, batch: Integer, start_pos: Integer) -> Result<MoeChunkTime, Text> with sys, fs, time {
     let cmd0 = b0.prefill_cmds[batch];
     let cmd1 = b1.prefill_cmds[batch];
@@ -11295,6 +11813,8 @@ fn run_batch_moe_chunk(st0: State, b0: Batch, st1: State, b1: Batch, tokens: Lis
     }
     write_batch_params(b0, start_pos, st0.kv_sinks, st0.kv_window)?;
     write_batch_params(b1, start_pos, st0.kv_sinks, st0.kv_window)?;
+    write_moe_q8_batch_params(b0, start_pos, batch, st0.kv_sinks, st0.kv_window)?;
+    write_moe_q8_batch_params(b1, start_pos, batch, st0.kv_sinks, st0.kv_window)?;
     let t0 = std::datetime::monotonic_ns();
     std::gpu::cmd_submit_wait(cmd0)?;
     let t1 = std::datetime::monotonic_ns();
@@ -11442,6 +11962,7 @@ fn run_batch_prefill(st: State, b: Batch, tokens: List<Integer>, token_start: In
     push::u32_le(b.bparams_host, 8, st.kv_sinks)?;
     push::u32_le(b.bparams_host, 12, st.kv_window)?;
     std::gpu::buffer_write_bytes(b.bparams_buf, 0, b.bparams_host, 0, 16)?;
+    write_moe_q8_batch_params(b, start_pos, batch, st.kv_sinks, st.kv_window)?;
     std::gpu::cmd_submit_wait(cmd)?;
     return Ok(true);
 }
@@ -11537,6 +12058,13 @@ fn free_batch(b: Batch) -> Result<Boolean, Text> with sys, fs {
     std::gpu::buffer_free(b.cos_gpu)?;
     std::gpu::buffer_free(b.sin_gpu)?;
     std::gpu::buffer_free(b.bparams_buf)?;
+    if b.q8_stage != 0 {
+        std::gpu::buffer_free(b.q8_stage)?;
+        std::gpu::buffer_free(b.q8_norm_params)?;
+        std::gpu::buffer_free(b.q8_quant_params)?;
+        std::bytes::free(b.q8_norm_params_host)?;
+        std::bytes::free(b.q8_quant_params_host)?;
+    }
     if b.moe_hidden_batch != 0 {
         std::gpu::buffer_free(b.moe_hidden_batch)?;
         std::gpu::buffer_free(b.moe_route_idx)?;
@@ -12053,18 +12581,27 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
     let kv_dtype_name = "f32";
-    if st.kv_f16 != 0 {
+    if st.kv_f16 == 1 {
         kv_dtype_name = "f16";
+    } else if st.kv_f16 == 2 {
+        kv_dtype_name = "q8_0";
     }
     print(std::text::concat("kv_dtype: ", kv_dtype_name));
     print("kv_sinks: 0");
     print("kv_window: 0");
-    let kv_elem_b = 4;
-    if st.kv_f16 != 0 {
-        kv_elem_b = 2;
+    let kv_bytes_alloc = 0;
+    if st.kv_f16 == 2 {
+        kv_bytes_alloc = 2 * st.n_full * capacity * (st.kv_dim / 32) * 36;
+    } else {
+        let kv_elem_b = 4;
+        if st.kv_f16 == 1 {
+            kv_elem_b = 2;
+        }
+        kv_bytes_alloc = 2 * st.n_full * st.kv_dim * capacity * kv_elem_b;
     }
-    let kv_bytes_alloc = 2 * st.n_full * st.kv_dim * capacity * kv_elem_b;
+    let kv_mib = std::math::round((std::math::to_real(kv_bytes_alloc) / 1048576.0) * 100.0) / 100.0;
     print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
+    print(std::text::concat("kv_mib: ", std::text::from_real(kv_mib)));
     let ssm_state_bytes = st.n_linear * st.ssm_v_heads * st.ssm_state_size * st.ssm_state_size * 4;
     print(std::text::concat("ssm_state_bytes: ", std::text::from_int(ssm_state_bytes)));
     let ssm_conv_bytes = st.n_linear * 3 * st.ssm_conv_dim * 4;
@@ -12478,18 +13015,6 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         }
     }
     if kv_dtype == 2 {
-        if probe_g.arch_qwen35 != 0 {
-            std::bytes::free(probe_mm)?;
-            return Error("--kv-dtype q8_0 is not supported for qwen35 models");
-        }
-        if probe_g.arch_gemma4 != 0 {
-            std::bytes::free(probe_mm)?;
-            return Error("--kv-dtype q8_0 is not supported for gemma4 models");
-        }
-        if probe_g.arch_moe != 0 {
-            std::bytes::free(probe_mm)?;
-            return Error("--kv-dtype q8_0 is not supported for qwen3moe models");
-        }
         if probe_g.head_dim % 32 != 0 {
             std::bytes::free(probe_mm)?;
             return Error("--kv-dtype q8_0 requires head_dim to be a multiple of 32");
@@ -12675,11 +13200,16 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 // Measured sweeps show 5/8 is the throughput sweet spot; only
                 // deviate when the sysfs VRAM report says this split would not
                 // fit (head + tail layers on split_device, prefix on device).
-                let kv_elem_b = 4;
-                if kv_dtype == 1 {
-                    kv_elem_b = 2;
+                let kv_per_layer = 0;
+                if kv_dtype == 2 {
+                    kv_per_layer = 2 * (probe_kv_dim / 32) * 36 * capacity;
+                } else {
+                    let kv_elem_b = 4;
+                    if kv_dtype == 1 {
+                        kv_elem_b = 2;
+                    }
+                    kv_per_layer = 2 * probe_kv_dim * capacity * kv_elem_b;
                 }
-                let kv_per_layer = 2 * probe_kv_dim * capacity * kv_elem_b;
                 let stride = ss.layer_bytes + kv_per_layer;
                 if cache_mode {
                     let gate_blocks = (probe_n_embd / 256) * probe_expert_ff;
@@ -12821,6 +13351,11 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         sin_gpu: 0,
         bparams_buf: 0,
         bparams_host: 0,
+        q8_stage: 0,
+        q8_norm_params: 0,
+        q8_norm_params_host: 0,
+        q8_quant_params: 0,
+        q8_quant_params_host: 0,
         push4: 0,
         cmds: std::list::repeat(0, 0),
         prefill_cmds: std::list::repeat(0, 0),
@@ -12878,6 +13413,13 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             }
         } else {
             cand = 16;
+        }
+        if is_moe != 0 {
+            // The batched MoE expert shaders index only gl_WorkGroupID.x;
+            // keep the chunk's expert workgroup count within the 65535 limit.
+            while cand > 16 && (cand * st.top_k * st.expert_ff + 3) / 4 > 65535 {
+                cand = cand / 2;
+            }
         }
         prefill_chunk = cand;
     }
@@ -13018,8 +13560,15 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     }
     print(std::text::concat("kv_bytes_alloc: ", std::text::from_int(kv_bytes_alloc)));
     if is_moe != 0 && !cache_mode {
-        let kv0 = 2 * split_layer * st.kv_dim * capacity * kv_elem_b;
-        let kv1 = 2 * (n_layer_total - split_layer) * st.kv_dim * capacity * kv_elem_b;
+        let kv0 = 0;
+        let kv1 = 0;
+        if st.kv_dtype == 2 {
+            kv0 = 2 * split_layer * (st.kv_dim / 32) * 36 * capacity;
+            kv1 = 2 * (n_layer_total - split_layer) * (st.kv_dim / 32) * 36 * capacity;
+        } else {
+            kv0 = 2 * split_layer * st.kv_dim * capacity * kv_elem_b;
+            kv1 = 2 * (n_layer_total - split_layer) * st.kv_dim * capacity * kv_elem_b;
+        }
         print(std::text::concat("split_dev0_kv_bytes: ", std::text::from_int(kv0)));
         print(std::text::concat("split_dev1_kv_bytes: ", std::text::from_int(kv1)));
     }

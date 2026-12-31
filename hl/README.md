@@ -1,3 +1,110 @@
+# Pure Helios (`.hl`) Phase 33A — `--kv-dtype q8_0` for `qwen35`, `gemma4` and `qwen3moe`
+
+`--kv-dtype q8_0` now works for `qwen35`, `gemma4` and `qwen3moe` (in addition
+to `qwen2`/`llama`), using the Phase 23/24 `9 u32 = 36 B` block layout (word 0
+= f16 scale, words 1..8 = 32 signed int8) and vectorized `bitfieldExtract`
+dequantization. `f32`/`f16` paths are unchanged. Only `hl/runner.hl`,
+`hl/README.md`, `shaders/qwen35_attn_gate.{comp,spv}` and
+`shaders/gemma4_attn.{comp,spv}` changed; `shaders/q8_0_qkv.spv` and
+`shaders/softmax_attn_static.spv` were reused unchanged.
+
+## Architecture
+
+| Arch | KV buffer / q8 store | q8 read |
+|---|---|---|
+| `qwen35` | per-full-attention-layer `kv_keys_layers`/`kv_values_layers` (`8` full layers on Qwen3.5-9B); direct in-shader q8 block quantize in `qwen35_attn_gate.comp` `MODE=0` (spec id 2 `KV_Q8`) | `qwen35_attn_gate.comp` `MODE=1` block `bitfieldExtract` K dot + adjacent-pair V accumulation |
+| `gemma4` | per-layer `kv_keys_layers`/`kv_values_layers` (SWA stride `min(capacity,1024)`, 5/30 global layers grow KV); `gemma4_qk_norm.spv` unchanged, rotates/normalizes into f32 `kv_stage`, then `q8_0_qkv.spv` `KV_Q8=2` quantizes into the layer's q8 cache | `gemma4_attn.comp` spec id 1 `KV_Q8` block `bitfieldExtract` K dot + V accumulation |
+| `qwen3moe` | per-layer buffers already existed; `qk_norm.spv` unchanged, writes f32 staging, then `q8_0_qkv.spv` `KV_Q8=2` quantizes (decode + expert-cache + per-token batched prefill staging) | `softmax_attn_static.spv` `KV_Q8=1` (decode/split) and `batch_attn.spv` `KV_Q8=1` (prefill) unchanged |
+
+Additional required cleanups in `hl/runner.hl`:
+
+- `gemma4` RoPE cos/sin rows are generated per token/row instead of keeping
+  full `positions × rope_len` host tables; the old tables duplicated per shard
+  exceeded the Helios `std::bytes` 2 GiB live-buffer ceiling at `ctx >= 262144`.
+- `gemma4` split auto-balance computes exact per-layer KV bytes (SWA capped at
+  `swa_window=1024`, full layers at `capacity`) and q8 `(kv_dim/32)*36` rows.
+- `qwen3moe` batched-prefill chunk is capped at `32` when the expert
+  workgroup count `(chunk*top_k*expert_ff+3)/4 <= 65535`; the existing chunk-64
+  selection exceeded `sh_moe_up_batch`'s 1D grid limit (`98304`) on Qwen3-30B.
+- `--kv-dtype q8_0` still fails closed on non-multiple-of-32 `head_dim`/
+  `kv_dim` (per-layer check for `gemma4`).
+
+## Long-context `NEEDLE` sweep (`"velvet glacier"` verbatim recall, no OOM)
+
+Greedy, `--prompt NEEDLE --prompt-len <N> --max-tokens 32 --no-print-prompt`,
+`--kv-dtype q8_0`; `kv_mib` is `kv_bytes_alloc / 2^20`; peak GPU MiB is the
+whole-process `nvidia-smi`/`card1` VRAM peak (card1 includes the shared-host
+ComfyUI baseline ~`4.3 GiB`). `Qwen3.5-9B` is single RTX 4060 Ti; `gemma4`
+and `qwen3moe` use `--device 0 --split-device 1`.
+
+| Arch / model | `ctx` | `prompt_len` | `kv_mib` | Peak GPU0 / GPU1 MiB | prefill tok/s | decode tok/s | Recall `"velvet glacier"` |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `qwen35` Qwen3.5-9B | `65536` | `3083` | `1152.00` | `6297` / `4309` | `172.71` | `34.50` | PASS (`271, 861, 16612, 90533`) |
+| `qwen35` Qwen3.5-9B | `131072` | `3083` | `2304.00` | `7453` / `4321` | `173.56` | `34.56` | PASS |
+| `qwen35` Qwen3.5-9B | `262144` | `3083` | `4608.00` | `9765` / `4331` | `173.17` | `34.57` | PASS |
+| `qwen35` Qwen3.5-9B | `393216` | `3083` | `6912.00` | `12077` / `4248` | `173.11` | `34.58` | PASS |
+| `qwen35` Qwen3.5-9B | `500000` | `3083` | `8789.06` | `13962` / `4363` | `172.82` | `34.62` | PASS |
+| `qwen35` Qwen3.5-9B | `262144` | `8195` | `4608.00` | `9761` / `4480` | `102.77` | `23.56` | PASS |
+| `gemma4` 26B-A4B | `65536` | `3068` | `832.50` | `12048` / `9663` | `63.55` | `25.50` | PASS (`49757, 80394, 236761, 108, 818, …`) |
+| `gemma4` 26B-A4B | `131072` | `3068` | `1552.50` | `12484` / `9956` | `63.49` | `25.53` | PASS |
+| `gemma4` 26B-A4B | `262144` | `3068` | `2992.50` | `14509` / `10039` | `63.84` | `25.47` | PASS |
+| `gemma4` 26B-A4B | `393216` | `3068` | `4432.50` | `12159` / `11551` | `36.24` | `16.51` | PASS |
+| `gemma4` 26B-A4B | `500000` | `3068` | `5605.66` | `12869` / `11669` | `36.19` | `16.33` | PASS |
+| `gemma4` 26B-A4B | `262144` | `8186` | `2992.50` | `13872` / `9690` | `44.18` | `14.86` | PASS |
+| `qwen3moe` Qwen3-30B-A3B | `32768` | `3083` | `1728.00` | `15114` / `9112` | `206.39` | `69.82` | PASS (`71326, 93767, …`) |
+| `qwen3moe` Qwen3-30B-A3B | `65536` | `3083` | `3456.00` | `15331` / `11033` | `199.49` | `67.97` | PASS |
+| `qwen3moe` Qwen3-30B-A3B | `131072` | `3083` | `6912.00` | `15329` / `12107` | `35.66` | `11.30` | PASS |
+| `qwen3moe` Qwen3-30B-A3B | `65536` | `8195` | `3456.00` | `15329` / `10746` | `169.13` | `55.26` | PASS |
+
+`f16` shared-context comparison (same NEEDLE prompt, `--max-tokens 32`):
+
+| Model | `ctx` | `kv_dtype` | `kv_mib` | Peak GPU0 / GPU1 MiB | prefill tok/s | decode tok/s | Recall |
+|---|---:|---|---:|---:|---:|---:|---|
+| Qwen3.5-9B | `65536` | `f16` | `2048.00` | `7193` / `4247` | `219.81` | `40.79` | PASS |
+| Qwen3.5-9B | `65536` | `q8_0` | `1152.00` | `6297` / `4309` | `172.71` | `34.50` | PASS |
+| gemma4 26B-A4B | `65536` | `f16` | `1480.00` | `12448` / `9794` | `58.47` | `27.37` | PASS |
+| gemma4 26B-A4B | `65536` | `q8_0` | `832.50` | `12048` / `9663` | `63.55` | `25.50` | PASS |
+| Qwen3-30B-A3B | `32768` | `f16` | `3072.00` | `14891` / `10521` | `187.62` | `61.06` | PASS |
+| Qwen3-30B-A3B | `32768` | `q8_0` | `1728.00` | `15114` / `9112` | `206.39` | `69.82` | PASS |
+
+- KV footprint ratio is exactly `36/64 = 0.5625` (`-43.75%` vs `f16`) for all
+  three architectures. `qwen35` `f16` prefill/decode is faster at the short
+  3k prompt because the legacy f16/half2 path has fewer instructions than the
+  q8 block unpack; `gemma4` q8 prefill is `+8.7%` faster and decode `-6.8%`
+  at 3068 prompt; `qwen3moe` q8 is within noise/faster and saves 1.31 GiB at
+  32k.
+- Highest OOM-free contexts: `Qwen3.5-9B q8_0 = 500000` (peak 13.6 GiB on the
+  16 GiB 4060 Ti; `kv_mib 8789.06`), `gemma4 26B-A4B q8_0 = 500000` (peak
+  `12869/11669` MiB across the two cards), `Qwen3-30B-A3B q8_0 = 131072`
+  (peak `15329/12107` MiB; 17.28 GiB weights leave ~6.7 GiB total KV headroom,
+  and prefill chunk auto-drops to `16` at 131k). `262144`/`393216`/`500000`
+  capacity rows use a `3083`-token NEEDLE prompt plus one `8192`-token prompt
+  per arch; true 200k-token prefill is bounded by the current O(N²)
+  single-token attention shader (hours at 200k), not by VRAM.
+- Remaining ceiling: next step is `q4_0` KV (`~18-20 B/32` blocks) for another
+  ~`44%` reduction; `qwen3moe` 131k is limited by the 17.28 GiB Q4_K_M weights
+  on the 28 GB dual-GPU host; `gemma4` 500k leaves little headroom on the
+  12.3 GiB card1 (shared with ComfyUI).
+
+## Regression (new worktree vs `main @ f5b489e` baseline)
+
+| Check | Result |
+|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16` | exact 16/16 IDs; new `240.27`/`289.64` vs baseline `240.54`/`293.58` tok/s |
+| `Qwen3.5-9B-Q4_K_M` `P1` 16 tok `f16` | exact 16/16 IDs; new `12.51`/`50.96` vs baseline `12.64`/`51.08` tok/s |
+| `Qwen3-30B-A3B` `--split-layer 40` `P1` 64 tok `f16` | exact 64/64 IDs; new `82.28` vs baseline `82.16` tok/s |
+| `gemma-4-26B-A4B-it` split `P1` 8 tok `f16` | exact 8/8 IDs vs baseline (`45518, 107, 101, 818, 5279, 529, 7001, 563`); within noise |
+| `Qwen2.5-7B` | model not present under `/home/cmarin78/Documents/Projects/pi/models/` (skipped; Qwen2.5/llama q8 path untouched) |
+| Shaders | `glslangValidator -V --target-env vulkan1.0` + `spirv-val --target-env vulkan1.0` PASS on `qwen35_attn_gate.spv`, `gemma4_attn.spv` |
+| Build/check | `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl` → `0 diagnostics`; `helios build hl/runner.hl -o target/hl-runner` → built |
+| Teardown | zero orphan `hl-runner` processes; `hl/.helios` removed |
+
+Note: `q8_0` KV is lossy by design; greedy tokens can differ from `f16` on
+low-margin prompts (e.g. bare `P1` ids with a split change) while `NEEDLE`
+recall and chat/P2 outputs remain correct. `f16` is byte-identical to baseline.
+
+---
+
 # Pure Helios (`.hl`) Phase 32 — `gemma4` Tokenizer + Live `--serve-unix` Chat
 
 `hl/runner.hl` now tokenizes and detokenizes the `gemma4` GGUF vocabulary
@@ -40,9 +147,10 @@ differs: 12B has `[258883, 258882]`, 26B omits it):
 - generation stops on `model_eos_token_id` (`106` `<turn|>`) and `<eos>` (`1`),
   producing `finish_reason: "stop"`.
 
-`--lookup`, `--draft`, `--kv-dtype q8_0`, `--kv-sinks`/`--kv-window` remain
-fail-closed for `gemma4`; `--kv-dtype f16` is unchanged. `--serve-unix`
-requires `--ctx >= 16` and prewarms every prefill chunk size in `1..16` at load.
+`--lookup`, `--draft`, `--kv-sinks`/`--kv-window` remain fail-closed for
+`gemma4`; `--kv-dtype f16` is unchanged and `--kv-dtype q8_0` is enabled in
+Phase 33A above. `--serve-unix` requires `--ctx >= 16` and prewarms every
+prefill chunk size in `1..16` at load.
 
 ### Tokenizer parity vs `llama.cpp b12284` (`llama-tokenize`, `--parse-special` default)
 
@@ -114,7 +222,7 @@ First-request `load_ms: 53.996`; later requests `load_ms: 0`.
 | `Llama-3.2-1B-Instruct-Q4_K_M` `P1`/`P2` 16 tok (`llama3`) | exact 16/16 IDs both; `286.63`/`289.09` → `291.67`/`289.58 tok/s`; live server `chat_template: llama3`, 200, `stop`, clean UTF-8 |
 | `Qwen3.5-9B-Q4_K_M` `P1`/`P2` 16 tok (`chatml`) | exact 16/16 IDs both; `51.13`/`50.17` → `50.95`/`51.10 tok/s`; live server `chat_template: chatml`, 200, chunked SSE TTFT `0.155–0.187 s`, clean UTF-8 |
 | `Qwen3-30B-A3B-Instruct-2507` dual-GPU `40/8` (`--device 0 --split-device 1 --split-layer 40`, `f16`, `ctx 8192`) | `P1`/`P2` 64 tok exact 64/64 IDs both; baseline `74.15`/`77.55` → new `79.51`/`79.74 tok/s` (`split_layer: 40`; shared-host/card1 DPM varies, documented `81–82 tok/s` band) |
-| `gemma4` fail-closed | `--lookup`, `--draft`, `--kv-dtype q8_0`, `--kv-sinks/--kv-window` unchanged; `--serve-unix` with `--ctx < 16` → `--serve-unix requires --ctx >= 16` |
+| `gemma4` fail-closed | `--lookup`, `--draft`, `--kv-sinks/--kv-window` unchanged; `--kv-dtype q8_0` enabled in Phase 33A; `--serve-unix` with `--ctx < 16` → `--serve-unix requires --ctx >= 16` |
 | Teardown | `hl-server` SIGTERM → exit `0`, zero orphan `hl-runner`/`hl-server` processes |
 
 ## Verification commands (Phase 32)

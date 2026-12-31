@@ -61,6 +61,614 @@ layout(push_constant) uniform ParamsPush {
     float scale;
 } p;
 
+#ifdef BATCH_PREFILL
+
+// Tiled online-softmax causal GQA prefill.
+//
+// Each workgroup owns one KV head, `bq` consecutive query tokens and all
+// `group = n_head / n_head_kv` query heads sharing that KV head (NQ = bq*group
+// query vectors, NQ*head_dim <= 4096). K/V rows are read and dequantized once
+// per key row and reused across every query vector in the block:
+//   - Phase A: thread `lid` owns key row `ar = tile`; it decodes that K row
+//     once and computes all NQ dot products against q_sh4 (transposed Q tile,
+//     vec4 over contiguous query vectors) into 8 vec4 accumulators.
+//   - Softmax: 4 lanes per query vector reduce tile max/sum via `red`,
+//     update running (m, l) and write exp weights into qv-major `s_scores`.
+//   - Phase V: thread owns head-dim `d` (and half the query-vector blocks
+//     when head_dim == 64) and loops keys, reading each V element once and
+//     accumulating vec4 outputs for its query-vector blocks.
+const uint TILE = 128u;
+const uint MAX_NQ = 32u;
+const float NEG_INF = -3.0e38;
+
+shared vec4 q_sh4[1024u];
+shared vec4 s_scores4[1024u];
+shared float red[128u];
+shared float sm[32u];
+shared float sl[32u];
+shared float salpha[32u];
+shared uint s_qend[32u];
+shared uint s_ws[32u];
+
+#define QK_DIM(dv, kvv) { \
+    uint _qb = (dv) * qbstride; \
+    float _kv = (kvv); \
+    s0 += q_sh4[_qb + 0u] * _kv; \
+    s1 += q_sh4[_qb + 1u] * _kv; \
+    s2 += q_sh4[_qb + 2u] * _kv; \
+    s3 += q_sh4[_qb + 3u] * _kv; \
+    s4 += q_sh4[_qb + 4u] * _kv; \
+    s5 += q_sh4[_qb + 5u] * _kv; \
+    s6 += q_sh4[_qb + 6u] * _kv; \
+    s7 += q_sh4[_qb + 7u] * _kv; \
+}
+
+#define SCORE_OK(qi) (kk <= s_qend[qi] && (!win_active || kk < sinks || kk >= s_ws[qi]))
+
+#define STORE_SCORES(j, sv) { \
+    uint _q0 = (j) * 4u; \
+    vec4 _sc = (sv) * scale; \
+    _sc.x = SCORE_OK(_q0 + 0u) ? _sc.x : NEG_INF; \
+    _sc.y = SCORE_OK(_q0 + 1u) ? _sc.y : NEG_INF; \
+    _sc.z = SCORE_OK(_q0 + 2u) ? _sc.z : NEG_INF; \
+    _sc.w = SCORE_OK(_q0 + 3u) ? _sc.w : NEG_INF; \
+    s_scores4[lid * 8u + (j)] = _sc; \
+}
+
+#define V_SCALE(j, av) { \
+    if ((j) < nblocks && (((j) & (hps - 1u)) == sub)) { \
+        uint _q0 = (j) * 4u; \
+        av *= vec4(salpha[_q0], salpha[_q0 + 1u], salpha[_q0 + 2u], salpha[_q0 + 3u]); \
+    } \
+}
+
+#define V_ACC(j, av, vv) { \
+    if ((j) < nblocks && (((j) & (hps - 1u)) == sub)) { \
+        av += s_scores4[u * 8u + (j)] * (vv); \
+    } \
+}
+
+#define V_SCALE_ALL(j, av) { \
+    uint _q0 = (j) * 4u; \
+    av *= vec4(salpha[_q0], salpha[_q0 + 1u], salpha[_q0 + 2u], salpha[_q0 + 3u]); \
+}
+
+#define V_ACC_ALL(j, av, vv) { \
+    av += s_scores4[u * 8u + (j)] * (vv); \
+}
+
+#define V_LOAD(uu, vvo) { \
+    uint _kk = k0 + (uu); \
+    uint _page = win_active ? pages[_kk] : _kk; \
+    float _vv = 0.0; \
+    if (KV_Q8 != 0u) { \
+        uint _blk = (_page * blocks_page + v_blk_word) * 9u; \
+        float _ks = unpackHalf2x16(values[_blk]).x; \
+        uint _qw = values[_blk + 1u + v_word]; \
+        _vv = float(bitfieldExtract(int(_qw), v_shift, 8)) * _ks; \
+    } else if (KV_F16 != 0u) { \
+        uint _widx = _page * (p.kv_dim >> 1u) + v_half_idx; \
+        vec2 _vp = unpackHalf2x16(values[_widx]); \
+        _vv = v_upper ? _vp.y : _vp.x; \
+    } else { \
+        uint _idx = _page * p.kv_dim + v_f32_off; \
+        _vv = uintBitsToFloat(values[_idx]); \
+    } \
+    vvo = _vv; \
+}
+
+#define V_OUT_LANE(qi, aval) { \
+    if ((qi) < nq) { \
+        uint _tk = (qi) / group; \
+        if (_tk < ntok) { \
+            uint _gh = (qi) - _tk * group; \
+            float _lv = sl[(qi)]; \
+            float _inv = (_lv > 0.0) ? (1.0 / _lv) : 0.0; \
+            outv[(qblock_start + _tk) * q_stride + (kv * group + _gh) * hd + d] = (aval) * _inv; \
+        } \
+    } \
+}
+
+#define V_OUT(j, av) { \
+    if ((j) < nblocks && (((j) & (hps - 1u)) == sub)) { \
+        uint _q0 = (j) * 4u; \
+        V_OUT_LANE(_q0 + 0u, (av).x) \
+        V_OUT_LANE(_q0 + 1u, (av).y) \
+        V_OUT_LANE(_q0 + 2u, (av).z) \
+        V_OUT_LANE(_q0 + 3u, (av).w) \
+    } \
+}
+
+#define P_OUT_LANE(qi, aval) { \
+    if ((qi) < nq) { \
+        scores[pbase + 2u * nq + (qi) * hd + d] = (aval); \
+    } \
+}
+
+#define P_OUT(j, av) { \
+    if ((j) < nblocks && (((j) & (hps - 1u)) == sub)) { \
+        uint _q0 = (j) * 4u; \
+        P_OUT_LANE(_q0 + 0u, (av).x) \
+        P_OUT_LANE(_q0 + 1u, (av).y) \
+        P_OUT_LANE(_q0 + 2u, (av).z) \
+        P_OUT_LANE(_q0 + 3u, (av).w) \
+    } \
+}
+
+#define P_OUT_ALL(j, av) { \
+    uint _q0 = (j) * 4u; \
+    P_OUT_LANE(_q0 + 0u, (av).x) \
+    P_OUT_LANE(_q0 + 1u, (av).y) \
+    P_OUT_LANE(_q0 + 2u, (av).z) \
+    P_OUT_LANE(_q0 + 3u, (av).w) \
+}
+
+#define MERGE_LANE(qi, dv) { \
+    if ((qi) < nq) { \
+        uint _tk = (qi) / group; \
+        if (_tk < ntok) { \
+            float _M = NEG_INF; \
+            uint _s = 0u; \
+            while (_s < nsplits) { \
+                float _ms = scores[pbase + _s * pstride + (qi)]; \
+                _M = max(_M, _ms); \
+                _s = _s + 1u; \
+            } \
+            if (_M > NEG_INF) { \
+                float _lt = 0.0; \
+                float _at = 0.0; \
+                _s = 0u; \
+                while (_s < nsplits) { \
+                    uint _b = pbase + _s * pstride; \
+                    float _ms = scores[_b + (qi)]; \
+                    if (_ms > NEG_INF) { \
+                        float _a = exp(_ms - _M); \
+                        _lt += scores[_b + nq + (qi)] * _a; \
+                        _at += scores[_b + 2u * nq + (qi) * hd + (dv)] * _a; \
+                    } \
+                    _s = _s + 1u; \
+                } \
+                if (_lt > 0.0) { \
+                    uint _gh = (qi) - _tk * group; \
+                    outv[(qblock_start + _tk) * q_stride + (kv * group + _gh) * hd + (dv)] = _at / _lt; \
+                } \
+            } \
+        } \
+    } \
+}
+
+#define MERGE_BLOCK_COND(j) { \
+    if ((j) < nblocks && (((j) & (hps - 1u)) == sub)) { \
+        uint _q0 = (j) * 4u; \
+        MERGE_LANE(_q0 + 0u, d) \
+        MERGE_LANE(_q0 + 1u, d) \
+        MERGE_LANE(_q0 + 2u, d) \
+        MERGE_LANE(_q0 + 3u, d) \
+    } \
+}
+
+#define MERGE_BLOCK_ALL(j) { \
+    uint _q0 = (j) * 4u; \
+    MERGE_LANE(_q0 + 0u, d) \
+    MERGE_LANE(_q0 + 1u, d) \
+    MERGE_LANE(_q0 + 2u, d) \
+    MERGE_LANE(_q0 + 3u, d) \
+}
+
+void main() {
+    uint kv = gl_WorkGroupID.x;
+    uint qblk = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    uint hd = p.head_dim;
+    uint half_hd = hd >> 1u;
+    uint group = p.n_head / p.n_head_kv;
+    uint q_stride = p.pos;
+    float scale = p.scale;
+
+    uint base_pos = params[0];
+    uint sinks = params[2];
+    uint window = params[3];
+    uint batch = params[4];
+    bool win_active = (sinks > 0u && window > 0u);
+    uint ctrl = p.layer;
+    uint mode = ctrl & 0xffffu;
+    uint nsplits = ctrl >> 16u;
+    if (nsplits < 1u) { nsplits = 1u; }
+
+    uint nqmax = 4096u / hd;
+    if (nqmax > MAX_NQ) { nqmax = MAX_NQ; }
+    uint bq = nqmax / group;
+    if (bq > 8u) { bq = 8u; }
+    if (bq < 1u) { bq = 1u; }
+    uint qblock_start = qblk * bq;
+    if (qblock_start >= batch) {
+        return;
+    }
+    uint ntok = batch - qblock_start;
+    if (ntok > bq) { ntok = bq; }
+    uint nq = bq * group;
+    uint nblocks = (nq + 3u) >> 2u;
+    uint qstride = 4096u / hd;
+    uint qbstride = qstride >> 2u;
+
+    uint hps = 128u / hd;
+    if (hps < 1u) { hps = 1u; }
+    if (hps > 8u) { hps = 8u; }
+    uint d = lid % hd;
+    uint sub = lid / hd;
+    bool v_ok = (sub < hps) && (d < hd);
+    uint nqb = (batch + bq - 1u) / bq;
+    uint pstride = 2u * nq + nq * hd;
+    uint pbase = ((kv * nqb + qblk) * nsplits) * pstride;
+
+    if (mode == 2u) {
+        if (v_ok) {
+            if (hps == 1u) {
+                MERGE_BLOCK_ALL(0u)
+                MERGE_BLOCK_ALL(1u)
+                MERGE_BLOCK_ALL(2u)
+                MERGE_BLOCK_ALL(3u)
+                MERGE_BLOCK_ALL(4u)
+                MERGE_BLOCK_ALL(5u)
+                MERGE_BLOCK_ALL(6u)
+                MERGE_BLOCK_ALL(7u)
+            } else {
+                MERGE_BLOCK_COND(0u)
+                MERGE_BLOCK_COND(1u)
+                MERGE_BLOCK_COND(2u)
+                MERGE_BLOCK_COND(3u)
+                MERGE_BLOCK_COND(4u)
+                MERGE_BLOCK_COND(5u)
+                MERGE_BLOCK_COND(6u)
+                MERGE_BLOCK_COND(7u)
+            }
+        }
+        return;
+    }
+    uint split = gl_WorkGroupID.z;
+    if (mode == 1u) {
+        pbase = pbase + split * pstride;
+    }
+
+    // Load Q transposed: q_sh4[d * qbstride + qv / 4] = 4 query vectors.
+    uint zi = lid;
+    while (zi < 1024u) {
+        q_sh4[zi] = vec4(0.0);
+        zi = zi + 128u;
+    }
+    barrier();
+    uint qtotal = nq * hd;
+    uint qi = lid;
+    while (qi < qtotal) {
+        uint qv = qi / hd;
+        uint d = qi - qv * hd;
+        uint tk = qv / group;
+        if (tk < ntok) {
+            uint gh = qv - tk * group;
+            uint head = kv * group + gh;
+            float val = q[(qblock_start + tk) * q_stride + head * hd + d];
+            uint blk = qv >> 2u;
+            uint lane4 = qv & 3u;
+            uint idx = d * qbstride + blk;
+            if (lane4 == 0u) { q_sh4[idx].x = val; }
+            else if (lane4 == 1u) { q_sh4[idx].y = val; }
+            else if (lane4 == 2u) { q_sh4[idx].z = val; }
+            else { q_sh4[idx].w = val; }
+        }
+        qi = qi + 128u;
+    }
+    if (lid < MAX_NQ) {
+        uint tk0 = lid / group;
+        uint qp0 = base_pos + qblock_start + tk0;
+        uint ws0 = 0u;
+        if (qp0 + 1u > window) {
+            ws0 = qp0 + 1u - window;
+        }
+        if (ws0 < sinks) { ws0 = sinks; }
+        s_qend[lid] = qp0;
+        s_ws[lid] = ws0;
+        sm[lid] = NEG_INF;
+        sl[lid] = 0.0;
+        salpha[lid] = 1.0;
+    }
+    barrier();
+
+    uint blocks_page = p.kv_dim >> 5u;
+    uint blocks_head = hd >> 5u;
+
+    uint v_blk_word = kv * blocks_head + (d >> 5u);
+    uint v_word = (d & 31u) >> 2u;
+    int v_shift = int((d & 3u) * 8u);
+    uint v_half_idx = kv * half_hd + (d < half_hd ? d : d - half_hd);
+    bool v_upper = d >= half_hd;
+    uint v_f32_off = kv * hd + d;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    vec4 acc4 = vec4(0.0);
+    vec4 acc5 = vec4(0.0);
+    vec4 acc6 = vec4(0.0);
+    vec4 acc7 = vec4(0.0);
+
+    uint max_pos = base_pos + qblock_start + ntok - 1u;
+    uint n_ranges = 1u;
+    uint rstart0 = 0u;
+    uint rend0 = max_pos + 1u;
+    uint rstart1 = 0u;
+    uint rend1 = 0u;
+    if (win_active) {
+        rend0 = sinks < (max_pos + 1u) ? sinks : (max_pos + 1u);
+        uint min_qpos = base_pos + qblock_start;
+        uint ws_min = 0u;
+        if (min_qpos + 1u > window) {
+            ws_min = min_qpos + 1u - window;
+        }
+        if (ws_min < sinks) { ws_min = sinks; }
+        rstart1 = ws_min;
+        rend1 = max_pos + 1u;
+        n_ranges = 2u;
+    }
+
+    uint rg = 0u;
+    uint tile_seq = 0u;
+    bool any_tile = false;
+    while (rg < n_ranges) {
+        uint rs = (rg == 0u) ? rstart0 : rstart1;
+        uint re = (rg == 0u) ? rend0 : rend1;
+        uint k0 = rs;
+        while (k0 < re) {
+            uint len = re - k0;
+            if (len > TILE) { len = TILE; }
+            bool do_tile = true;
+            if (mode == 1u) {
+                if ((tile_seq % nsplits) != split) {
+                    do_tile = false;
+                }
+            }
+            tile_seq = tile_seq + 1u;
+            if (do_tile) {
+                any_tile = true;
+
+            // ---- Phase A: key row lid computes all NQ dot products ----
+            if (lid < len) {
+                uint kk = k0 + lid;
+                uint page = win_active ? pages[kk] : kk;
+                vec4 s0 = vec4(0.0);
+                vec4 s1 = vec4(0.0);
+                vec4 s2 = vec4(0.0);
+                vec4 s3 = vec4(0.0);
+                vec4 s4 = vec4(0.0);
+                vec4 s5 = vec4(0.0);
+                vec4 s6 = vec4(0.0);
+                vec4 s7 = vec4(0.0);
+                if (KV_Q8 != 0u) {
+                    uint kb = (page * blocks_page + kv * blocks_head) * 9u;
+                    uint b = 0u;
+                    while (b < blocks_head) {
+                        uint wb = kb + b * 9u;
+                        float ks = unpackHalf2x16(keys[wb]).x;
+                        uint w = 0u;
+                        while (w < 8u) {
+                            int sv = int(keys[wb + 1u + w]);
+                            uint dbase = b * 32u + w * 4u;
+                            QK_DIM(dbase + 0u, float(bitfieldExtract(sv, 0, 8)) * ks)
+                            QK_DIM(dbase + 1u, float(bitfieldExtract(sv, 8, 8)) * ks)
+                            QK_DIM(dbase + 2u, float(bitfieldExtract(sv, 16, 8)) * ks)
+                            QK_DIM(dbase + 3u, float(bitfieldExtract(sv, 24, 8)) * ks)
+                            w = w + 1u;
+                        }
+                        b = b + 1u;
+                    }
+                } else if (KV_F16 != 0u) {
+                    uint kbase = page * (p.kv_dim >> 1u) + kv * half_hd;
+                    uint j = 0u;
+                    while (j < half_hd) {
+                        vec2 kp = unpackHalf2x16(keys[kbase + j]);
+                        QK_DIM(j, kp.x)
+                        QK_DIM(j + half_hd, kp.y)
+                        j = j + 1u;
+                    }
+                } else {
+                    uint kbase = page * p.kv_dim + kv * hd;
+                    uint dd = 0u;
+                    while (dd < hd) {
+                        QK_DIM(dd, uintBitsToFloat(keys[kbase + dd]))
+                        dd = dd + 1u;
+                    }
+                }
+                STORE_SCORES(0u, s0)
+                STORE_SCORES(1u, s1)
+                STORE_SCORES(2u, s2)
+                STORE_SCORES(3u, s3)
+                STORE_SCORES(4u, s4)
+                STORE_SCORES(5u, s5)
+                STORE_SCORES(6u, s6)
+                STORE_SCORES(7u, s7)
+            }
+            barrier();
+
+            // ---- Softmax: 4 lanes per query vector ----
+            uint sq = lid >> 2u;
+            uint st = lid & 3u;
+            float lmax = NEG_INF;
+            if (sq < nq) {
+                uint u = st;
+                while (u < len) {
+                    lmax = max(lmax, s_scores4[u * 8u + (sq >> 2u)][sq & 3u]);
+                    u = u + 4u;
+                }
+            }
+            red[lid] = lmax;
+            barrier();
+            if (st < 2u && sq < nq) {
+                red[lid] = max(red[lid], red[lid + 2u]);
+            }
+            barrier();
+            if (st < 1u && sq < nq) {
+                red[lid] = max(red[lid], red[lid + 1u]);
+            }
+            barrier();
+            if (st == 0u && sq < nq) {
+                float old_m = sm[sq];
+                float tmax = red[sq * 4u];
+                float new_m = max(old_m, tmax);
+                float alpha = 0.0;
+                if (sl[sq] > 0.0 && new_m > NEG_INF) {
+                    alpha = exp(old_m - new_m);
+                }
+                sm[sq] = new_m;
+                salpha[sq] = alpha;
+            }
+            barrier();
+            float lsum = 0.0;
+            if (sq < nq) {
+                float M = sm[sq];
+                uint u = st;
+                while (u < len) {
+                    uint sidx = u * 8u + (sq >> 2u);
+                    float sc = s_scores4[sidx][sq & 3u];
+                    float w = 0.0;
+                    if (sc > NEG_INF && M > NEG_INF) {
+                        w = exp(sc - M);
+                    }
+                    s_scores4[sidx][sq & 3u] = w;
+                    lsum += w;
+                    u = u + 4u;
+                }
+            }
+            red[lid] = lsum;
+            barrier();
+            if (st < 2u && sq < nq) {
+                red[lid] += red[lid + 2u];
+            }
+            barrier();
+            if (st < 1u && sq < nq) {
+                red[lid] += red[lid + 1u];
+            }
+            barrier();
+            if (st == 0u && sq < nq) {
+                sl[sq] = sl[sq] * salpha[sq] + red[sq * 4u];
+            }
+
+            // ---- Phase V: one head-dim per thread feeds its query blocks ----
+            if (v_ok) {
+                if (hps == 1u) {
+                    V_SCALE_ALL(0u, acc0)
+                    V_SCALE_ALL(1u, acc1)
+                    V_SCALE_ALL(2u, acc2)
+                    V_SCALE_ALL(3u, acc3)
+                    V_SCALE_ALL(4u, acc4)
+                    V_SCALE_ALL(5u, acc5)
+                    V_SCALE_ALL(6u, acc6)
+                    V_SCALE_ALL(7u, acc7)
+                    uint u = 0u;
+                    while (u < len) {
+                        float vv;
+                        V_LOAD(u, vv)
+                        V_ACC_ALL(0u, acc0, vv)
+                        V_ACC_ALL(1u, acc1, vv)
+                        V_ACC_ALL(2u, acc2, vv)
+                        V_ACC_ALL(3u, acc3, vv)
+                        V_ACC_ALL(4u, acc4, vv)
+                        V_ACC_ALL(5u, acc5, vv)
+                        V_ACC_ALL(6u, acc6, vv)
+                        V_ACC_ALL(7u, acc7, vv)
+                        u = u + 1u;
+                    }
+                } else {
+                    V_SCALE(0u, acc0)
+                    V_SCALE(1u, acc1)
+                    V_SCALE(2u, acc2)
+                    V_SCALE(3u, acc3)
+                    V_SCALE(4u, acc4)
+                    V_SCALE(5u, acc5)
+                    V_SCALE(6u, acc6)
+                    V_SCALE(7u, acc7)
+                    uint u = 0u;
+                    while (u < len) {
+                        float vv;
+                        V_LOAD(u, vv)
+                        V_ACC(0u, acc0, vv)
+                        V_ACC(1u, acc1, vv)
+                        V_ACC(2u, acc2, vv)
+                        V_ACC(3u, acc3, vv)
+                        V_ACC(4u, acc4, vv)
+                        V_ACC(5u, acc5, vv)
+                        V_ACC(6u, acc6, vv)
+                        V_ACC(7u, acc7, vv)
+                        u = u + 1u;
+                    }
+                }
+            }
+                barrier();
+            }
+            k0 = k0 + TILE;
+        }
+        rg = rg + 1u;
+    }
+
+    barrier();
+    if (mode == 1u) {
+        if (lid < nq) {
+            scores[pbase + lid] = sm[lid];
+            scores[pbase + nq + lid] = sl[lid];
+        }
+        if (any_tile && v_ok) {
+            if (hps == 1u) {
+                P_OUT_ALL(0u, acc0)
+                P_OUT_ALL(1u, acc1)
+                P_OUT_ALL(2u, acc2)
+                P_OUT_ALL(3u, acc3)
+                P_OUT_ALL(4u, acc4)
+                P_OUT_ALL(5u, acc5)
+                P_OUT_ALL(6u, acc6)
+                P_OUT_ALL(7u, acc7)
+            } else {
+                P_OUT(0u, acc0)
+                P_OUT(1u, acc1)
+                P_OUT(2u, acc2)
+                P_OUT(3u, acc3)
+                P_OUT(4u, acc4)
+                P_OUT(5u, acc5)
+                P_OUT(6u, acc6)
+                P_OUT(7u, acc7)
+            }
+        }
+    } else if (mode == 0u) {
+        if (v_ok) {
+            V_OUT(0u, acc0)
+            V_OUT(1u, acc1)
+            V_OUT(2u, acc2)
+            V_OUT(3u, acc3)
+            V_OUT(4u, acc4)
+            V_OUT(5u, acc5)
+            V_OUT(6u, acc6)
+            V_OUT(7u, acc7)
+        }
+    }
+}
+
+#undef QK_DIM
+#undef SCORE_OK
+#undef STORE_SCORES
+#undef V_SCALE
+#undef V_ACC
+#undef V_OUT_LANE
+#undef V_OUT
+#undef V_SCALE_ALL
+#undef V_ACC_ALL
+#undef V_LOAD
+#undef P_OUT_LANE
+#undef P_OUT
+#undef P_OUT_ALL
+#undef MERGE_LANE
+#undef MERGE_BLOCK_COND
+#undef MERGE_BLOCK_ALL
+
+#else
+
 const uint TILE = 128u;
 const uint MAX_GROUP = 8u;
 
@@ -539,3 +1147,4 @@ void main() {
         }
     }
 }
+#endif

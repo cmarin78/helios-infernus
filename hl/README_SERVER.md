@@ -93,7 +93,7 @@ implemented). Unsupported architectures (`mistral3`, `phi3`, `deepseek2`,
 
 - `llama3`: `<|begin_of_text|><|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per message followed by `<|start_header_id|>assistant<|end_header_id|>\n\n`.
 - `mistral`: `[INST] {content} [/INST]` per user turn with the system message folded into the first user turn (`system\n\nuser`), assistant turns as ` {content}</s>`; the runner emits the SentencePiece `<s>` BOS from `add_bos_token`.
-- `gemma`: `<start_of_turn>user\n{content}<end_of_turn>\n` per user turn with system messages (and tool instructions) folded into the first user turn (`system\n\nuser`), assistant turns as `<start_of_turn>model\n{content}<end_of_turn>\n`, followed by `<start_of_turn>model\n`. The server implicitly appends `<end_of_turn>` to the stop list for `gemma` on `/v1/chat/completions` and `/v1/completions`, so the turn marker is stripped cleanly in both streaming and non-streaming responses; model EOS is already a silent runner stop.
+- `gemma`: `<start_of_turn>user\n{content}<end_of_turn>\n` per user turn with system messages (and tool instructions) folded into the first user turn (`system\n\nuser`), assistant turns as `<start_of_turn>model\n{content}<end_of_turn>\n`, followed by `<start_of_turn>model\n`. The server implicitly appends `<end_of_turn>` to the stop list for `gemma` on `/v1/chat/completions` and `/v1/completions`, so the turn marker is stripped cleanly in both streaming and non-streaming responses; model EOS is already a silent runner stop. Note: the gemma-4 GGUF native chat format uses `<|turn>` / `<turn|>` (and a `<|channel>thought\n<channel|>` prefill) instead of `<start_of_turn>` / `<end_of_turn>`, so the runner tokenizes this template's text literally; see the Phase 32 live note above and `hl/README.md` Phase 32.
 - `chatml`: existing Qwen `<|im_start|>role\ncontent<|im_end|>\n` + assistant prefill, byte-identical for Qwen models.
 - `auto` (default): selects `gemma` for `gemma4` arch or `gemma-4`/`gemma4` model names, `llama3` for Llama-3 vocabs/names, `mistral` for Mistral/Devstral/Mixtral names or `[INST]` vocabs, else `chatml`.
 
@@ -153,14 +153,43 @@ G26=/home/cmarin78/Documents/Projects/pi/models/gemma-4-26B-A4B-it-UD-Q4_K_M.ggu
   --chat-template gemma
 ```
 
-> **Runner blocker (live serve pending):** `hl/runner.hl:7591-7592`
-> (`g4_run`) fails closed with `--serve-unix is not supported for gemma4
-> models (requires GPT-2/Qwen byte-level BPE)`. The server-side `gemma`
-> template, `/stats.chat_template` and implicit `<end_of_turn>` stops are in
-> place, but live `gemma-4` chat/completions require a runner follow-up that
-> adds `gemma4` tokenization to the resident `--serve-unix` loop. The
-> launch commands above are therefore not live-verified until that runner
-> change lands.
+**Live-verified (Phase 32, `hl/runner.hl` gemma4 tokenizer + resident
+`--serve-unix`).** `GET /stats` reports `chat_template: "gemma"`,
+`resident: true`, `kv_dtype: "f16"`, `ctx: 8192`; streaming responses use
+real `Transfer-Encoding: chunked` (`text/event-stream; charset=utf-8`),
+every response is valid UTF-8 with zero mojibake, and every request ends
+with `finish_reason: "stop"` (EOS `106` `<turn|>` or `<eos>` `1`):
+
+| Model | Request | `prompt_tokens` | `completion_tokens` | `prefill_ms` (`tok/s`) | `decode_ms` (`tok/s`) | stream TTFT / total | Output |
+|---|---|---:|---:|---:|---:|---:|---|
+| `gemma-4-12b-it-Q4_K_M` (GPU 0) | non-stream Spanish | `41` | `11` | `501.474` (`81.76`) | `329.527` (`33.38`) | — | `<\|channel>thought\n<channel\|>La capital de España es Madrid.` |
+| `gemma-4-12b-it-Q4_K_M` | non-stream English | `39` | `11` | `255.184` (`152.83`) | `329.211` (`33.41`) | — | `<\|channel>thought\n<channel\|>The capital of France is Paris.` |
+| `gemma-4-12b-it-Q4_K_M` | stream Spanish | `41` | `11` | — | `33.45`¹ | `0.265 s` / `0.594 s` | same, 13 SSE chunks |
+| `gemma-4-12b-it-Q4_K_M` | stream English | `39` | `11` | — | `33.46`¹ | `0.257 s` / `0.586 s` | same, 13 SSE chunks |
+| `gemma-4-26B-A4B-it-UD-Q4_K_M` (`--device 0 --split-device 1`, auto split, DPM `auto`) | non-stream Spanish | `41` | `11` | `642.308` (`63.83`) | `226.523` (`48.56`) | — | `<\|channel>thought\n<channel\|>La capital de España es Madrid.` |
+| `gemma-4-26B-A4B-it-UD-Q4_K_M` | non-stream English | `39` | `11` | `312.643` (`124.74`) | `221.744` (`49.61`) | — | `<\|channel>thought\n<channel\|>The capital of France is Paris.` |
+| `gemma-4-26B-A4B-it-UD-Q4_K_M` | stream Spanish | `41` | `11` | — | `49.48`¹ | `0.349 s` / `0.571 s` | same, 13 SSE chunks |
+| `gemma-4-26B-A4B-it-UD-Q4_K_M` | stream English | `39` | `11` | — | `48.2`¹ | `0.308 s` / `0.536 s` | same, 13 SSE chunks |
+
+¹ client-side `completion_tokens / (total − TTFT)`, including stream queueing.
+First-request `load_ms` `11.473` (12B) / `53.996` (26B-A4B); later requests
+`load_ms: 0`. Accent + emoji streaming verified clean:
+`Mañana el pingüino viajará a España con todo su corazón 🚀` (20 tok) and
+`¡Hola! ¿Cómo estás? 🎉 ñ á é í ó ú ü` (19 tok), both `stop` and valid UTF-8.
+
+> **Chat-template note (gemma4):** the `gemma` template above keeps the
+> Gemma-2/3 delimiters (`<start_of_turn>` / `<end_of_turn>`), but the
+> gemma-4 GGUF has no such tokens; its native template uses
+> `<|turn>role\n…<turn|>` plus a `<|channel>thought\n<channel|>` prefill.
+> The runner tokenizes the server text literally (exact parity with
+> `llama-tokenize b12284`), so live responses include the model-emitted
+> `<|channel>thought\n<channel|>` prefix. With the native gemma4 prompt via
+> `--prompt-text`
+> (`<|turn>user\n¿Cuál es la capital de España? Responde en una sola frase.<turn|>\n<|turn>model\n<|channel>thought\n<channel|>`)
+> the same 12B model answers cleanly: `La capital de España es Madrid.`
+> (`28` prompt → `7` generated tokens, `33.57 tok/s`, `stop`). A
+> `hl/server.hl` gemma4 template follow-up should switch the `gemma`
+> template delimiters.
 
 ## Run
 
@@ -728,7 +757,7 @@ Francia es **París** …`, zero `ÃŃ`; `Qwen2.5-7B` regression: clean
 ```bash
 M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf
 
-# Arbitrary text (tokenized with the GGUF GPT-2/Qwen byte-level BPE)
+# Arbitrary text (tokenized with the GGUF GPT-2/Qwen byte-level BPE or gemma4 SPM-style BPE)
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
   --prompt-text 'The capital of France is' --max-tokens 16
 
@@ -754,22 +783,33 @@ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M" \
   --kv-dtype f16 --max-tokens 1024 --no-prefix-cache
 ```
 
-The tokenizer reads `tokenizer.ggml.merges` and the vocabulary from the
-GGUF, applies the GPT-2 byte-to-unicode mapping, the cl100k-style
-pretokenizer, ranked BPE merges, and atomic special tokens
+For `gpt2` vocabularies the tokenizer reads `tokenizer.ggml.merges` and the
+vocabulary from the GGUF, applies the GPT-2 byte-to-unicode mapping, the
+cl100k-style pretokenizer, ranked BPE merges, and atomic special tokens
 (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, `<tool_call>`,
-`</tool_call>`, etc.). Built-in `P1`/`P2`/`NEEDLE` prompts still work.
+`</tool_call>`, etc.). For `gemma4` vocabularies it applies the
+SentencePiece-style BPE path (space → `▁`, newline-run split, ranked merges,
+`<0xXX>` byte fallback, atomic `token_type` special tokens + BOS `2`); see
+`hl/README.md` Phase 32. Built-in `P1`/`P2`/`NEEDLE` prompts still work.
 
 - **Supported for arbitrary prompts / resident serve:** `qwen2`
   (`Qwen2.5-*`), `qwen3moe`, `qwen35` (`Qwen3.5-9B`) — all use
-  `tokenizer.ggml.model = "gpt2"` merges.
-- **Limitation:** `gemma4` uses a different SentencePiece-style tokenizer
-  (`tokenizer.ggml.model = "gemma4"`); `--prompt-text`, `--prompt-file`
-  and `--serve-unix` return an explicit error for `gemma4` (`hl/runner.hl:7591-7595`).
-  Its built-in `P1`/`P2`/`NEEDLE` single-shot prompts still work.
-  `hl/server.hl` already resolves and renders the `gemma` chat template and
-  strips `<end_of_turn>`, but live `gemma4` serving stays blocked until the
-  resident runner supports `gemma4` text tokenization.
+  `tokenizer.ggml.model = "gpt2"` merges — and `gemma4`
+  (`tokenizer.ggml.model = "gemma4"`): SPM-style BPE (`▁` metaspace +
+  `<0xXX>` byte fallback), atomic special tokens from
+  `tokenizer.ggml.token_type` (`<|turn>`, `<turn|>`, `<|channel>`,
+  `<channel|>`, `<|think|>`, `<tool_call|>`, …), BOS `2`, EOS `106`
+  (`<turn|>`). `gemma4` `--prompt-text`, `--prompt-file` and `--serve-unix`
+  are live-verified (Phase 32, see the tables above). `--lookup`, `--draft`,
+  `--kv-dtype q8_0` and `--kv-sinks`/`--kv-window` remain fail-closed for
+  `gemma4`; `--kv-dtype f16` is unchanged.
+- **Gemma 4 template note:** `gemma4` has no `<start_of_turn>` /
+  `<end_of_turn>` vocabulary tokens; its native chat format is
+  `<|turn>role\n…<turn|>` with a `<|channel>thought\n<channel|>` prefill.
+  The server's `gemma` template keeps the Gemma-2/3 delimiters for now, so
+  the runner encodes them literally and the model emits the channel markers;
+  the native prompt via `--prompt-text` produces clean output
+  (`La capital de España es Madrid.`). See `hl/README.md` Phase 32.
 
 ## Examples
 

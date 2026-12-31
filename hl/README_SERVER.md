@@ -61,7 +61,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--lookup-k` | `6` | Maximum drafted n-gram continuation tokens per verify step (`1..=12`). Passed as `--lookup-k` to the resident runner. |
 | `--lookup-n` | `3` | Maximum n-gram match length tried (`n`, then down to `2`; `2..=5`). Passed as `--lookup-n` to the resident runner. |
 | `--no-prefix-cache` | *(off)* | Disable KV prefix reuse for A/B parity runs. Forwarded to the resident runner; every request then prefills from position `0` with `cached_tokens: 0`. |
-| `--chat-template` | `auto` | Chat template for `/v1/chat/completions`: `auto`, `chatml`, `llama3` or `mistral`. `auto` inspects the model GGUF: `llama3` when arch is `llama` and the vocab contains `<\|start_header_id\|>`/`<\|eot_id\|>` (or the model name contains `llama-3`/`llama3`), `mistral` when arch is `llama` and the name contains `mistral`/`devstral`/`mixtral` (or the vocab contains `[INST]`), otherwise `chatml`. |
+| `--chat-template` | `auto` | Chat template for `/v1/chat/completions`: `auto`, `chatml`, `llama3`, `mistral` or `gemma`. `auto` inspects the model GGUF: `gemma` when the GGUF arch is `gemma4` (or the model name contains `gemma-4`/`gemma4`), `llama3` when arch is `llama` and the vocab contains `<\|start_header_id\|>`/`<\|eot_id\|>` (or the model name contains `llama-3`/`llama3`), `mistral` when arch is `llama` and the name contains `mistral`/`devstral`/`mixtral` (or the vocab contains `[INST]`), otherwise `chatml`. When it resolves to `gemma`, `<end_of_turn>` is also appended as a stop on `/v1/completions` and `/completion`. |
 
 Unknown flags, missing values, a missing model/runner/draft file, an
 invalid port, an invalid `--ctx`, `--kv-dtype`, `--device`, `--draft-k`,
@@ -93,8 +93,9 @@ implemented). Unsupported architectures (`mistral3`, `phi3`, `deepseek2`,
 
 - `llama3`: `<|begin_of_text|><|start_header_id|>{role}<|end_header_id|>\n\n{content}<|eot_id|>` per message followed by `<|start_header_id|>assistant<|end_header_id|>\n\n`.
 - `mistral`: `[INST] {content} [/INST]` per user turn with the system message folded into the first user turn (`system\n\nuser`), assistant turns as ` {content}</s>`; the runner emits the SentencePiece `<s>` BOS from `add_bos_token`.
+- `gemma`: `<start_of_turn>user\n{content}<end_of_turn>\n` per user turn with system messages (and tool instructions) folded into the first user turn (`system\n\nuser`), assistant turns as `<start_of_turn>model\n{content}<end_of_turn>\n`, followed by `<start_of_turn>model\n`. The server implicitly appends `<end_of_turn>` to the stop list for `gemma` on `/v1/chat/completions` and `/v1/completions`, so the turn marker is stripped cleanly in both streaming and non-streaming responses; model EOS is already a silent runner stop.
 - `chatml`: existing Qwen `<|im_start|>role\ncontent<|im_end|>\n` + assistant prefill, byte-identical for Qwen models.
-- `auto` (default): selects `llama3` for Llama-3 vocabs/names, `mistral` for Mistral/Devstral/Mixtral names or `[INST]` vocabs, else `chatml`.
+- `auto` (default): selects `gemma` for `gemma4` arch or `gemma-4`/`gemma4` model names, `llama3` for Llama-3 vocabs/names, `mistral` for Mistral/Devstral/Mixtral names or `[INST]` vocabs, else `chatml`.
 
 Llama 3.2 1B Instruct Q4_K_M (auto template, f16 KV):
 
@@ -115,6 +116,51 @@ L=/home/cmarin78/Documents/Projects/pi/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf
 The server prints the resolved template at startup
 (`hl-server chat-template: llama3`), and `POST /v1/chat/completions` supports
 both `stream: false` and `stream: true`.
+
+Gemma 4 chat template (`gemma-4-12b-it-Q4_K_M`, single GPU):
+
+```bash
+G12=/home/cmarin78/Documents/Projects/pi/models/gemma-4-12b-it-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$G12" \
+  --runner target/hl-runner \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192 \
+  --chat-template auto   # resolves to gemma; --chat-template gemma forces it
+```
+
+Gemma 4 26B-A4B MoE (`--device 0 --split-device 1`; the runner auto-splits
+MoE `gemma4` across devices, while dense `gemma4` fails closed on
+`--split-device`):
+
+```bash
+G26=/home/cmarin78/Documents/Projects/pi/models/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 18090 \
+  --model "$G26" \
+  --runner target/hl-runner \
+  --device 0 \
+  --split-device 1 \
+  --kv-dtype f16 \
+  --max-tokens 1024 \
+  --ctx 8192 \
+  --chat-template gemma
+```
+
+> **Runner blocker (live serve pending):** `hl/runner.hl:7591-7592`
+> (`g4_run`) fails closed with `--serve-unix is not supported for gemma4
+> models (requires GPT-2/Qwen byte-level BPE)`. The server-side `gemma`
+> template, `/stats.chat_template` and implicit `<end_of_turn>` stops are in
+> place, but live `gemma-4` chat/completions require a runner follow-up that
+> adds `gemma4` tokenization to the resident `--serve-unix` loop. The
+> launch commands above are therefore not live-verified until that runner
+> change lands.
 
 ## Run
 
@@ -223,7 +269,7 @@ and remove the socket/log files.
 |---|---|---|
 | `GET` | `/` (and `/index.html`) | `200 text/html` — single-file dark chat UI, zero external CDN |
 | `GET` | `/health` | `200 {"status":"ok","engine":"helios-infernus","resident":true,"model":"..."}` |
-| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device`, `lookup_active`, `lookup_k`, `lookup_n` |
+| `GET` | `/stats` | `200` structured server stats: `model`, `device`, `split_device`, `split_layer`, `kv_dtype`, `ctx`, `max_tokens_cap`, `draft_active`, `draft_k`, `draft_device`, `lookup_active`, `lookup_k`, `lookup_n`, `chat_template` |
 | `GET` | `/props` | `200` llama-server probe: `model_alias` (GGUF basename), `model_path`, `default_generation_settings` (`n_ctx`, `n_predict`), `total_slots: 1`, `engine: "helios-infernus"` |
 | `GET` | `/slots` | `200` single-slot array: `[{"id":0,"is_processing":false,"n_ctx":<ctx>,"state":"idle"}]` |
 | `GET` | `/metrics` | `200 text/plain; version=0.0.4` Prometheus counters: `llamacpp:prompt_tokens_total`, `llamacpp:prompt_tokens_cached_total`, `llamacpp:tokens_predicted_total`, `llamacpp:requests_total` |
@@ -265,8 +311,8 @@ Every error is a controlled JSON response; the server loop stays alive:
 - Chat `messages`: array of `{ "role": ..., "content": ... }`.
   `content` may be a string or an array of text parts
   (`[{"type":"text","text":"..."}]`). Messages are rendered with the
-  Qwen ChatML template (`<|im_start|>role\ncontent<|im_end|>\n` plus a
-  final `<|im_start|>assistant\n`).
+  resolved chat template (`chatml` by default; `llama3`, `mistral` or
+  `gemma` when selected/auto-detected).
 - `enable_thinking`: optional boolean (default `true`); also accepted as
   `chat_template_kwargs.enable_thinking` (top-level wins when both are
   present). When `false`, the server appends the exact Qwen3.5
@@ -294,7 +340,8 @@ Every error is a controlled JSON response; the server loop stays alive:
 - `stop`: string or array of strings (up to 16 entries). Applied as
   post-processing: the first matching stop string truncates `choices[].text`
   / `message.content` and the streamed piece list (and the runner still
-  generates to EOS or `max_tokens` before truncation).
+  generates to EOS or `max_tokens` before truncation). With the resolved
+  `gemma` template, `<end_of_turn>` is added automatically as a stop.
 - `cache_prompt`, `grammar`, `response_format`, `tools` (on completions)
   are accepted cleanly and ignored; prefix caching is always active for
   the resident `qwen2`/`qwen3moe` loops (disable it for A/B runs with
@@ -718,8 +765,11 @@ pretokenizer, ranked BPE merges, and atomic special tokens
   `tokenizer.ggml.model = "gpt2"` merges.
 - **Limitation:** `gemma4` uses a different SentencePiece-style tokenizer
   (`tokenizer.ggml.model = "gemma4"`); `--prompt-text`, `--prompt-file`
-  and `--serve-unix` return an explicit error for `gemma4`. Its built-in
-  `P1`/`P2`/`NEEDLE` single-shot prompts still work.
+  and `--serve-unix` return an explicit error for `gemma4` (`hl/runner.hl:7591-7595`).
+  Its built-in `P1`/`P2`/`NEEDLE` single-shot prompts still work.
+  `hl/server.hl` already resolves and renders the `gemma` chat template and
+  strips `<end_of_turn>`, but live `gemma4` serving stays blocked until the
+  resident runner supports `gemma4` text tokenization.
 
 ## Examples
 

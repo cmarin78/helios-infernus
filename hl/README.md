@@ -1,3 +1,132 @@
+# Pure Helios (`.hl`) Phase 32 — `gemma4` Tokenizer + Live `--serve-unix` Chat
+
+`hl/runner.hl` now tokenizes and detokenizes the `gemma4` GGUF vocabulary
+(`tokenizer.ggml.model = "gemma4"`) and serves `gemma4` models through the
+resident `--serve-unix` loop with live per-token streaming, matching
+`llama.cpp b12284` (`LLAMA_VOCAB_PRE_TYPE_GEMMA4`) token IDs. `--prompt-text`
+and `--prompt-file` are enabled for `gemma4` too. Only `hl/runner.hl`,
+`hl/README.md` and `hl/README_SERVER.md` changed; no shader, `hl/server.hl`
+or `hl/gguf.hl` change.
+
+## Gemma 4 tokenizer (`gemma-4-12b-it-Q4_K_M`, `gemma-4-26B-A4B-it-UD-Q4_K_M`)
+
+Both GGUFs ship identical tokenizer fields (only `tokenizer.ggml.suppress_tokens`
+differs: 12B has `[258883, 258882]`, 26B omits it):
+
+| Metadata | Value |
+|---|---|
+| `tokenizer.ggml.model` | `gemma4` (SPM-style BPE: `▁` metaspace, BPE merge ranks, raw UTF-8, byte fallback) |
+| `vocab` / `merges` | `262,144` tokens / `514,906` merges (`"left right"`, one space) |
+| `scores` | `262,144` entries, all `-1000.0` (unused by rank-based BPE) |
+| `token_type` | `261,865` NORMAL (`1`), `256` BYTE (`6`, `<0x00>`..`<0xFF>` ids `238..493`), `16` CONTROL (`3`), `7` USER_DEFINED (`4`) |
+| special tokens | control `0 <pad>`, `2 <bos>`, `3 <unk>`, `4 <mask>`, `46 <\|tool>`, `47 <tool\|>`, `98 <\|think\|>`, `105 <\|turn>`, `106 <turn\|>`, `255999 <\|image>`, `256000 <\|audio>`, `258880 <\|image\|>`, `258881 <\|audio\|>`, `258882 <image\|>`, `258883 <audio\|>`, `258884 <\|video\|>`; user-defined `48 <\|tool_call>`, `49 <tool_call\|>`, `50 <\|tool_response>`, `51 <tool_response\|>`, `52 <\|"\|>`, `100 <\|channel>`, `101 <channel\|>`; plus `<eos>` (`1`, NORMAL in GGUF, promoted to CONTROL/EOG by llama.cpp — mirrored) |
+| ids | `bos = 2`, `eos = 106` (`<turn\|>`), `unk = 3`, `pad = 0`, `mask = 4` |
+| flags | `add_bos_token = true`, `add_space_prefix = false` |
+| chat markers | native Gemma 4 template uses `<\|turn>role\n…<turn\|>` plus `<\|channel>thought\n<channel\|>`; there are **no** `<start_of_turn>` / `<end_of_turn>` vocabulary tokens (a literal `<start_of_turn>` is 7 ordinary pieces: `236820, 3041, 236779, 1340, 236779, 887, 236813`) |
+
+`hl/runner.hl` implements the exact `llama.cpp` b12284 path:
+
+- special tokens are read from `tokenizer.ggml.token_type` (CONTROL/UNKNOWN/USER_DEFINED
+  plus the `<eos>` override), matched atomically longest-first;
+- a BOS (`2`) is always prepended (`add_bos_token` / gemma4 override);
+- spaces are escaped to `▁` (U+2581); text splits only on newline runs;
+  whole newline-run tokens (`107` `\n` … `137` 31×`\n`, lengths `1..31`) match directly;
+- symbols are UTF-8 codepoints merged by BPE rank with a min-heap keyed by
+  `(rank, left index)` and stale-bigram checks; unknown symbols fall back to
+  `<0xXX>` byte tokens;
+- detokenization reuses the SPM-style `▁` → space + `<0xXX>` byte path with the
+  streaming pending-UTF-8 accumulator and tail flush, so chunked SSE never
+  splits a multi-byte character into mojibake;
+- generation stops on `model_eos_token_id` (`106` `<turn|>`) and `<eos>` (`1`),
+  producing `finish_reason: "stop"`.
+
+`--lookup`, `--draft`, `--kv-dtype q8_0`, `--kv-sinks`/`--kv-window` remain
+fail-closed for `gemma4`; `--kv-dtype f16` is unchanged. `--serve-unix`
+requires `--ctx >= 16` and prewarms every prefill chunk size in `1..16` at load.
+
+### Tokenizer parity vs `llama.cpp b12284` (`llama-tokenize`, `--parse-special` default)
+
+Exact ID match on every case (15/15 runner parity prompts; `llama-tokenize`
+also prepends BOS `2`):
+
+| Prompt | Token IDs |
+|---|---|
+| `The capital of France is` | `2, 818, 5279, 529, 7001, 563` |
+| `¿Cuál es la capital de España?` | `2, 237665, 87997, 1115, 759, 5279, 569, 33646, 236881` |
+| `á é í ó ú ñ ¿ ¡` | `2, 236898, 1559, 20363, 15371, 6277, 131079, 7196, 21764` |
+| `  multiple   spaces` | `2, 138, 43819, 139, 35220` |
+| `line1\nline2\n\n\nline4` | `2, 1257, 236770, 107, 1257, 236778, 109, 1257, 236812` |
+| `emoji 😀 test` | `2, 67906, 163543, 1594` |
+| `123 4567` | `2, 236770, 236778, 236800, 236743, 236812, 236810, 236825, 236832` |
+| 36× `\n` | `2, 137, 111` |
+| `<eos><turn\|><\|turn><\|tool_response><\|tool_call>x<tool_call\|>` | `2, 1, 106, 105, 50, 48, 236781, 49` |
+| `<start_of_turn>user\nHello world<end_of_turn>\n<start_of_turn>model\n` | `2, 236820, 3041, 236779, 1340, 236779, 887, 236813, 2364, 107, 9259, 1902, 236820, 643, 236779, 1340, 236779, 887, 236813, 107, 236820, 3041, 236779, 1340, 236779, 887, 236813, 4368, 107` |
+| `<start_of_turn>user\n¿Cuál es la capital de España? Responde en una sola frase.<end_of_turn>\n<start_of_turn>model\n` | 41 tokens (exact, see live E2E `prompt_tokens: 41`) |
+| `<bos><\|turn>user\nHello world<turn\|>\n<\|turn>model\n` | `2, 2, 105, 2364, 107, 9259, 1902, 106, 107, 105, 4368, 107` |
+| `¡Hola! ¿Cómo estás? Mañana será un gran día.` | exact match |
+
+## Live E2E through `hl-server` (`target/hl-server` + `target/hl-runner`, `kv f16`, `ctx 8192`, `--chat-template auto`)
+
+`GET /stats` reported `chat_template: "gemma"`, `resident: true`, `kv_dtype: "f16"`,
+`ctx: 8192` for both models. Streaming used real `Transfer-Encoding: chunked`
+(`Content-Type: text/event-stream; charset=utf-8`), zero mojibake, all responses
+valid UTF-8, and every request ended with `finish_reason: "stop"`.
+
+### `gemma-4-12b-it-Q4_K_M.gguf` (single GPU)
+
+| Request | `prompt_tokens` | `completion_tokens` | `prefill_ms` (`prefill_tok/s`) | `decode_ms` (`tok/s`) | stream TTFT / total | Output |
+|---|---:|---:|---:|---:|---:|---|
+| non-stream Spanish | `41` | `11` | `501.474` (`81.76`) | `329.527` (`33.38`) | — | `<\|channel>thought\n<channel\|>La capital de España es Madrid.` |
+| non-stream English | `39` | `11` | `255.184` (`152.83`) | `329.211` (`33.41`) | — | `<\|channel>thought\n<channel\|>The capital of France is Paris.` |
+| stream Spanish | `41` | `11` | — | `33.45` (client incl. queue) | `0.265 s` / `0.594 s` | same, 13 SSE chunks |
+| stream English | `39` | `11` | — | `33.46` (client incl. queue) | `0.257 s` / `0.586 s` | same, 13 SSE chunks |
+| stream Spanish accents + emoji | `53` | `20` | — | — | — | `Mañana el pingüino viajará a España con todo su corazón 🚀` |
+| stream mixed accents/emoji | `51` | `19` | — | — | — | `¡Hola! ¿Cómo estás? 🎉 ñ á é í ó ú ü` |
+
+First-request `load_ms: 11.473`; later requests `load_ms: 0`.
+
+### `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` (`--device 0 --split-device 1`, auto VRAM split, `card1` DPM `auto`)
+
+| Request | `prompt_tokens` | `completion_tokens` | `prefill_ms` (`prefill_tok/s`) | `decode_ms` (`tok/s`) | stream TTFT / total | Output |
+|---|---:|---:|---:|---:|---:|---|
+| non-stream Spanish | `41` | `11` | `642.308` (`63.83`) | `226.523` (`48.56`) | — | `<\|channel>thought\n<channel\|>La capital de España es Madrid.` |
+| non-stream English | `39` | `11` | `312.643` (`124.74`) | `221.744` (`49.61`) | — | `<\|channel>thought\n<channel\|>The capital of France is Paris.` |
+| stream Spanish | `41` | `11` | — | `49.48` (client incl. queue) | `0.349 s` / `0.571 s` | same, 13 SSE chunks |
+| stream English | `39` | `11` | — | `48.2` (client incl. queue) | `0.308 s` / `0.536 s` | same, 13 SSE chunks |
+
+First-request `load_ms: 53.996`; later requests `load_ms: 0`.
+
+> **Gemma 4 chat-template note:** `hl/server.hl`'s `gemma` template (Phase 31B)
+> still renders Gemma-2/3 delimiters (`<start_of_turn>` / `<end_of_turn>`), while
+> this GGUF's native template uses `<|turn>` / `<turn|>` plus a
+> `<|channel>thought\n<channel|>` prefill. The runner tokenizes the server text
+> literally (parity with `llama-tokenize` above), so the model emits the
+> channel markers itself; with the native gemma4 prompt via `--prompt-text`
+> (`<|turn>user\n…<turn|>\n<|turn>model\n<|channel>thought\n<channel|>`) the
+> same 12B model answers cleanly: `La capital de España es Madrid.`
+> (`28` prompt tokens → `7` generated, `33.57 tok/s`, stop). A `server.hl`
+> gemma4 template follow-up should switch the `gemma` template delimiters.
+
+## Regression (new binary vs `main @ c19a95a` baseline)
+
+| Check | Result |
+|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` `P1`/`P2` 16 tok (`llama3`) | exact 16/16 IDs both; `286.63`/`289.09` → `291.67`/`289.58 tok/s`; live server `chat_template: llama3`, 200, `stop`, clean UTF-8 |
+| `Qwen3.5-9B-Q4_K_M` `P1`/`P2` 16 tok (`chatml`) | exact 16/16 IDs both; `51.13`/`50.17` → `50.95`/`51.10 tok/s`; live server `chat_template: chatml`, 200, chunked SSE TTFT `0.155–0.187 s`, clean UTF-8 |
+| `Qwen3-30B-A3B-Instruct-2507` dual-GPU `40/8` (`--device 0 --split-device 1 --split-layer 40`, `f16`, `ctx 8192`) | `P1`/`P2` 64 tok exact 64/64 IDs both; baseline `74.15`/`77.55` → new `79.51`/`79.74 tok/s` (`split_layer: 40`; shared-host/card1 DPM varies, documented `81–82 tok/s` band) |
+| `gemma4` fail-closed | `--lookup`, `--draft`, `--kv-dtype q8_0`, `--kv-sinks/--kv-window` unchanged; `--serve-unix` with `--ctx < 16` → `--serve-unix requires --ctx >= 16` |
+| Teardown | `hl-server` SIGTERM → exit `0`, zero orphan `hl-runner`/`hl-server` processes |
+
+## Verification commands (Phase 32)
+
+```bash
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl   # ok: 221 functions, 0 diagnostics
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/server.hl -o target/hl-server
+```
+
+---
+
 # Pure Helios (`.hl`) Phase 31A — Fast Tiered MoE Expert Cache (Zero-Repack Host Cache + Dual-GPU Heterogeneous LRU)
 
 `hl/runner.hl` adds a bounded flat host repack cache for the `qwen3moe` VRAM

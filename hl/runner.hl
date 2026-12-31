@@ -7789,17 +7789,11 @@ fn g4_needle_prompt_ids(target: Integer) -> List<Integer> {
     return out;
 }
 
-fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
+fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     let model_path = args.model_path;
     let device = args.device;
     if args.lookup {
         return Error("--lookup is not supported with gemma4 models");
-    }
-    if args.serve_unix != "" {
-        return Error("--serve-unix is not supported for gemma4 models (requires GPT-2/Qwen byte-level BPE)");
-    }
-    if args.prompt_text != "" || args.prompt_file != "" {
-        return Error("arbitrary --prompt-text/--prompt-file is not supported for gemma4 models; use P1/P2/NEEDLE");
     }
     if args.draft_path != "" {
         return Error("--draft is not supported with gemma4");
@@ -7807,9 +7801,32 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     if args.kv_sinks > 0 || args.kv_window > 0 {
         return Error("--kv-sinks/--kv-window are not supported for gemma4 models");
     }
+    let serve_mode = args.serve_unix != "";
+    let has_static_text = !serve_mode && (args.prompt_text != "" || args.prompt_file != "");
+    let probe_mm = std::bytes::from_mmap(model_path)?;
+    let probe_g = gguf::parse(probe_mm)?;
+    let static_prompt: List<Integer> = [];
+    if has_static_text {
+        let ptext = args.prompt_text;
+        if args.prompt_file != "" {
+            match std::filesystem::read_text(args.prompt_file) {
+                case Ok(v): { ptext = v; }
+                case Error(e): { return Error("prompt file read failed: " + e); }
+            }
+        }
+        if std::text::length(ptext) == 0 {
+            return Error("prompt text is empty");
+        }
+        let tok_static = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
+        static_prompt = tc_encode(tok_static, ptext)?;
+    }
     let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
     let prompt: List<Integer> = [];
-    if pname_trim == "needle" || pname_trim == "needle-recall" {
+    if serve_mode {
+        // Tokenized per request in the resident loop.
+    } else if has_static_text {
+        prompt = static_prompt;
+    } else if pname_trim == "needle" || pname_trim == "needle-recall" {
         let target = args.prompt_len;
         if target <= 0 {
             target = 3072;
@@ -7821,24 +7838,28 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     }
     let prompt_len = std::list::len(prompt);
     let max_tokens = args.max_tokens;
-    let need_positions = prompt_len + max_tokens + 8;
-    if args.ctx > 0 && args.ctx < need_positions {
-        return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
-    }
     let positions = 32;
-    if args.ctx > 0 {
+    if serve_mode {
+        if args.ctx < 16 {
+            return Error("--serve-unix requires --ctx >= 16");
+        }
         positions = args.ctx;
     } else {
-        while positions < need_positions {
-            positions = positions + 16;
+        let need_positions = prompt_len + max_tokens + 8;
+        if args.ctx > 0 && args.ctx < need_positions {
+            return Error(std::text::concat("--ctx too small: need at least ", std::text::from_int(need_positions)));
+        }
+        if args.ctx > 0 {
+            positions = args.ctx;
+        } else {
+            while positions < need_positions {
+                positions = positions + 16;
+            }
         }
     }
     let capacity = positions;
     let kv_f16 = args.kv_f16;
     let spv_dir = spv_dir_path();
-
-    let probe_mm = std::bytes::from_mmap(model_path)?;
-    let probe_g = gguf::parse(probe_mm)?;
     let is_moe = 0;
     if probe_g.n_experts > 0 {
         is_moe = 1;
@@ -7946,16 +7967,26 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     if is_split != 0 {
         sh1 = g4_load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, 1, capacity, positions, kv_f16)?;
     }
-    let batched_prefill = prompt_len > 16;
     let prefill_chunk = 16;
-    let prefill_total = prompt_len - 1;
-    let prefill_rem = prefill_total % prefill_chunk;
     let g4b0 = create_g4_batch(st0, spv_dir, prefill_chunk)?;
     let g4b1 = g4b0;
     if is_split != 0 {
         g4b1 = create_g4_batch(sh1.st, spv_dir, prefill_chunk)?;
     }
-    if batched_prefill {
+    if serve_mode {
+        // The resident serve loop prefills prompts of any length, so every
+        // chunk size in 1..prefill_chunk must have a recorded batch.
+        let ps = 1;
+        while ps <= prefill_chunk {
+            g4_prewarm_batch_prefill(st0, g4b0, ps)?;
+            if is_split != 0 {
+                g4_prewarm_batch_prefill(sh1.st, g4b1, ps)?;
+            }
+            ps = ps + 1;
+        }
+    } else if prompt_len > 16 {
+        let prefill_total = prompt_len - 1;
+        let prefill_rem = prefill_total % prefill_chunk;
         g4_prewarm_batch_prefill(st0, g4b0, prefill_chunk)?;
         if prefill_rem > 0 {
             g4_prewarm_batch_prefill(st0, g4b0, prefill_rem)?;
@@ -7970,7 +8001,6 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let t_load_end = std::datetime::monotonic_ns();
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
-    print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
     if is_split != 0 {
         print(std::text::concat("split_device: ", std::text::from_int(split_device)));
         print(std::text::concat("split_layer: ", std::text::from_int(split_layer)));
@@ -8028,168 +8058,421 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("gemma4_swa_window: ", std::text::from_int(st0.swa_window)));
     print(std::text::concat("gemma4_active_full_rope_pairs: ", std::text::from_int(st0.active_full_pairs)));
 
-    let print_prompt = !args.no_print_prompt && prompt_len <= 64;
-    if print_prompt {
-        let prompt_text = "";
-        let pi = 0;
-        while pi < prompt_len {
-            let piece = gguf::token_text_decoded(st0.mm, g.token_offsets, prompt[pi])?;
-            prompt_text = std::text::concat(prompt_text, piece);
-            pi = pi + 1;
-        }
-        print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
-        print("prompt_text:");
-        print(prompt_text);
+    let empty_ts: List<Text> = [];
+    let empty_is: List<Integer> = [];
+    let tok_ctx_q = record Tokenizer {
+        rank: "",
+        vocab: "",
+        b2u: empty_ts,
+        special_names: empty_ts,
+        special_ids: empty_is,
+        is_spm: 0,
+        spm_scores_bits: empty_is,
+        byte_ids: empty_is,
+        pre_llama3: 0,
+        auto_bos: 0,
+        bos_id: -1,
+        add_space_prefix: 1,
+        tok_gemma4: 0
+    };
+    let tok_ctx = tok_ctx_q;
+    if serve_mode {
+        tok_ctx = tc_build(st0.mm, g.metadata_count, g.token_offsets, g.arch_llama)?;
     }
-
-    let t_prefill_start = std::datetime::monotonic_ns();
-    let first_index = -1;
-    let pre_dev0_s = 0.0;
-    let pre_xfer_s = 0.0;
-    let pre_dev1_s = 0.0;
-    if batched_prefill {
-        let off = 0;
-        while off + prefill_chunk <= prefill_total {
-            if is_split != 0 {
-                let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, prefill_chunk, off)?;
-                pre_dev0_s = pre_dev0_s + bt.dev0_s;
-                pre_xfer_s = pre_xfer_s + bt.xfer_s;
-                pre_dev1_s = pre_dev1_s + bt.dev1_s;
-            } else {
-                g4_run_batch_prefill(st0, g4b0, prompt, off, prefill_chunk, off)?;
-            }
-            off = off + prefill_chunk;
+    let load_ms_total = std::math::round(std::math::to_real(t_load_end - t_start) / 1000000.0) / 1000.0;
+    let listener = "";
+    let sleeper = "";
+    if serve_mode {
+        match std::process::trap_signal(2) {
+            case Ok(_): { }
+            case Error(_): { }
         }
-        let rem = prefill_total - off;
-        if rem > 0 {
-            if is_split != 0 {
-                let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, rem, off)?;
-                pre_dev0_s = pre_dev0_s + bt.dev0_s;
-                pre_xfer_s = pre_xfer_s + bt.xfer_s;
-                pre_dev1_s = pre_dev1_s + bt.dev1_s;
-            } else {
-                g4_run_batch_prefill(st0, g4b0, prompt, off, rem, off)?;
-            }
+        match std::process::trap_signal(15) {
+            case Ok(_): { }
+            case Error(_): { }
         }
-        let last_pos = prompt_len - 1;
-        if is_split != 0 {
-            let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[last_pos], last_pos, true)?;
-            first_index = sp.idx;
-            pre_dev0_s = pre_dev0_s + sp.dev0_s;
-            pre_xfer_s = pre_xfer_s + sp.xfer_s;
-            pre_dev1_s = pre_dev1_s + sp.dev1_s;
+        listener = std::socket::unix_listen(args.serve_unix)?;
+        sleeper = std::eventloop::create()?;
+        print("hl-runner serving on unix:" + args.serve_unix);
+    }
+    let default_max_tokens = args.max_tokens;
+    let requests_active = true;
+    let first_request = true;
+    while requests_active {
+        let req_prompt: List<Integer> = [];
+        let req_max_tokens = default_max_tokens;
+        let client_id = "";
+        if serve_mode {
+            let stop = false;
+            match std::process::check_signal(2) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
+            }
+            match std::process::check_signal(15) {
+                case Ok(c): { if c { stop = true; } }
+                case Error(_): { }
+            }
+            if stop {
+                requests_active = false;
+                continue;
+            }
+            let accepted = false;
+            while !accepted && requests_active {
+                match std::socket::unix_accept(listener) {
+                    case Ok(c): {
+                        client_id = c;
+                        accepted = true;
+                    }
+                    case Error(e): {
+                        if e == "no client came" {
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(2) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                            match std::process::check_signal(15) {
+                                case Ok(c): { if c { requests_active = false; } }
+                                case Error(_): { }
+                            }
+                        } else {
+                            return Error(e);
+                        }
+                    }
+                }
+            }
+            if !requests_active {
+                continue;
+            }
+            let buf = "";
+            let req_line = "";
+            let got_line = false;
+            let read_loops = 0;
+            let deadline_ns = std::datetime::monotonic_ns() + 300000000000;
+            while !got_line && read_loops < 100000000 {
+                match std::socket::unix_read(client_id, 65536) {
+                    case Ok(chunk): {
+                        buf = buf + chunk;
+                        match std::text::index_of(buf, "\n") {
+                            case Ok(idx): {
+                                req_line = std::text::slice(buf, 0, idx);
+                                got_line = true;
+                            }
+                            case Error(_): { }
+                        }
+                    }
+                    case Error(e): {
+                        if e == "the stream carries no byte" {
+                            if std::datetime::monotonic_ns() > deadline_ns {
+                                read_loops = 100000000;
+                            }
+                            match std::eventloop::poll(sleeper, 2) {
+                                case Ok(_): { }
+                                case Error(_): { }
+                            }
+                        } else {
+                            read_loops = 100000000;
+                        }
+                    }
+                }
+                read_loops = read_loops + 1;
+            }
+            if !got_line {
+                match std::socket::unix_close(client_id) {
+                    case Ok(_): { }
+                    case Error(_): { }
+                }
+                continue;
+            }
+            if !std::json::is_valid(req_line) {
+                runner_send_error(client_id, "request is not valid JSON")?;
+                continue;
+            }
+            let ptext = "";
+            match std::json::get(req_line, "prompt") {
+                case Ok(v): { ptext = v; }
+                case Error(_): {
+                    runner_send_error(client_id, "prompt is required")?;
+                    continue;
+                }
+            }
+            match std::json::get_number(req_line, "max_tokens") {
+                case Ok(v): {
+                    if v < 1.0 || v > 8192.0 || v != std::math::floor(v) {
+                        runner_send_error(client_id, "max_tokens must be an integer in 1..=8192")?;
+                        continue;
+                    }
+                    req_max_tokens = std::math::to_int(v);
+                }
+                case Error(_): { }
+            }
+            if std::text::length(ptext) == 0 {
+                runner_send_error(client_id, "prompt must not be empty")?;
+                continue;
+            }
+            match tc_encode(tok_ctx, ptext) {
+                case Ok(ids): { req_prompt = ids; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
+            }
+            prompt = req_prompt;
+            prompt_len = std::list::len(prompt);
+            max_tokens = req_max_tokens;
+            if prompt_len < 1 || max_tokens < 1 || prompt_len + max_tokens + 8 > capacity {
+                runner_send_error(client_id, "prompt + max_tokens exceeds the resident context")?;
+                continue;
+            }
         } else {
-            first_index = g4_run_token(st0, fwd_cmd, prompt[last_pos], last_pos, true)?;
+            max_tokens = default_max_tokens;
         }
-    } else {
-        let ppos = 0;
-        while ppos < prompt_len {
-            let want = ppos == prompt_len - 1;
-            let produced = -1;
+        print(std::text::concat("prompt_tokens: ", std::text::from_int(prompt_len)));
+        let print_prompt = !args.no_print_prompt && prompt_len <= 64;
+        if print_prompt {
+            let prompt_text = "";
+            let p_pending: List<Integer> = [];
+            let pi = 0;
+            while pi < prompt_len {
+                let ptb = detok_token_bytes(st0.mm, g.token_offsets, prompt[pi], g.tok_model)?;
+                let pacc = detok_accumulate(p_pending, ptb)?;
+                p_pending = pacc.pending;
+                if pacc.has_piece {
+                    prompt_text = std::text::concat(prompt_text, pacc.piece);
+                }
+                pi = pi + 1;
+            }
+            if std::list::len(p_pending) > 0 {
+                let ptail = detok_bytes_to_text(p_pending)?;
+                prompt_text = std::text::concat(prompt_text, ptail);
+            }
+            print(std::text::concat("prompt_ids: ", std::text::join_ints(prompt, ", ")));
+            print("prompt_text:");
+            print(prompt_text);
+        }
+
+        let batched_prefill = prompt_len > 16;
+        let prefill_total = prompt_len - 1;
+        let t_prefill_start = std::datetime::monotonic_ns();
+        let first_index = -1;
+        let pre_dev0_s = 0.0;
+        let pre_xfer_s = 0.0;
+        let pre_dev1_s = 0.0;
+        if batched_prefill {
+            let off = 0;
+            while off + prefill_chunk <= prefill_total {
+                if is_split != 0 {
+                    let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, prefill_chunk, off)?;
+                    pre_dev0_s = pre_dev0_s + bt.dev0_s;
+                    pre_xfer_s = pre_xfer_s + bt.xfer_s;
+                    pre_dev1_s = pre_dev1_s + bt.dev1_s;
+                } else {
+                    g4_run_batch_prefill(st0, g4b0, prompt, off, prefill_chunk, off)?;
+                }
+                off = off + prefill_chunk;
+            }
+            let rem = prefill_total - off;
+            if rem > 0 {
+                if is_split != 0 {
+                    let bt = g4_run_batch_chunk_split(st0, g4b0, sh1.st, g4b1, prompt, off, rem, off)?;
+                    pre_dev0_s = pre_dev0_s + bt.dev0_s;
+                    pre_xfer_s = pre_xfer_s + bt.xfer_s;
+                    pre_dev1_s = pre_dev1_s + bt.dev1_s;
+                } else {
+                    g4_run_batch_prefill(st0, g4b0, prompt, off, rem, off)?;
+                }
+            }
+            let last_pos = prompt_len - 1;
             if is_split != 0 {
-                let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[ppos], ppos, want)?;
-                produced = sp.idx;
+                let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[last_pos], last_pos, true)?;
+                first_index = sp.idx;
                 pre_dev0_s = pre_dev0_s + sp.dev0_s;
                 pre_xfer_s = pre_xfer_s + sp.xfer_s;
                 pre_dev1_s = pre_dev1_s + sp.dev1_s;
             } else {
-                produced = g4_run_token(st0, fwd_cmd, prompt[ppos], ppos, want)?;
+                first_index = g4_run_token(st0, fwd_cmd, prompt[last_pos], last_pos, true)?;
             }
-            if want {
-                first_index = produced;
-            }
-            ppos = ppos + 1;
-        }
-    }
-    print("cmd_replay_ok: true");
-    let t_prefill_end = std::datetime::monotonic_ns();
-
-    let generated: List<Integer> = [];
-    let gen_text = "";
-    let pos = prompt_len;
-    let step = 0;
-    let running = true;
-    let current_index = first_index;
-    let dec_dev0_s = 0.0;
-    let dec_xfer_s = 0.0;
-    let dec_dev1_s = 0.0;
-    let dec_forwards = 0;
-    while step < max_tokens && running {
-        let tok = current_index;
-        let is_stop = tok == st0.eos_token_id || tok == 1;
-        if is_stop {
-            running = false;
         } else {
-            std::list::push(generated, tok);
-            let piece = gguf::token_text_decoded(st0.mm, g.token_offsets, tok)?;
-            gen_text = std::text::concat(gen_text, piece);
-            step = step + 1;
-            if step < max_tokens {
-                let next_index = -1;
+            let ppos = 0;
+            while ppos < prompt_len {
+                let want = ppos == prompt_len - 1;
+                let produced = -1;
                 if is_split != 0 {
-                    let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, tok, pos, true)?;
-                    next_index = sp.idx;
-                    dec_dev0_s = dec_dev0_s + sp.dev0_s;
-                    dec_xfer_s = dec_xfer_s + sp.xfer_s;
-                    dec_dev1_s = dec_dev1_s + sp.dev1_s;
-                    dec_forwards = dec_forwards + 1;
+                    let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, prompt[ppos], ppos, want)?;
+                    produced = sp.idx;
+                    pre_dev0_s = pre_dev0_s + sp.dev0_s;
+                    pre_xfer_s = pre_xfer_s + sp.xfer_s;
+                    pre_dev1_s = pre_dev1_s + sp.dev1_s;
                 } else {
-                    next_index = g4_run_token(st0, fwd_cmd, tok, pos, true)?;
+                    produced = g4_run_token(st0, fwd_cmd, prompt[ppos], ppos, want)?;
                 }
-                current_index = next_index;
-                pos = pos + 1;
+                if want {
+                    first_index = produced;
+                }
+                ppos = ppos + 1;
             }
         }
-    }
-    let t_decode_end = std::datetime::monotonic_ns();
+        print("cmd_replay_ok: true");
+        let t_prefill_end = std::datetime::monotonic_ns();
 
-    let load_s = std::math::to_real(t_load_end - t_start) / 1000000000.0;
-    let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
-    let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
-    let load_ms = std::math::round(load_s * 1000000.0) / 1000.0;
-    let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
-    let prefill_tok_s = 0.0;
-    if prefill_s > 0.0 {
-        prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
-    }
-    let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
-    let gen_count = std::list::len(generated);
-    let tok_per_s = 0.0;
-    if decode_s > 0.0 {
-        tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
-    }
-
-    print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
-    print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
-    print("generated_text:");
-    print(gen_text);
-    print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
-    print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
-    print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
-    print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
-    print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
-    if is_split != 0 {
-        let dev0_ms = std::math::round(dec_dev0_s * 1000000.0) / 1000.0;
-        let dev1_ms = std::math::round(dec_dev1_s * 1000000.0) / 1000.0;
-        let xfer_ms = std::math::round(dec_xfer_s * 1000000.0) / 1000.0;
-        let pre00_ms = std::math::round(pre_dev0_s * 1000000.0) / 1000.0;
-        let pre11_ms = std::math::round(pre_dev1_s * 1000000.0) / 1000.0;
-        let prex_ms = std::math::round(pre_xfer_s * 1000000.0) / 1000.0;
-        print(std::text::concat("dev0_ms: ", std::text::from_real(dev0_ms)));
-        print(std::text::concat("dev1_ms: ", std::text::from_real(dev1_ms)));
-        print(std::text::concat("xfer_ms: ", std::text::from_real(xfer_ms)));
-        print(std::text::concat("prefill_dev0_ms: ", std::text::from_real(pre00_ms)));
-        print(std::text::concat("prefill_dev1_ms: ", std::text::from_real(pre11_ms)));
-        print(std::text::concat("prefill_xfer_ms: ", std::text::from_real(prex_ms)));
-        if dec_forwards > 0 {
-            let d0pt = std::math::round((dec_dev0_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
-            let d1pt = std::math::round((dec_dev1_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
-            let xfpt = std::math::round((dec_xfer_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
-            print(std::text::concat("dev0_ms_per_tok: ", std::text::from_real(d0pt)));
-            print(std::text::concat("dev1_ms_per_tok: ", std::text::from_real(d1pt)));
-            print(std::text::concat("xfer_ms_per_tok: ", std::text::from_real(xfpt)));
+        let generated: List<Integer> = [];
+        let gen_text = "";
+        let gen_pending: List<Integer> = [];
+        let pos = prompt_len;
+        let step = 0;
+        let running = true;
+        let current_index = first_index;
+        let dec_dev0_s = 0.0;
+        let dec_xfer_s = 0.0;
+        let dec_dev1_s = 0.0;
+        let dec_forwards = 0;
+        while step < max_tokens && running {
+            let tok = current_index;
+            let is_stop = tok == st0.eos_token_id || tok == 1;
+            if is_stop {
+                running = false;
+            } else {
+                std::list::push(generated, tok);
+                let tbytes = detok_token_bytes(st0.mm, g.token_offsets, tok, g.tok_model)?;
+                let acc = detok_accumulate(gen_pending, tbytes)?;
+                gen_pending = acc.pending;
+                if acc.has_piece {
+                    gen_text = std::text::concat(gen_text, acc.piece);
+                    if serve_mode {
+                        let _emitted = runner_emit_token(client_id, acc.piece)?;
+                    }
+                }
+                step = step + 1;
+                if step < max_tokens {
+                    let next_index = -1;
+                    if is_split != 0 {
+                        let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, tok, pos, true)?;
+                        next_index = sp.idx;
+                        dec_dev0_s = dec_dev0_s + sp.dev0_s;
+                        dec_xfer_s = dec_xfer_s + sp.xfer_s;
+                        dec_dev1_s = dec_dev1_s + sp.dev1_s;
+                        dec_forwards = dec_forwards + 1;
+                    } else {
+                        next_index = g4_run_token(st0, fwd_cmd, tok, pos, true)?;
+                    }
+                    current_index = next_index;
+                    pos = pos + 1;
+                }
+            }
         }
-        print(std::text::concat("decode_forwards: ", std::text::from_int(dec_forwards)));
+        let t_decode_end = std::datetime::monotonic_ns();
+        if std::list::len(gen_pending) > 0 {
+            let tail = detok_bytes_to_text(gen_pending)?;
+            if std::text::length(tail) > 0 {
+                gen_text = std::text::concat(gen_text, tail);
+                if serve_mode {
+                    let _emitted = runner_emit_token(client_id, tail)?;
+                }
+            }
+            gen_pending = [];
+        }
+
+        let prefill_s = std::math::to_real(t_prefill_end - t_prefill_start) / 1000000000.0;
+        let decode_s = std::math::to_real(t_decode_end - t_prefill_end) / 1000000000.0;
+        let load_ms = load_ms_total;
+        if serve_mode && !first_request {
+            load_ms = 0.0;
+        }
+        let prefill_ms = std::math::round(prefill_s * 1000000.0) / 1000.0;
+        let prefill_tok_s = 0.0;
+        if prefill_s > 0.0 {
+            prefill_tok_s = std::math::round((std::math::to_real(prompt_len) / prefill_s) * 100.0) / 100.0;
+        }
+        let decode_ms = std::math::round(decode_s * 1000000.0) / 1000.0;
+        let gen_count = std::list::len(generated);
+        let tok_per_s = 0.0;
+        if decode_s > 0.0 {
+            tok_per_s = std::math::round((std::math::to_real(gen_count) / decode_s) * 100.0) / 100.0;
+        }
+
+        print(std::text::concat("generated_tokens: ", std::text::from_int(gen_count)));
+        print(std::text::concat("generated_ids: ", std::text::join_ints(generated, ", ")));
+        print("generated_text:");
+        print(gen_text);
+        print(std::text::concat("load_ms: ", std::text::from_real(load_ms)));
+        print(std::text::concat("prefill_ms: ", std::text::from_real(prefill_ms)));
+        print(std::text::concat("prefill_tok_per_s: ", std::text::from_real(prefill_tok_s)));
+        print(std::text::concat("decode_ms: ", std::text::from_real(decode_ms)));
+        print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
+        if is_split != 0 {
+            let dev0_ms = std::math::round(dec_dev0_s * 1000000.0) / 1000.0;
+            let dev1_ms = std::math::round(dec_dev1_s * 1000000.0) / 1000.0;
+            let xfer_ms = std::math::round(dec_xfer_s * 1000000.0) / 1000.0;
+            let pre00_ms = std::math::round(pre_dev0_s * 1000000.0) / 1000.0;
+            let pre11_ms = std::math::round(pre_dev1_s * 1000000.0) / 1000.0;
+            let prex_ms = std::math::round(pre_xfer_s * 1000000.0) / 1000.0;
+            print(std::text::concat("dev0_ms: ", std::text::from_real(dev0_ms)));
+            print(std::text::concat("dev1_ms: ", std::text::from_real(dev1_ms)));
+            print(std::text::concat("xfer_ms: ", std::text::from_real(xfer_ms)));
+            print(std::text::concat("prefill_dev0_ms: ", std::text::from_real(pre00_ms)));
+            print(std::text::concat("prefill_dev1_ms: ", std::text::from_real(pre11_ms)));
+            print(std::text::concat("prefill_xfer_ms: ", std::text::from_real(prex_ms)));
+            if dec_forwards > 0 {
+                let d0pt = std::math::round((dec_dev0_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+                let d1pt = std::math::round((dec_dev1_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+                let xfpt = std::math::round((dec_xfer_s * 1000.0 / std::math::to_real(dec_forwards)) * 1000.0) / 1000.0;
+                print(std::text::concat("dev0_ms_per_tok: ", std::text::from_real(d0pt)));
+                print(std::text::concat("dev1_ms_per_tok: ", std::text::from_real(d1pt)));
+                print(std::text::concat("xfer_ms_per_tok: ", std::text::from_real(xfpt)));
+            }
+            print(std::text::concat("decode_forwards: ", std::text::from_int(dec_forwards)));
+        }
+
+        if serve_mode {
+            let req_load_ms = 0.0;
+            if first_request {
+                req_load_ms = load_ms_total;
+            }
+            let finish = "stop";
+            if gen_count >= max_tokens {
+                finish = "length";
+            }
+            let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)
+                + "\",\"prompt_tokens\":" + std::text::from_int(prompt_len)
+                + ",\"completion_tokens\":" + std::text::from_int(gen_count)
+                + ",\"load_ms\":" + std::text::from_real(req_load_ms)
+                + ",\"prefill_ms\":" + std::text::from_real(prefill_ms)
+                + ",\"prefill_tok_per_s\":" + std::text::from_real(prefill_tok_s)
+                + ",\"decode_ms\":" + std::text::from_real(decode_ms)
+                + ",\"tok_per_s\":" + std::text::from_real(tok_per_s)
+                + ",\"finish\":\"" + finish + "\"}\n";
+            match std::socket::unix_write(client_id, done_line) {
+                case Ok(_): { }
+                case Error(e): { print("hl-runner write error: " + e); }
+            }
+            match std::socket::unix_close(client_id) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+            first_request = false;
+            continue;
+        }
+        break;
+    }
+    if serve_mode {
+        if listener != "" {
+            match std::socket::unix_close(listener) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        if sleeper != "" {
+            match std::eventloop::close(sleeper) {
+                case Ok(_): { }
+                case Error(_): { }
+            }
+        }
+        match std::filesystem::remove_file(args.serve_unix) {
+            case Ok(_): { }
+            case Error(_): { }
+        }
     }
 
     g4_free_batch(g4b0)?;
@@ -8227,7 +8510,8 @@ struct Tokenizer {
     pre_llama3: Integer,
     auto_bos: Integer,
     bos_id: Integer,
-    add_space_prefix: Integer
+    add_space_prefix: Integer,
+    tok_gemma4: Integer
 }
 
 struct TkMeta {
@@ -8236,6 +8520,7 @@ struct TkMeta {
     rank: Text,
     has_merges: Integer,
     scores_bits: List<Integer>,
+    token_type: List<Integer>,
     add_bos: Integer,
     bos_id: Integer,
     add_space_prefix: Integer
@@ -8335,6 +8620,7 @@ fn tc_load_meta(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Resul
     let rank = std::map::new();
     let has_merges = 0;
     let scores_bits: List<Integer> = [];
+    let token_type: List<Integer> = [];
     let model = "";
     let pre = "";
     let add_bos = -1;
@@ -8403,6 +8689,25 @@ fn tc_load_meta(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Resul
                 si = si + 1;
             }
             pos = cur + count * 4;
+        } else if key == "tokenizer.ggml.token_type" && vtype == 9 {
+            let et = std::bytes::read_u32_le(mm, pos)?;
+            if et != 5 {
+                // Only gemma4 consumes token_type; skip other integer widths so
+                // gpt2/llama GGUFs still load (gemma4 validates the length).
+                pos = tc_skip_value(mm, pos, vtype, limit)?;
+            } else {
+                let count = tc_u64_le(mm, pos + 4)?;
+                let cur = pos + 12;
+                if cur + count * 4 > limit {
+                    return Error("tokenizer: token_type array extends past the end of the file");
+                }
+                let ti = 0;
+                while ti < count {
+                    std::list::push(token_type, std::bytes::read_u32_le(mm, cur + ti * 4)?);
+                    ti = ti + 1;
+                }
+                pos = cur + count * 4;
+            }
         } else if key == "tokenizer.ggml.add_bos_token" {
             add_bos = tc_meta_int(mm, pos, vtype)?;
             pos = tc_skip_value(mm, pos, vtype, limit)?;
@@ -8423,6 +8728,7 @@ fn tc_load_meta(mm: Integer, kv_count: Integer, offsets: List<Integer>) -> Resul
         rank: rank,
         has_merges: has_merges,
         scores_bits: scores_bits,
+        token_type: token_type,
         add_bos: add_bos,
         bos_id: bos_id,
         add_space_prefix: add_space_prefix
@@ -8531,14 +8837,22 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>, arch_llama: 
     let b2u: List<Text> = [];
     let is_spm = 0;
     let pre_llama3 = 0;
+    let tok_gemma4 = 0;
     let spm_scores_bits: List<Integer> = [];
     let byte_ids: List<Integer> = [];
-    if meta.model == "llama" {
-        is_spm = 1;
-        if std::list::len(meta.scores_bits) != n_tokens {
-            return Error("tokenizer: SentencePiece scores are missing or have the wrong length");
+    if meta.model == "llama" || meta.model == "gemma4" {
+        if meta.model == "gemma4" {
+            tok_gemma4 = 1;
+            if meta.has_merges == 0 {
+                return Error("tokenizer: gemma4 model has no tokenizer.ggml.merges");
+            }
+        } else {
+            is_spm = 1;
+            if std::list::len(meta.scores_bits) != n_tokens {
+                return Error("tokenizer: SentencePiece scores are missing or have the wrong length");
+            }
+            spm_scores_bits = meta.scores_bits;
         }
-        spm_scores_bits = meta.scores_bits;
         byte_ids = std::list::repeat(256, -1);
         let vi = 0;
         while vi < n_tokens {
@@ -8566,7 +8880,13 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>, arch_llama: 
         }
     }
     let auto_bos = 0;
-    if arch_llama != 0 && meta.bos_id >= 0 {
+    if tok_gemma4 != 0 {
+        // llama.cpp forces add_bos=true for gemma4 (PR 21500) and the GGUF
+        // already carries tokenizer.ggml.add_bos_token=true.
+        if meta.bos_id >= 0 {
+            auto_bos = 1;
+        }
+    } else if arch_llama != 0 && meta.bos_id >= 0 {
         if is_spm != 0 {
             if meta.add_bos != 0 {
                 auto_bos = 1;
@@ -8579,32 +8899,79 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>, arch_llama: 
     if is_spm != 0 && meta.add_space_prefix == 0 {
         add_space_prefix = 0;
     }
-    let candidates: List<Text> = [
-        "<|im_start|>", "<|im_end|>", "<|endoftext|>",
-        "<think>", "</think>",
-        "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
-        "<|image_pad|>", "<|video_pad|>",
-        "<tool_call>", "</tool_call>",
-        "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
-        "<|repo_name|>", "<|file_sep|>",
-        "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>",
-        "<|end_header_id|>", "<|eot_id|>", "<|eom_id|>", "<|python_tag|>",
-        "<|finetune_right_pad_id|>",
-        "<s>", "</s>", "<unk>", "<pad>", "[INST]", "[/INST]",
-        "[TOOL_CALLS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"
-    ];
     let sn: List<Text> = [];
     let si: List<Integer> = [];
-    let k = 0;
-    while k < std::list::len(candidates) {
-        match std::map::get(vocab, candidates[k]) {
-            case Ok(v): {
-                std::list::push(sn, candidates[k]);
-                std::list::push(si, std::math::to_int(v));
-            }
-            case Error(_): { }
+    if tok_gemma4 != 0 {
+        // gemma4: control (3), unknown (2) and user-defined (4) tokens are
+        // matched atomically, longest first (llama.cpp cache_special_tokens).
+        // llama.cpp also overrides `<eos>` (type NORMAL in this GGUF, id 1)
+        // to CONTROL as an end-of-generation token, so mirror that here.
+        if std::list::len(meta.token_type) != n_tokens {
+            return Error("tokenizer: gemma4 token_type is missing or has the wrong length");
         }
-        k = k + 1;
+        let vi = 0;
+        while vi < n_tokens {
+            let tt = meta.token_type[vi];
+            let txt = gguf::token_text(mm, offsets, vi)?;
+            let keep = false;
+            if tt == 2 || tt == 3 || tt == 4 {
+                keep = true;
+            }
+            if txt == "<eos>" {
+                keep = true;
+            }
+            if keep {
+                std::list::push(sn, txt);
+                std::list::push(si, vi);
+            }
+            vi = vi + 1;
+        }
+        let oi = 1;
+        while oi < std::list::len(sn) {
+            let kn = sn[oi];
+            let ki = si[oi];
+            let kl = std::text::length(kn);
+            let oj = oi - 1;
+            let moving = true;
+            while moving && oj >= 0 {
+                if std::text::length(sn[oj]) < kl {
+                    std::list::set(sn, oj + 1, sn[oj]);
+                    std::list::set(si, oj + 1, si[oj]);
+                    oj = oj - 1;
+                } else {
+                    moving = false;
+                }
+            }
+            std::list::set(sn, oj + 1, kn);
+            std::list::set(si, oj + 1, ki);
+            oi = oi + 1;
+        }
+    } else {
+        let candidates: List<Text> = [
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>",
+            "<think>", "</think>",
+            "<|vision_start|>", "<|vision_end|>", "<|vision_pad|>",
+            "<|image_pad|>", "<|video_pad|>",
+            "<tool_call>", "</tool_call>",
+            "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>",
+            "<|repo_name|>", "<|file_sep|>",
+            "<|begin_of_text|>", "<|end_of_text|>", "<|start_header_id|>",
+            "<|end_header_id|>", "<|eot_id|>", "<|eom_id|>", "<|python_tag|>",
+            "<|finetune_right_pad_id|>",
+            "<s>", "</s>", "<unk>", "<pad>", "[INST]", "[/INST]",
+            "[TOOL_CALLS]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"
+        ];
+        let k = 0;
+        while k < std::list::len(candidates) {
+            match std::map::get(vocab, candidates[k]) {
+                case Ok(v): {
+                    std::list::push(sn, candidates[k]);
+                    std::list::push(si, std::math::to_int(v));
+                }
+                case Error(_): { }
+            }
+            k = k + 1;
+        }
     }
     return Ok(record Tokenizer {
         rank: rank,
@@ -8618,7 +8985,8 @@ fn tc_build(mm: Integer, kv_count: Integer, offsets: List<Integer>, arch_llama: 
         pre_llama3: pre_llama3,
         auto_bos: auto_bos,
         bos_id: meta.bos_id,
-        add_space_prefix: add_space_prefix
+        add_space_prefix: add_space_prefix,
+        tok_gemma4: tok_gemma4
     });
 }
 
@@ -9166,7 +9534,356 @@ fn tc_encode_spm(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
     return Ok(out);
 }
 
+// gemma4 tokenizer: SPM-style BPE (llama.cpp b12284, LLAMA_VOCAB_PRE_TYPE_GEMMA4).
+// Spaces are escaped to U+2581 (▁), the text is split on newline runs only,
+// symbols are UTF-8 codepoints merged by BPE rank (lowest rank, then lowest
+// left index), and unknown symbols fall back to <0xXX> byte tokens.
+fn bpe_better(sa: Real, la: Integer, sb: Real, lb: Integer) -> Boolean {
+    if sa < sb {
+        return true;
+    }
+    if sa > sb {
+        return false;
+    }
+    return la < lb;
+}
+
+fn bpe_push(hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer, rank: Real, left: Integer, right: Integer, size: Integer) -> Integer {
+    let idx = hsize;
+    if idx < std::list::len(hs) {
+        std::list::set(hs, idx, rank);
+        std::list::set(hl, idx, left);
+        std::list::set(hr, idx, right);
+        std::list::set(hz, idx, size);
+    } else {
+        std::list::push(hs, rank);
+        std::list::push(hl, left);
+        std::list::push(hr, right);
+        std::list::push(hz, size);
+    }
+    let n = idx + 1;
+    let cur = idx;
+    let bubbling = true;
+    while bubbling && cur > 0 {
+        let par = (cur - 1) / 2;
+        let cs = std::list::get(hs, cur);
+        let cl = std::list::get(hl, cur);
+        let cr = std::list::get(hr, cur);
+        let cz = std::list::get(hz, cur);
+        let ps = std::list::get(hs, par);
+        let pl = std::list::get(hl, par);
+        if bpe_better(cs, cl, ps, pl) {
+            let pr = std::list::get(hr, par);
+            let pz = std::list::get(hz, par);
+            std::list::set(hs, par, cs);
+            std::list::set(hl, par, cl);
+            std::list::set(hr, par, cr);
+            std::list::set(hz, par, cz);
+            std::list::set(hs, cur, ps);
+            std::list::set(hl, cur, pl);
+            std::list::set(hr, cur, pr);
+            std::list::set(hz, cur, pz);
+            cur = par;
+        } else {
+            bubbling = false;
+        }
+    }
+    return n;
+}
+
+fn bpe_pop(hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer) -> SpmPop {
+    let ts = std::list::get(hs, 0);
+    let tl = std::list::get(hl, 0);
+    let tr = std::list::get(hr, 0);
+    let tz = std::list::get(hz, 0);
+    let n = hsize - 1;
+    if n > 0 {
+        let ls = std::list::get(hs, n);
+        let ll = std::list::get(hl, n);
+        let lr = std::list::get(hr, n);
+        let lz = std::list::get(hz, n);
+        std::list::set(hs, 0, ls);
+        std::list::set(hl, 0, ll);
+        std::list::set(hr, 0, lr);
+        std::list::set(hz, 0, lz);
+        let cur = 0;
+        let sinking = true;
+        while sinking {
+            let l = cur * 2 + 1;
+            if l >= n {
+                sinking = false;
+            } else {
+                let r = l + 1;
+                let best = l;
+                if r < n && bpe_better(std::list::get(hs, r), std::list::get(hl, r), std::list::get(hs, l), std::list::get(hl, l)) {
+                    best = r;
+                }
+                if bpe_better(std::list::get(hs, best), std::list::get(hl, best), std::list::get(hs, cur), std::list::get(hl, cur)) {
+                    let as0 = std::list::get(hs, cur);
+                    let al = std::list::get(hl, cur);
+                    let ar = std::list::get(hr, cur);
+                    let az = std::list::get(hz, cur);
+                    let bs = std::list::get(hs, best);
+                    let bl = std::list::get(hl, best);
+                    let br = std::list::get(hr, best);
+                    let bz = std::list::get(hz, best);
+                    std::list::set(hs, cur, bs);
+                    std::list::set(hl, cur, bl);
+                    std::list::set(hr, cur, br);
+                    std::list::set(hz, cur, bz);
+                    std::list::set(hs, best, as0);
+                    std::list::set(hl, best, al);
+                    std::list::set(hr, best, ar);
+                    std::list::set(hz, best, az);
+                    cur = best;
+                } else {
+                    sinking = false;
+                }
+            }
+        }
+    }
+    return record SpmPop { score: ts, left: tl, right: tr, size: tz, hsize: n };
+}
+
+fn bpe_try_add(s_text: List<Text>, s_len: List<Integer>, s_alive: List<Integer>, rank: Text, hs: List<Real>, hl: List<Integer>, hr: List<Integer>, hz: List<Integer>, hsize: Integer, left: Integer, right: Integer) -> Integer {
+    if left < 0 || right < 0 {
+        return hsize;
+    }
+    if s_alive[left] == 0 || s_alive[right] == 0 {
+        return hsize;
+    }
+    let key = s_text[left] + " " + s_text[right];
+    let r = -1.0;
+    match std::map::get(rank, key) {
+        case Ok(v): { r = v; }
+        case Error(_): { return hsize; }
+    }
+    let sz = s_len[left] + s_len[right];
+    return bpe_push(hs, hl, hr, hz, hsize, r, left, right, sz);
+}
+
+fn tc_encode_g4_word(tok: Tokenizer, esc: List<Integer>, start: Integer, stop_idx: Integer, out: List<Integer>) -> Result<Boolean, Text> {
+    if esc[start] == 10 {
+        // Whole newline run is a single vocab token when present (llama.cpp
+        // PR 21343 special case for gemma4/mbert).
+        let chunk: List<Integer> = [];
+        let wi = start;
+        while wi < stop_idx {
+            std::list::push(chunk, esc[wi]);
+            wi = wi + 1;
+        }
+        let wtext = "";
+        match std::crypto::base64url_decode(std::crypto::base64url_encode_bytes(chunk)) {
+            case Ok(t): { wtext = t; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+        match std::map::get(tok.vocab, wtext) {
+            case Ok(v): {
+                std::list::push(out, std::math::to_int(v));
+                return Ok(true);
+            }
+            case Error(_): { }
+        }
+    }
+    let s_text: List<Text> = [];
+    let s_len: List<Integer> = [];
+    let s_alive: List<Integer> = [];
+    let s_prev: List<Integer> = [];
+    let s_next: List<Integer> = [];
+    let nsym = 0;
+    let off = start;
+    while off < stop_idx {
+        let b0 = esc[off];
+        let clen = 1;
+        if b0 >= 240 {
+            clen = 4;
+        } else if b0 >= 224 {
+            clen = 3;
+        } else if b0 >= 192 {
+            clen = 2;
+        }
+        if off + clen > stop_idx {
+            clen = 1;
+        }
+        let chunk: List<Integer> = [];
+        let j = 0;
+        while j < clen {
+            std::list::push(chunk, esc[off + j]);
+            j = j + 1;
+        }
+        let piece = "";
+        match std::crypto::base64url_decode(std::crypto::base64url_encode_bytes(chunk)) {
+            case Ok(t): { piece = t; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+        std::list::push(s_text, piece);
+        std::list::push(s_len, clen);
+        std::list::push(s_alive, 1);
+        std::list::push(s_prev, nsym - 1);
+        std::list::push(s_next, -1);
+        if nsym > 0 {
+            std::list::set(s_next, nsym - 1, nsym);
+        }
+        nsym = nsym + 1;
+        off = off + clen;
+    }
+    let hs: List<Real> = [];
+    let hl: List<Integer> = [];
+    let hr: List<Integer> = [];
+    let hz: List<Integer> = [];
+    let hsize = 0;
+    let ai = 1;
+    while ai < nsym {
+        hsize = bpe_try_add(s_text, s_len, s_alive, tok.rank, hs, hl, hr, hz, hsize, ai - 1, ai);
+        ai = ai + 1;
+    }
+    while hsize > 0 {
+        let item = bpe_pop(hs, hl, hr, hz, hsize);
+        hsize = item.hsize;
+        let left = item.left;
+        let right = item.right;
+        if s_alive[left] != 0 && s_alive[right] != 0 && s_len[left] + s_len[right] == item.size && s_next[left] == right {
+            let merged = s_text[left] + s_text[right];
+            std::list::set(s_text, left, merged);
+            std::list::set(s_len, left, s_len[left] + s_len[right]);
+            std::list::set(s_alive, right, 0);
+            let nxt = s_next[right];
+            std::list::set(s_next, left, nxt);
+            if nxt >= 0 {
+                std::list::set(s_prev, nxt, left);
+            }
+            let prevl = s_prev[left];
+            hsize = bpe_try_add(s_text, s_len, s_alive, tok.rank, hs, hl, hr, hz, hsize, prevl, left);
+            hsize = bpe_try_add(s_text, s_len, s_alive, tok.rank, hs, hl, hr, hz, hsize, left, nxt);
+        }
+    }
+    let ci = 0;
+    while ci >= 0 && ci < nsym {
+        if s_alive[ci] != 0 {
+            let txt = s_text[ci];
+            let id = -1;
+            match std::map::get(tok.vocab, txt) {
+                case Ok(v): { id = std::math::to_int(v); }
+                case Error(_): { id = -1; }
+            }
+            if id >= 0 {
+                std::list::push(out, id);
+            } else {
+                match std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(txt)) {
+                    case Ok(ub): {
+                        let bj = 0;
+                        while bj < std::list::len(ub) {
+                            let bid = tok.byte_ids[ub[bj]];
+                            if bid < 0 {
+                                return Error("tokenizer: SentencePiece byte fallback token is missing");
+                            }
+                            std::list::push(out, bid);
+                            bj = bj + 1;
+                        }
+                    }
+                    case Error(e): { return Error("tokenizer: " + e); }
+                }
+            }
+        }
+        ci = s_next[ci];
+    }
+    return Ok(true);
+}
+
+fn tc_encode_g4_segment(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    let bytes: List<Integer> = [];
+    if std::text::length(text) > 0 {
+        match std::crypto::base64url_decode_bytes(std::crypto::base64url_encode(text)) {
+            case Ok(bs): { bytes = bs; }
+            case Error(e): { return Error("tokenizer: " + e); }
+        }
+    }
+    let esc: List<Integer> = [];
+    let bi = 0;
+    while bi < std::list::len(bytes) {
+        if bytes[bi] == 32 {
+            std::list::push(esc, 226);
+            std::list::push(esc, 150);
+            std::list::push(esc, 129);
+        } else {
+            std::list::push(esc, bytes[bi]);
+        }
+        bi = bi + 1;
+    }
+    let out: List<Integer> = [];
+    let n = std::list::len(esc);
+    let i = 0;
+    while i < n {
+        let is_nl = 0;
+        if esc[i] == 10 {
+            is_nl = 1;
+        }
+        let j = i;
+        let more = true;
+        while more && j < n {
+            let nl_j = 0;
+            if esc[j] == 10 {
+                nl_j = 1;
+            }
+            if nl_j == is_nl {
+                j = j + 1;
+            } else {
+                more = false;
+            }
+        }
+        tc_encode_g4_word(tok, esc, i, j, out)?;
+        i = j;
+    }
+    return Ok(out);
+}
+
+fn tc_encode_gemma4(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    let out: List<Integer> = [];
+    if tok.auto_bos != 0 && tok.bos_id >= 0 {
+        std::list::push(out, tok.bos_id);
+    }
+    let rem = text;
+    while std::text::length(rem) > 0 {
+        let best_pos = -1;
+        let best_idx = -1;
+        let best_name = "";
+        let si = 0;
+        while si < std::list::len(tok.special_names) {
+            let name = tok.special_names[si];
+            match std::text::index_of(rem, name) {
+                case Ok(p): {
+                    if best_pos < 0 || p < best_pos {
+                        best_pos = p;
+                        best_idx = si;
+                        best_name = name;
+                    }
+                }
+                case Error(_): { }
+            }
+            si = si + 1;
+        }
+        if best_pos < 0 {
+            let ids = tc_encode_g4_segment(tok, rem)?;
+            let _a = tc_append_ids(out, ids);
+            rem = "";
+        } else {
+            if best_pos > 0 {
+                let prefix = std::text::slice(rem, 0, best_pos);
+                let ids = tc_encode_g4_segment(tok, prefix)?;
+                let _a = tc_append_ids(out, ids);
+            }
+            std::list::push(out, tok.special_ids[best_idx]);
+            let skip = best_pos + std::text::length(best_name);
+            rem = std::text::slice(rem, skip, std::text::length(rem));
+        }
+    }
+    return Ok(out);
+}
+
 fn tc_encode(tok: Tokenizer, text: Text) -> Result<List<Integer>, Text> {
+    if tok.tok_gemma4 != 0 {
+        return tc_encode_gemma4(tok, text);
+    }
     if tok.is_spm != 0 {
         return tc_encode_spm(tok, text);
     }
@@ -9612,7 +10329,7 @@ fn detok_token_bytes(mm: Integer, offsets: List<Integer>, id: Integer, tok_model
     let enc = std::crypto::base64url_encode(raw);
     let ub = std::crypto::base64url_decode_bytes(enc)?;
     let out: List<Integer> = [];
-    if tok_model == "llama" {
+    if tok_model == "llama" || tok_model == "gemma4" {
         let n = std::list::len(ub);
         if n == 6 && ub[0] == 60 && ub[1] == 48 && ub[2] == 120 && ub[5] == 62 {
             let hi = detok_hex_val(ub[3]);
@@ -9698,11 +10415,69 @@ fn detok_utf8_complete(bs: List<Integer>) -> Integer {
     return i;
 }
 
+// Decode raw token bytes to text. Incomplete or invalid UTF-8 (a byte-fallback
+// character cut by max_tokens, or a stray <0xXX> continuation byte) is
+// replaced with U+FFFD instead of failing the request / killing the resident
+// serve loop.
 fn detok_bytes_to_text(bs: List<Integer>) -> Result<Text, Text> {
     if std::list::len(bs) == 0 {
         return Ok("");
     }
-    let enc = std::crypto::base64url_encode_bytes(bs);
+    let clean: List<Integer> = [];
+    let n = std::list::len(bs);
+    let i = 0;
+    while i < n {
+        let b0 = bs[i];
+        let need = 0;
+        if b0 < 128 {
+            need = 1;
+        } else if b0 >= 194 && b0 <= 223 {
+            need = 2;
+        } else if b0 >= 224 && b0 <= 239 {
+            need = 3;
+        } else if b0 >= 240 && b0 <= 244 {
+            need = 4;
+        }
+        let ok = false;
+        if need > 0 && i + need <= n {
+            ok = true;
+            let j = 1;
+            while j < need && ok {
+                let c = bs[i + j];
+                if c < 128 || c > 191 {
+                    ok = false;
+                } else {
+                    j = j + 1;
+                }
+            }
+            if ok && need == 3 && b0 == 224 && bs[i + 1] < 160 {
+                ok = false;
+            }
+            if ok && need == 3 && b0 == 237 && bs[i + 1] > 159 {
+                ok = false;
+            }
+            if ok && need == 4 && b0 == 240 && bs[i + 1] < 144 {
+                ok = false;
+            }
+            if ok && need == 4 && b0 == 244 && bs[i + 1] > 143 {
+                ok = false;
+            }
+        }
+        if ok {
+            let j = 0;
+            while j < need {
+                std::list::push(clean, bs[i + j]);
+                j = j + 1;
+            }
+            i = i + need;
+        } else {
+            std::list::push(clean, 239);
+            std::list::push(clean, 191);
+            std::list::push(clean, 189);
+            i = i + 1;
+        }
+    }
+    let enc = std::crypto::base64url_encode_bytes(clean);
     return std::crypto::base64url_decode(enc);
 }
 
@@ -11311,7 +12086,8 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         pre_llama3: 0,
         auto_bos: 0,
         bos_id: -1,
-        add_space_prefix: 1
+        add_space_prefix: 1,
+        tok_gemma4: 0
     };
     let tok_ctx = tok_ctx_q;
     if serve_mode {
@@ -12261,7 +13037,8 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         pre_llama3: 0,
         auto_bos: 0,
         bos_id: -1,
-        add_space_prefix: 1
+        add_space_prefix: 1,
+        tok_gemma4: 0
     };
     if serve_mode {
         tok_ctx = tc_build(st.mm, g.metadata_count, g.token_offsets, g.arch_llama)?;

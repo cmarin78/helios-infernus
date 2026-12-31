@@ -181,8 +181,10 @@ fn resolve_chat_template(model_path: Text) -> Text with fs {
         case Ok(mm): {
             match gguf::parse(mm) {
                 case Ok(g): {
-                    if g.arch_llama != 0 {
-                        let name = std::text::to_lower(basename(model_path));
+                    let name = std::text::to_lower(basename(model_path));
+                    if g.arch_gemma4 != 0 || std::text::contains(name, "gemma-4") || std::text::contains(name, "gemma4") {
+                        out = "gemma";
+                    } else if g.arch_llama != 0 {
                         let names: List<Text> = ["<|start_header_id|>", "<|eot_id|>", "[INST]"];
                         let ids = gguf::find_token_ids(mm, g.token_offsets, names);
                         let has_l3 = ids[0] >= 0 && ids[1] >= 0;
@@ -335,10 +337,10 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
             i = i + 1;
             if i >= n { return Error("missing value for --chat-template"); }
             let v = std::list::get(argv, i);
-            if v == "auto" || v == "chatml" || v == "llama3" || v == "mistral" {
+            if v == "auto" || v == "chatml" || v == "llama3" || v == "mistral" || v == "gemma" {
                 chat_template = v;
             } else {
-                return Error("--chat-template must be auto, chatml, llama3 or mistral: " + v);
+                return Error("--chat-template must be auto, chatml, llama3, mistral or gemma: " + v);
             }
         } else {
             return Error("unknown argument: " + a);
@@ -648,6 +650,10 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text
         if tools_text != "" {
             system_text = tools_text;
         }
+    } else if chat_template == "gemma" {
+        if tools_text != "" {
+            system_text = tools_text;
+        }
     }
     let count = 0;
     let i = 0;
@@ -704,6 +710,28 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text
                         prompt = prompt + "[INST] " + content + " [/INST]";
                     }
                 }
+            } else if chat_template == "gemma" {
+                if msg_role == "system" {
+                    if system_text == "" {
+                        system_text = content;
+                    } else {
+                        system_text = system_text + "\n\n" + content;
+                    }
+                } else if msg_role == "assistant" {
+                    prompt = prompt + "<start_of_turn>model\n" + content + "<end_of_turn>\n";
+                } else {
+                    if first_user {
+                        if system_text != "" {
+                            prompt = prompt + "<start_of_turn>user\n" + system_text + "\n\n" + content + "<end_of_turn>\n";
+                            system_text = "";
+                        } else {
+                            prompt = prompt + "<start_of_turn>user\n" + content + "<end_of_turn>\n";
+                        }
+                        first_user = false;
+                    } else {
+                        prompt = prompt + "<start_of_turn>user\n" + content + "<end_of_turn>\n";
+                    }
+                }
             } else {
                 prompt = prompt + "<|im_start|>" + msg_role + "\n" + content + "<|im_end|>\n";
             }
@@ -732,6 +760,11 @@ fn extract_chat_prompt(body: Text, enable_thinking: Boolean, chat_template: Text
         if first_user && system_text != "" {
             prompt = prompt + "[INST] " + system_text + " [/INST]";
         }
+    } else if chat_template == "gemma" {
+        if first_user && system_text != "" {
+            prompt = prompt + "<start_of_turn>user\n" + system_text + "<end_of_turn>\n";
+        }
+        prompt = prompt + "<start_of_turn>model\n";
     } else {
         prompt = prompt + "<|im_start|>assistant\n";
     }
@@ -790,6 +823,17 @@ fn extract_completion_prompt(body: Text) -> Result<Text, Text> {
     return Ok(prompt_raw);
 }
 
+fn with_gemma_stop(stops: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    let si = 0;
+    while si < std::list::len(stops) {
+        std::list::push(out, stops[si]);
+        si = si + 1;
+    }
+    std::list::push(out, "<end_of_turn>");
+    return out;
+}
+
 fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<GenRequest, Text> {
     if std::text::length(body) > 1048576 {
         return Error("request body too large (max 1048576 bytes)");
@@ -802,6 +846,10 @@ fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<G
     match parse_opts(body, cap) {
         case Ok(o): { opts = o; }
         case Error(e): { return Error(e); }
+    }
+    let stops = opts.stops;
+    if chat_template == "gemma" {
+        stops = with_gemma_stop(stops);
     }
     let tools_present = false;
     let tools_json = "";
@@ -843,11 +891,11 @@ fn build_chat_request(body: Text, cap: Integer, chat_template: Text) -> Result<G
         stream: opts.stream,
         tools_present: tools_present,
         tools_json: tools_json,
-        stops: opts.stops
+        stops: stops
     });
 }
 
-fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text> {
+fn build_completion_request(body: Text, cap: Integer, chat_template: Text) -> Result<GenRequest, Text> {
     if std::text::length(body) > 1048576 {
         return Error("request body too large (max 1048576 bytes)");
     }
@@ -859,6 +907,10 @@ fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text
     match parse_opts(body, cap) {
         case Ok(o): { opts = o; }
         case Error(e): { return Error(e); }
+    }
+    let stops = opts.stops;
+    if chat_template == "gemma" {
+        stops = with_gemma_stop(stops);
     }
     let prompt = "";
     match extract_completion_prompt(body) {
@@ -875,7 +927,7 @@ fn build_completion_request(body: Text, cap: Integer) -> Result<GenRequest, Text
         stream: opts.stream,
         tools_present: false,
         tools_json: "",
-        stops: opts.stops
+        stops: stops
     });
 }
 
@@ -1852,7 +1904,7 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
         tools_json: "",
         stops: empty_stops
     };
-    match build_completion_request(body, cfg.max_tokens_cap) {
+    match build_completion_request(body, cfg.max_tokens_cap, cfg.chat_template) {
         case Ok(r): { req = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -2322,6 +2374,7 @@ fn route(cfg: ServerConfig, runner: RunnerSession, server: Text, method: Text, p
             + ",\"lookup_active\":" + lookup_active_text
             + ",\"lookup_k\":" + std::text::from_int(cfg.lookup_k)
             + ",\"lookup_n\":" + std::text::from_int(cfg.lookup_n)
+            + ",\"chat_template\":\"" + json_escape(cfg.chat_template) + "\""
             + "}";
         return record RouteResult {
             response: record HttpResponse { status: 200, content_type: "application/json", body: stats, streamed: false },

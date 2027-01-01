@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="100%" height="100%" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="g-before" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+    <linearGradient id="g-after-cyan" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#00F5D4"/>
+    </linearGradient>
+    <linearGradient id="g-after-gold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#FFD166"/>
+    </linearGradient>
+    <linearGradient id="g-after-violet" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="960" height="440" rx="16" fill="url(#bg)" stroke="#1E293B" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Phase 34 — Tiled Online-Softmax Flash-Attention Prefill (Vulkan 1.0)</text>
+  <text x="36" y="64" fill="#94A3B8" font-size="13">Real NEEDLE prefill throughput (tok/s, higher is better) · q8_0 KV · ctx=65,536 · 100% verbatim "velvet glacier" recall</text>
+
+  <!-- Legend -->
+  <rect x="650" y="30" width="12" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="668" y="41" fill="#CBD5E1" font-size="12">Before (main @ 3036110)</text>
+  <rect x="822" y="30" width="12" height="12" rx="3" fill="url(#g-after-cyan)"/>
+  <text x="840" y="41" fill="#CBD5E1" font-size="12">After (Phase 34)</text>
+
+  <!-- Grid (x=280..860 => 580px for 0..300 tok/s) -->
+  <g stroke="#1E293B" stroke-width="1">
+    <line x1="280" y1="90" x2="280" y2="395"/>
+    <line x1="376.7" y1="90" x2="376.7" y2="395"/>
+    <line x1="473.3" y1="90" x2="473.3" y2="395"/>
+    <line x1="570" y1="90" x2="570" y2="395"/>
+    <line x1="666.7" y1="90" x2="666.7" y2="395"/>
+    <line x1="763.3" y1="90" x2="763.3" y2="395"/>
+    <line x1="860" y1="90" x2="860" y2="395"/>
+  </g>
+  <g fill="#64748B" font-size="11" text-anchor="middle">
+    <text x="280" y="414">0</text>
+    <text x="376.7" y="414">50</text>
+    <text x="473.3" y="414">100</text>
+    <text x="570" y="414">150</text>
+    <text x="666.7" y="414">200</text>
+    <text x="763.3" y="414">250</text>
+    <text x="860" y="414">300 tok/s</text>
+  </g>
+
+  <!-- Scale helper: w = val * (580/300) = val * 1.9333 -->
+  <!-- Row 1: Qwen3.5-9B 32,768 (23.55 -> 127.63, 5.42x) -->
+  <text x="266" y="114" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">Qwen3.5-9B · 32k</text>
+  <text x="266" y="129" fill="#64748B" font-size="10.5" text-anchor="end">single RTX 4060 Ti</text>
+  <rect x="280" y="100" width="45.5" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="332" y="110" fill="#94A3B8" font-size="11">23.55 tok/s (1,391 s)</text>
+  <rect x="280" y="115" width="246.7" height="14" rx="3" fill="url(#g-after-cyan)"/>
+  <text x="534" y="126" fill="#00F5D4" font-size="12" font-weight="700">127.63 tok/s (257 s)  ·  5.42× FASTER</text>
+
+  <!-- Row 2: Qwen3.5-9B 16,384 (56.43 -> 181.02, 3.21x) -->
+  <text x="266" y="160" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">Qwen3.5-9B · 16k</text>
+  <text x="266" y="175" fill="#64748B" font-size="10.5" text-anchor="end">single RTX 4060 Ti</text>
+  <rect x="280" y="146" width="109.1" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="396" y="156" fill="#94A3B8" font-size="11">56.43 tok/s</text>
+  <rect x="280" y="161" width="350.0" height="14" rx="3" fill="url(#g-after-cyan)"/>
+  <text x="637" y="172" fill="#00F5D4" font-size="12" font-weight="700">181.02 tok/s  ·  3.21× FASTER</text>
+
+  <!-- Row 3: Qwen3.5-9B 8,195 (103.18 -> 228.51, 2.21x) -->
+  <text x="266" y="206" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">Qwen3.5-9B · 8k</text>
+  <text x="266" y="221" fill="#64748B" font-size="10.5" text-anchor="end">single RTX 4060 Ti</text>
+  <rect x="280" y="192" width="199.5" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="486" y="202" fill="#94A3B8" font-size="11">103.18 tok/s</text>
+  <rect x="280" y="207" width="441.8" height="14" rx="3" fill="url(#g-after-cyan)"/>
+  <text x="729" y="218" fill="#00F5D4" font-size="12" font-weight="700">228.51 tok/s  ·  2.21×</text>
+
+  <!-- Row 4: gemma-4-26B-A4B 16,384 (29.61 -> 93.45, 3.16x) -->
+  <text x="266" y="252" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">gemma-4-26B-A4B · 16k</text>
+  <text x="266" y="267" fill="#64748B" font-size="10.5" text-anchor="end">dual-GPU (4060 Ti + 6700 XT)</text>
+  <rect x="280" y="238" width="57.2" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="344" y="248" fill="#94A3B8" font-size="11">29.61 tok/s (553 s)</text>
+  <rect x="280" y="253" width="180.7" height="14" rx="3" fill="url(#g-after-gold)"/>
+  <text x="468" y="264" fill="#FFD166" font-size="12" font-weight="700">93.45 tok/s (175 s)  ·  3.16× FASTER</text>
+
+  <!-- Row 5: gemma-4-26B-A4B 8,186 (44.04 -> 106.99, 2.43x) -->
+  <text x="266" y="298" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">gemma-4-26B-A4B · 8k</text>
+  <text x="266" y="313" fill="#64748B" font-size="10.5" text-anchor="end">dual-GPU (4060 Ti + 6700 XT)</text>
+  <rect x="280" y="284" width="85.1" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="372" y="294" fill="#94A3B8" font-size="11">44.04 tok/s</text>
+  <rect x="280" y="299" width="206.8" height="14" rx="3" fill="url(#g-after-gold)"/>
+  <text x="494" y="310" fill="#FFD166" font-size="12" font-weight="700">106.99 tok/s  ·  2.43× FASTER</text>
+
+  <!-- Row 6: Qwen3-30B-A3B 32,768 (91.74 -> 105.03, 1.14x) -->
+  <text x="266" y="344" fill="#F8FAFC" font-size="13" font-weight="600" text-anchor="end">Qwen3-30B-A3B · 32k</text>
+  <text x="266" y="359" fill="#64748B" font-size="10.5" text-anchor="end">dual-GPU · 80% GEMM/MoE</text>
+  <rect x="280" y="330" width="177.4" height="12" rx="3" fill="url(#g-before)"/>
+  <text x="464" y="340" fill="#94A3B8" font-size="11">91.74 tok/s</text>
+  <rect x="280" y="345" width="203.1" height="14" rx="3" fill="url(#g-after-violet)"/>
+  <text x="490" y="356" fill="#C084FC" font-size="12" font-weight="700">105.03 tok/s  ·  1.14×</text>
+
+  <!-- Footer -->
+  <text x="36" y="428" fill="#64748B" font-size="11">Pure Vulkan 1.0 SPIR-V · decode softmax_attn_static.spv byte-identical to HEAD · zero decode regression · main @ 510f388</text>
+</svg>

@@ -6,7 +6,8 @@
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703?style=for-the-badge" alt="Pure Helios" />
     <img src="https://img.shields.io/badge/vs%20CUDA%2012.8-up%20to%202.94×%20faster-10B981?style=for-the-badge" alt="Speed vs CUDA" />
-    <img src="https://img.shields.io/badge/context-64k%20Q8__0%20KV-00F5D4?style=for-the-badge" alt="64k Context" />
+    <img src="https://img.shields.io/badge/context-1M%20Q4__0%20KV-00F5D4?style=for-the-badge" alt="1M Context" />
+    <img src="https://img.shields.io/badge/flash%20prefill-5.42×%20faster%20@%2032k-F59E0B?style=for-the-badge" alt="5.42x Flash Prefill" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-3B82F6?style=for-the-badge" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/streaming-True%20Chunked%20SSE-A78BFA?style=for-the-badge" alt="Real SSE Streaming" />
     <img src="https://img.shields.io/badge/license-MIT-64748B?style=for-the-badge" alt="MIT License" />
@@ -62,13 +63,46 @@ Measured on **NVIDIA GeForce RTX 4060 Ti (16 GB)** + **AMD Radeon RX 6700 XT (12
 
 ---
 
-## `32k` / `64k` Long-Context (`Q8_0` KV Cache)
+## Flash-Attention Tiled Prefill (Phase 34, Pure Vulkan 1.0)
+
+<p align="center">
+  <img src="assets/bench_flash_prefill_p34.svg" alt="Phase 34 Tiled Online-Softmax Flash-Attention Prefill" width="100%" />
+</p>
+
+Online-softmax shared-memory K/V tiling (`batch_attn.spv`, `qwen35_attn_gate.comp`, `gemma4_attn.comp`) with zero decode regression (`softmax_attn_static.spv` byte-identical):
+
+| Model | `prompt_len` | Before (`tok/s`) | **After (`tok/s`)** | Speedup | Recall |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **`Qwen3.5-9B`** (single 4060 Ti) | `32,768` | `23.55` (`1,391 s`) | **`127.63`** (`256.8 s`) | **`5.42×`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** (single 4060 Ti) | `16,384` | `56.43` | **`181.02`** | **`3.21×`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** (single 4060 Ti) | `8,195` | `103.18` | **`228.51`** | **`2.21×`** | `"velvet glacier"` |
+| **`gemma-4-26B-A4B`** (dual-GPU) | `16,384` | `29.61` (`553 s`) | **`93.45`** (`175.2 s`) | **`3.16×`** | `"velvet glacier"` |
+| **`gemma-4-26B-A4B`** (dual-GPU) | `8,186` | `44.04` | **`106.99`** | **`2.43×`** | `"velvet glacier"` |
+| **`Qwen3-30B-A3B`** (dual-GPU) | `32,768` | `91.74` | **`105.03`** | **`1.14×`** | `"velvet glacier"` |
+
+---
+
+## Up to `1,000,000` Context (`Q4_0` & `Q8_0` KV Cache, Phases 23–35)
+
+<p align="center">
+  <img src="assets/bench_1m_context_q4.svg" alt="Phase 35 Q4_0 KV Cache up to 1M Context" width="100%" />
+</p>
+
+4-byte-aligned **`q4_0` KV** (`5 u32 = 20 B / 32 elements`, **`−68.75%` vs `f16`**, **`−44.4%` vs `q8_0`**) and vectorized **`q8_0` KV** (`36 B / 32 elements`, `−43.75%`) across **all architectures** (`qwen2`, `llama`, `qwen3moe`, `qwen35`, `gemma4`) with per-layer buffers:
+
+| Model | Context | KV Dtype | KV VRAM | Peak GPU0 / GPU1 | Prefill / Decode (`tok/s`) | Recall |
+| :--- | ---: | :---: | ---: | ---: | ---: | :---: |
+| **`Qwen3.5-9B`** | **`1,000,000`** | `q4_0` | **`9,765.6 MiB`** | `14,968 / — MiB` *(16 GB!)* | **`271.96 / 34.80`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** | **`500,000`** | `q4_0` | **`4,882.8 MiB`** | `10,055 / — MiB` | **`269.24 / 35.00`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** | `500,000` | `q8_0` | `8,789.1 MiB` | `13,962 / — MiB` | `269.35 / 34.20` | `"velvet glacier"` |
+| **`gemma-4-26B-A4B`** | **`500,000`** | `q4_0` | **`3,114.3 MiB`** | `13,946 / 9,588 MiB` | **`120.47 / 26.93`** | `"velvet glacier"` |
+| **`Qwen3-30B-A3B`** | **`262,144`** | `q4_0` | **`7,680.0 MiB`** | `15,682 / 12,012 MiB` | `31.04 / 11.32` *(q8 OOM)* | `"velvet glacier"` |
+| **`Qwen3-30B-A3B`** | **`131,072`** | `q4_0` | **`3,840.0 MiB`** | `15,237 / 11,112 MiB` | **`170.60 / 68.05`** *(`4.9×` vs q8)* | `"velvet glacier"` |
+| **`Llama-3.2-1B`** | **`65,536`** | `q4_0` | **`640.0 MiB`** | `2,186 / — MiB` | **`1,545.59 / 184.27`** *(32/32 exact)* | `"velvet glacier"` |
 
 <p align="center">
   <img src="assets/bench_long_context_q8.svg" alt="32k and 64k Long-Context Q8_0 KV Cache" width="100%" />
 </p>
-
-Vectorized `uvec4` `q8_0` KV cache (`−43.75%` VRAM vs `f16`) + `batch=64` prefill lets **`Qwen2.5-14B` run a full `65,536`-token (`64k`) context on a single 16 GB RTX 4060 Ti** — and **beats `f16` at `32k`**:
 
 | Model | Context | KV VRAM (`q8_0`) | Prefill (`tok/s`) | Decode (`tok/s`) | `NEEDLE` Recall |
 | :--- | ---: | ---: | ---: | ---: | :---: |
@@ -76,7 +110,19 @@ Vectorized `uvec4` `q8_0` KV cache (`−43.75%` VRAM vs `f16`) + `batch=64` pref
 | **`Qwen2.5-7B`** | `64k` | **`2,018 MiB`** | **`103.68`** | **`28.18`** | `"velvet glacier"` |
 | **`Qwen2.5-14B`** | `32k` | **`3,461 MiB`** (`−43.8%`) | **`66.01`** *(vs `59.1` `f16`)* | **`14.88`** *(vs `13.6` `f16`)* | `"velvet glacier"` |
 | **`Qwen2.5-14B`** | `64k` | **`6,919 MiB`** *(fits 16 GB!)* | **`36.18`** | **`9.84`** | `"velvet glacier"` |
-| **`Qwen3.5-9B`** | `64k` (`f16`) | **`2,050 MiB`** *(hybrid)* | `24.76` | `10.46` | `"velvet glacier"` |
+
+---
+
+## Tiered MoE Expert Cache (VRAM LRU + Host Repack, Phases 30–31A)
+
+Run **`Qwen3-30B-A3B` (~18 GB)** on a **single 16 GB RTX 4060 Ti** (or heterogeneous dual-GPU) with exact bit-identical greedy parity vs full dual-GPU resident:
+
+| Config (`--expert-cache-slots`) | Prompt | Peak GPU VRAM | Saved VRAM | Hit Rate | Decode (`tok/s`) | Greedy Parity |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: |
+| `slots=16` (single 4060 Ti) | `P1` / `P2` | **`3,097 MiB`** | **`14,679 MiB`** | `55.3%–64.7%` | `0.84–0.99` | Exact 64/64 |
+| `slots=48` (single 4060 Ti) | `P1` / `P2` | `7,291 MiB` | `10,485 MiB` | `93.4%–94.0%` | `6.25–6.73` | Exact 64/64 |
+| `slots=64` (single 4060 Ti) | `coding-269` | **`9,413 MiB`** | **`8,388 MiB`** | **`95.17%`** | **`10.13–11.00`** | Exact 64/64 |
+| `slots=96` (dual-GPU `46/2`) | `P1` | `12,750 / 5,207` | `4,194 MiB` | `90.3% / 88.5%` | `6.70` | Exact 64/64 |
 
 ---
 
@@ -84,10 +130,11 @@ Vectorized `uvec4` `q8_0` KV cache (`−43.75%` VRAM vs `f16`) + `batch=64` pref
 
 | Architecture | Tested Models | Key Features |
 | :--- | :--- | :--- |
-| **`qwen2`** | `0.5B`, `1.5B`, `3B`, `7B`, `14B` | Fused QKV/FFN, dual-GPU speculative, Prompt Lookup (`--lookup`), `f32`/`f16`/`q8_0` KV, *StreamingLLM*, `64k` |
-| **`qwen3moe`** | `Qwen3-30B-A3B-Instruct-2507` | `128` experts / `8` active, dual-GPU `40/8` split + keepalive overlap (`80.7 tok/s` `DPM auto`) |
-| **`qwen35`** | `Qwen3.5-9B` | Hybrid Gated DeltaNet + `Q5_K`, `enable_thinking: false`, `64k f16` (`2,050 MiB`) |
-| **`gemma4` (dense & MoE)** | `gemma-4-12b-it`, `gemma-4-26B-A4B-it` | SWA `1024`, tied `V=K` global layers, GeGLU, `Q5_1` MoE experts, dual-GPU split (`52.65 tok/s` `DPM high`) |
+| **`qwen2`** | `0.5B`, `1.5B`, `3B`, `7B`, `14B` | Fused QKV/FFN, dual-GPU speculative, Prompt Lookup (`--lookup`), `f32`/`f16`/`q8_0`/`q4_0` KV, *StreamingLLM*, `64k` |
+| **`llama`** | `Llama-3.2-1B` *(+ Llama 3.x / Mistral / Nemo / Small 24B / Devstral)* | NORM→NEOX upload permutation, optional QKV bias, `rope_freqs.weight`, `llama3`/`mistral` chat templates, `282.8 tok/s` (`32/32` exact vs `llama.cpp b12284`) |
+| **`qwen3moe`** | `Qwen3-30B-A3B-Instruct-2507` | `128` experts / `8` active, dual-GPU `40/8` split + keepalive overlap (`82.5 tok/s`), VRAM LRU expert cache, `262k q4_0` KV (`131k` @ `68.05 tok/s`) |
+| **`qwen35`** | `Qwen3.5-9B` | Hybrid Gated DeltaNet + `Q5_K`, `enable_thinking: false`, Flash-Prefill `5.42×`, **`1M q4_0` KV on single 16 GB GPU** |
+| **`gemma4` (dense & MoE)** | `gemma-4-12b-it`, `gemma-4-26B-A4B-it` | SWA `1024`, tied `V=K` global layers, GeGLU, `Q5_1` MoE, SentencePiece BPE (`15/15` exact), native `<\|turn>`/`<\|channel>` Chat UI (`33.6 / 49.6 tok/s`), **`500k q4_0` KV** |
 
 ---
 
@@ -100,6 +147,13 @@ HELIOS_GPU_BACKEND=vulkan helios check hl/server.hl
 HELIOS_GPU_BACKEND=vulkan helios build hl/runner.hl -o target/hl-runner
 HELIOS_GPU_BACKEND=vulkan helios build hl/server.hl -o target/hl-server
 
+# Resident Chat UI + OpenAI API (Qwen3.5-9B @ 500k q4_0 KV on single 16 GB RTX 4060 Ti)
+HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 ./target/hl-server \
+  --model /path/to/Qwen3.5-9B-Q4_K_M.gguf \
+  --device 0 --kv-dtype q4_0 --ctx 500000 \
+  --max-body-bytes 16777216 --max-prompt-bytes 8388608 \
+  --max-tokens 8192 --port 18090
+
 # Resident Chat UI + OpenAI API (Qwen2.5-7B + 0.5B dual-GPU, 150-171 tok/s, real SSE streaming)
 HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 ./target/hl-server \
   --model /path/to/Qwen2.5-7B-Instruct-Q4_K_M.gguf \
@@ -107,19 +161,17 @@ HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 ./target/hl-server \
   --device 0 --draft-device 1 --draft-k 6 \
   --kv-dtype f16 --ctx 16384 --max-tokens 8192 --port 18090
 
-# Qwen3-30B-A3B MoE dual-GPU split (80.7 tok/s auto DPM, best quality + speed)
+# Qwen3-30B-A3B MoE dual-GPU split (80-82 tok/s auto DPM, or --expert-cache-slots 64 on single 16 GB GPU)
 HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 ./target/hl-server \
   --model /path/to/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf \
   --device 0 --split-device 1 \
-  --kv-dtype f16 --ctx 16384 --max-tokens 8192 --port 18090
+  --kv-dtype q4_0 --ctx 131072 --max-tokens 8192 --port 18090
 
-# Single-GPU Qwen2.5-14B with Prompt Lookup (--lookup, 0 draft model, lossless)
-HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/Qwen2.5-14B-Instruct-Q4_K_M.gguf \
-  --lookup --lookup-k 6 --kv-dtype q8_0 --ctx 65536 --prompt NEEDLE --max-tokens 32
-
-# gemma-4-26B-A4B MoE dual-GPU split (CLI runner)
-HELIOS_GPU_BACKEND=vulkan ./target/hl-runner /path/to/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
-  --device 0 --split-device 1 --prompt P1 --max-tokens 64
+# gemma-4-26B-A4B MoE dual-GPU split (native <|turn> chat template, 500k q4_0 KV ready)
+HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 ./target/hl-server \
+  --model /path/to/gemma-4-26B-A4B-it-UD-Q4_K_M.gguf \
+  --device 0 --split-device 1 \
+  --kv-dtype q4_0 --ctx 262144 --max-tokens 8192 --port 18090
 ```
 
 ---

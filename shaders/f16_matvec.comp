@@ -1,0 +1,82 @@
+// F16 dense matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
+//
+// Weight layout uploaded to the device: raw row-major f16 weights (2 bytes
+// per element, zero repack, zero padding). The byte view is read as u32
+// words; each word holds two f16 values (low half = earlier element) and is
+// decoded with `unpackHalf2x16`. `cols` must be a multiple of 4 so each lane
+// consumes one aligned `vec4` activation quad per iteration (two weight
+// words). Dense F16 tensors in `gpt-oss-120b-F16` have `cols` in
+// {2880, 4096}, both multiples of 4.
+//
+// Thread mapping: one 256-invocation workgroup computes 8 rows (one 32-lane
+// warp per row). Within a warp, lane `l` walks activation quads
+// `i = l, l + 32, ...` and accumulates `dot(vec4(w), x4[i])`. The 32 lane
+// partials are reduced with a shared-memory tree (Vulkan 1.0, no subgroup
+// ops).
+//
+// Bindings:
+//   0 weights  (raw GGUF F16 bytes viewed as u32 words)
+//   1 x        (f32[cols] viewed as vec4)
+//   2 y        (f32[rows])
+//   3 bias     (f32[rows], only read when flags & 1)
+//   4 residual (f32[rows], only read when flags & 2)
+//
+// Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
+// Host dispatch grid: ceil(rows / 8) workgroups of 256 invocations.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint flags;
+    uint pad;
+} p;
+
+shared float partial[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + warp;
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint quads = p.cols >> 2u;
+        uint row_w = row * (p.cols >> 1u);
+        for (uint i = lane; i < quads; i += 32u) {
+            uint w0 = words[row_w + i * 2u];
+            uint w1 = words[row_w + i * 2u + 1u];
+            vec2 h0 = unpackHalf2x16(w0);
+            vec2 h1 = unpackHalf2x16(w1);
+            vec4 wv = vec4(h0.x, h0.y, h1.x, h1.y);
+            acc += dot(wv, x4[i]);
+        }
+    }
+
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) partial[lid] += partial[lid + 16u];
+    barrier();
+    if (lane < 8u) partial[lid] += partial[lid + 8u];
+    barrier();
+    if (lane < 4u) partial[lid] += partial[lid + 4u];
+    barrier();
+    if (lane < 2u) partial[lid] += partial[lid + 2u];
+    barrier();
+    if (lane < 1u) partial[lid] += partial[lid + 1u];
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
+        if ((p.flags & 1u) != 0u) out_acc += bias[row];
+        if ((p.flags & 2u) != 0u) out_acc += residual[row];
+        y[row] = out_acc;
+    }
+}

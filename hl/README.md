@@ -1,3 +1,190 @@
+# Pure Helios (`.hl`) Phase 41 — `gpt-oss-120b` (`65.37 GB`, `117B` MoE) via `f16_matvec` + Zero-Repack `MXFP4` VRAM LRU
+
+`hl/runner.hl` now runs `gpt-oss-120b-F16.gguf` (`65,369,017,728 B`,
+`60.88 GiB`) on a single 16 GB `RTX 4060 Ti` with `--expert-cache-slots 16`
+or `20`, using a new pure Vulkan 1.0 `F16` dense matvec shader and a
+zero-repack per-layer VRAM LRU expert cache backed directly by the mmap'd
+GGUF. Greedy P1/P2 output is byte-identical for `slots 16` and `20` and
+matches `llama.cpp b12284` (`-ngl 99 -ncmoe 32`) character-for-character.
+
+| File | Change |
+|---|---|
+| `shaders/f16_matvec.comp` / `.spv` (6,632 B) | New dense `F16` matvec, same 5-binding / 16 B push-constant ABI as `q5_0_matvec` (`{rows, cols, flags, pad}`, flags `1` = bias, `2` = residual). Raw row-major f16 weights, two `unpackHalf2x16` words per activation quad, 8 rows/workgroup, shared tree reduction. |
+| `shaders/moe_ffn_mxfp4.comp` / `.spv` (37,048 B) | Minimal slot-index support: `MODE 0/1` now take the weight row index from `route_idx` (binding 3) and the original expert ID for the fully resident per-expert bias buffers from `AParams` (binding 14). When the cache is disabled the host binds `route_idx` to both, so `20b` `MODE=0/1/2/3` output is unchanged. |
+| `hl/runner.hl` | `go_*` path: accepts `F16` dense projections/embedding/output (`go_upload_f16_matrix`, `sh_f16`), adds host `F16` embedding lookup, `--expert-cache-slots` (fail-closed `top_k <= N <= n_experts`, `--expert-cache-host-mib` rejected), per-layer zero-repack `MXFP4` slot buffers, LRU touch/remap (`route_eid` + remapped `route_idx`), `n_layer + 1` stage command buffers (`go_record_cache_cmds`), cached execution (`go_cache_run_token`), Phase 30/31A telemetry, and teardown. |
+| `hl/README.md` | This Phase 41 section. |
+
+All other pre-existing `.comp` / `.spv` shaders are byte-unchanged;
+`hl/server.hl`, `hl/gguf.hl`, `sourcelang`, `kronos`, `light-reasoning` and
+ComfyUI were not touched.
+
+## Target model (`gpt-oss-120b-F16.gguf`)
+
+Resolved blob:
+`/home/cmarin78/AICore/models/huggingface/hub/blobs/f7/f7c8b3cdb2bacb3cef00372f4fa3070f250a2d8838cec29653b9b9db8238a583`
+(`65,369,017,728 B`). `--inspect-gguf`: `36` layers, `n_embd = 2880`,
+`n_ff = 2880`, `head_count = 64`, `head_count_kv = 8`,
+`head_dim = 64` (`q_dim = 4096`, `kv_dim = 512`), `expert_count = 128`,
+`expert_used_count = 4`, `expert_ff = 2880`, `sliding_window = 128`,
+`context_length = 131072`, `vocab = 201088`, `687` tensors:
+`F16: 146` (`4,227,563,520 B`), `F32: 433` (`214,357,248 B`),
+`MXFP4: 108` (`60,914,073,600 B`).
+
+`65.37 GB` is `60.88 GiB`, below `std::bytes::from_mmap`'s `64 GiB`
+single-mapping limit, so the single-file mmap path works directly (the
+Phase 38 windowed `std::mmap::open_ro` fallback was **not** needed).
+
+## Zero-repack cache design
+
+- `MXFP4` experts are already in the shaders' raw `17 B / 32` layout. Each
+  per-expert matrix (`2880 x 2880`) is `4,406,400 B` (`4.20 MiB`), so one
+  expert (`gate + up + down`) is `12.61 MiB`.
+- With `slots = N`, each layer allocates `N * 4,406,400 B` for each of
+  `gate`, `up`, `down` (zero-repack, zero padding); dense `F16` projections,
+  `F32` norms/biases/sinks/router and f16 KV stay fully resident
+  (`3,283,653,888 B` dense + `2.25 MiB` KV).
+- On a miss the host copies the expert's three raw GGUF ranges directly from
+  the OS page-cached mmap into the fixed slot buffers with exactly **3**
+  `std::gpu::buffer_write_bytes` calls (`gate`, `up`, `down`) — no host
+  repack and no intermediate host cache.
+- LRU is the Phase 30 design reused verbatim: per-layer `slot_to_expert`,
+  `expert_to_slot`, monotonic `tick`; misses fill the first empty slot or the
+  least-recently-used slot not in the current token's top-k (pin against
+  self-eviction). `route_idx` is rewritten with slot IDs and `route_eid`
+  carries the original expert IDs for biases.
+- VRAM math for `120b` (`36` layers): `slots 16` = `7,261.52 MiB` cache
+  (`saved 50,830.66 MiB` of `58,092.19 MiB` expert payload), `slots 20` =
+  `9,076.90 MiB` cache (`saved 49,015.28 MiB`). Dense weights are `3,131.5 MiB`.
+
+## Verification evidence
+
+- **Shaders:** `glslangValidator -V --target-env vulkan1.0` +
+  `spirv-val --target-env vulkan1.0` PASS on `f16_matvec.spv` (6,632 B) and
+  the updated `moe_ffn_mxfp4.spv` (37,048 B).
+- **Check/build:** `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`
+  -> `ok: hl/runner.hl (322 functions, 0 diagnostics)`;
+  `helios build hl/runner.hl -o target/hl-runner` -> PASS.
+- **Allowlist:** modified/added files are exactly
+  `hl/runner.hl`, `hl/README.md`,
+  `shaders/f16_matvec.{comp,spv}`, `shaders/moe_ffn_mxfp4.{comp,spv}`;
+  `hl/.helios` removed; the main worktree was not modified.
+
+### `gpt-oss-20b` LRU parity vs full resident (`--device 0`, f16 KV, 32 greedy tokens)
+
+| slots | prompt | hit rate (total / decode) | ms/miss | decode tok/s | peak GPU MiB | exact IDs |
+|---:|---|---:|---:|---:|---:|---|
+| 0 (full) | P1 | — | — | 97.84 | 10,838 | 32/32 |
+| 0 (full) | P2 | — | — | 97.98 | 10,838 | 32/32 |
+| 8 | P1 | 0.5987 / 0.6358 | 4.307 | 5.18 | 3,577 | 32/32 |
+| 8 | P2 | 0.6974 / 0.7319 | 6.254 | 5.47 | 3,577 | 32/32 |
+| 16 | P1 | 0.7813 / 0.8451 | 8.303 | 7.98 | 5,998 | 32/32 |
+| 16 | P2 | 0.8537 / 0.9163 | 7.56 | 22.01 | 5,998 | 32/32 |
+
+Every `slots 8/16` P1/P2 run is 32/32 bit-identical to the full-resident
+output (and to the Phase 40 binary). `upload_calls = 3 * misses` exactly.
+
+### `gpt-oss-120b-F16.gguf` live E2E — single RTX 4060 Ti (`--device 0`, f16 KV, 16 greedy tokens)
+
+| slots | prompt | peak GPU MiB | peak RSS MiB | cache VRAM MiB | saved MiB | hit rate (total / decode) | misses / evictions | upload calls | ms/miss | dma ms | prefill tok/s | decode tok/s | load ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 16 | P1 (first run) | 10,478 | — | 7,261.52 | 50,830.66 | 0.5382 / 0.6352 | 1330 / 754 | 3990 | 64.933 | 86360.642 | 0.12 | 0.29 | 28485.207 |
+| 16 | P1 (warm rerun) | 10,478 | 19,040 | 7,261.52 | 50,830.66 | 0.5382 / 0.6352 | 1330 / 754 | 3990 | 13.085 | 17403.602 | 0.42 | 1.33 | 21636.895 |
+| 16 | P2 | 10,478 | — | 7,261.52 | 50,830.66 | 0.5836 / 0.6250 | 1559 / 983 | 4677 | 57.198 | 89171.087 | 0.21 | 0.31 | 28865.718 |
+| 20 | P1 | 12,294* | 16,077 | 9,076.90 | 49,015.28 | 0.5542 / 0.6565 | 1284 / 564 | 3852 | 66.705 | 85648.899 | 0.12 | 0.28 | 32814.072 |
+| 20 | P2 | 12,294 | 18,034 | 9,076.90 | 49,015.28 | 0.6151 / 0.6731 | 1441 / 721 | 4323 | 55.492 | 79964.508 | 0.23 | 0.36 | 33501.291 |
+
+`*` `slots 20` peak GPU was sampled on P2 (12,294 MiB); P1 uses the same
+fixed allocation (`dense 3,131.5 MiB + cache 9,076.90 MiB + KV`).
+
+- **Literal output (identical for slots 16 and 20, P1/P2; cold/warm runs):**
+  - P1: ` Paris.\n\nGreat! If you have any more questions or need further assistance,`
+    IDs `12650, 13, 279, 19936, 0, 1843, 481, 679, 1062, 945, 5359, 503, 1309, 6544, 14647, 11`
+  - P2: ` ... }\n\nfn main() {\n    // Read input\n    let mut input =`
+    IDs `2550, 758, 13682, 2758, 416, 405, 271, 602, 5405, 3422, 198, 271, 1632, 6505, 3422, 314`
+- **No OOM:** sampled `nvidia-smi memory.used` stays `10,478 MiB` (slots 16)
+  and `12,294 MiB` (slots 20), well under the 16,380 MiB card.
+- **Peak RSS:** `16,077–19,040 MiB` on 16-token runs; the high figure is
+  file-backed mmap pages touched while uploading misses (OS page cache counts
+  in RSS for the mapping), not private heap.
+- **Cold vs warm:** the first 120b pass reads uncached MXFP4 pages from disk
+  (`~55–65 ms/miss`, `~0.3 tok/s`); a rerun with the GGUF warm in page cache
+  drops to `13.1 ms/miss` and `1.33 tok/s` on `slots 16 P1`. Generated IDs and
+  hit rates are unchanged.
+- **vs `llama.cpp b12284`** (`-ngl 99 -ncmoe 32 --perf`, same model/prompts,
+  greedy `-n 16`):
+
+| prompt | `llama.cpp` prompt tok/s | `llama.cpp` decode tok/s | `helios` warm decode tok/s | literal text | `llama.cpp` peak GPU MiB | `llama.cpp` peak RSS MiB |
+|---|---:|---:|---:|---|---:|---:|
+| P1 | 24.57 | 17.85 | 1.33 | byte-identical | 10,197 | 60,880 |
+| P2 | 35.28 | 17.60 | 0.31 (cold) | byte-identical | — | 62,803 |
+
+`llama.cpp` runs 32 MoE layers on CPU with 4 on GPU; its decode is
+`13.4×–56.8×` faster than this host-roundtrip cache path. Parity of literal
+text/IDs is exact.
+
+### Fail-closed and zero regression
+
+- `gpt-oss-20b --expert-cache-slots 3` -> exit 1
+  `--expert-cache-slots must be >= model top_k (4)`;
+  `--expert-cache-slots 129` -> exit 1
+  `--expert-cache-slots must be <= model n_experts (32)`;
+  `--expert-cache-slots 16 --expert-cache-host-mib 64` -> exit 1
+  `--expert-cache-host-mib is not supported with gpt-oss models (zero-repack mmap cache)`
+  (a bare `--expert-cache-host-mib` with no slots is already rejected by
+  `parse_args` with `--expert-cache-host-mib requires --expert-cache-slots > 0`).
+- `gpt-oss-20b` full resident (`--expert-cache-slots 0`): 32/32 exact IDs on
+  both P1 and P2, `97.84 / 97.98 tok/s` (no regression vs Phase 40).
+- `Llama-3.2-1B-Instruct-Q4_K_M` P1 16 tok f16: exact 16/16 IDs
+  (`12366, 13, 578, 6864, 315, 9822, 374, ...`), `303.59 tok/s`.
+- Teardown: zero orphan `hl-runner` processes; temporary logs/binaries removed
+  from the final allowlist (everything under `target/` is gitignored).
+
+## Commands
+
+```sh
+for s in f16_matvec moe_ffn_mxfp4; do
+  glslangValidator -V --target-env vulkan1.0 shaders/$s.comp -o shaders/$s.spv
+  spirv-val --target-env vulkan1.0 shaders/$s.spv
+done
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-20b-GGUF/snapshots/*/gpt-oss-20b-UD-Q4_K_XL.gguf)
+M120=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)
+
+# 20b parity (full resident vs LRU slots)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 32 --expert-cache-slots 0
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 32 --expert-cache-slots 8
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 32 --expert-cache-slots 16
+
+# 120b single RTX 4060 Ti (16 GB), zero-repack MXFP4 VRAM LRU
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" \
+  --device 0 --kv-dtype f16 --expert-cache-slots 16 --prompt P1 --max-tokens 16
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" \
+  --device 0 --kv-dtype f16 --expert-cache-slots 20 --prompt P2 --max-tokens 16
+
+# llama.cpp b12284 reference (CPU MoE offload)
+BIN=/home/cmarin78/Documents/Projects/Antigravity/synap/bin/llama-b12284
+CRT=/home/cmarin78/Documents/Projects/Antigravity/synap/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64
+LD_LIBRARY_PATH="$CRT:$BIN" "$BIN/llama-completion" -m "$M120" \
+  -ngl 99 -ncmoe 32 -c 64 -n 16 -p "The capital of France is" \
+  --temp 0 --top-k 1 --seed 0 -no-cnv --no-warmup --perf
+```
+
+## Honest limits
+
+- `120b` with `--expert-cache-slots 0` still tries to upload all `58,092 MiB`
+  of experts and OOMs on 16 GB (use `slots 16/20`).
+- Per-miss `std::gpu::buffer_write_bytes` is the hot spot (~13 ms warm for
+  three 4.4 MB uploads; ~55–65 ms cold when the mapping is not cached); the
+  host-sync-per-layer design keeps ~0.3–1.3 tok/s versus `llama.cpp` CPU-MoE
+  at ~17–18 tok/s. No shader was changed to chase throughput in this phase.
+- Prefill remains token-by-token on the gpt-oss path; `--serve-unix`,
+  `--split-device/-layer`, `--lookup`, `--draft`, `--kv-sinks/--kv-window`
+  remain fail-closed for gpt-oss.
+- `f16_matvec` requires `cols % 4 == 0` (all `gpt-oss` dense projections:
+  `2880` or `4096`).
+
 # Pure Helios (`.hl`) Phase 40 — `gpt-oss` Architecture Support (`MXFP4` MoE + `gpt-oss-20b` Live E2E)
 
 `gpt-oss` (`general.architecture = "gpt-oss"`) is now accepted by

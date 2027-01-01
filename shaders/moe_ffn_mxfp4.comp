@@ -10,6 +10,13 @@
 //            sum_slot w[slot] * (dot(W_down[e, r], hidden[slot]) + bias[e, r])
 //   MODE 2 : router logits (F32 row-major weights + bias), deterministic
 //            top-k (ties keep lower index), softmax over the selected top-k
+//
+// MODE 0/1 expert slot support: route_idx (binding 3) holds the weight slot
+// index (original expert IDs when the cache is disabled, remapped cache slot
+// IDs when `--expert-cache-slots` is active) and AParams (binding 14) holds
+// the original expert IDs used to index the fully resident per-expert bias
+// buffers. With the cache disabled the host binds the same route_idx buffer
+// to both slots, so MODE 0/1 math is unchanged.
 //   MODE 3 : causal GQA attention with per-head attention-sink logits and
 //            optional sliding window; f16 pair-major KV layout shared with
 //            batch_rope_kv.spv (KV_F16=1)
@@ -21,7 +28,8 @@
 //   0  W_a      u32   MODE0/1 MXFP4 gate/down words, MODE2 router F32 words
 //   1  W_b      u32   MODE0 MXFP4 up words
 //   2  X        vec4  MODE0/2 normalized activation, MODE1 hidden
-//   3  RouteIdx u32   MODE0/1 expert ids, MODE2 output
+//   3  RouteIdx u32   MODE0/1 weight slot index (original expert IDs when the
+//                     cache is disabled), MODE2 top-k output
 //   4  Out      f32   MODE0 hidden, MODE1 output y
 //   5  BiasA    f32   MODE0 gate bias / MODE1 down bias / MODE2 router bias
 //   6  BiasB    f32   MODE0 up bias
@@ -32,7 +40,8 @@
 //   11 AValues  u32   MODE3 f16 pair-major values
 //   12 ASinks   f32   MODE3 per-head attention sink logits
 //   13 AOut     f32   MODE3 attention output
-//   14 AParams  u32   MODE3 [pos, pad, pad, pad]
+//   14 AParams  u32   MODE0/1 original expert IDs (bias index),
+//                     MODE3 [pos, pad, pad, pad]
 //
 // Push constants (32 B):
 //   MODE0/1: a = rows_per_expert, b = cols, c = top_k, d = expert_ff, e..h = 0
@@ -185,9 +194,9 @@ void main() {
         if (row < rows_total) {
             uint kslot = row / rows_per_expert;
             uint r = row - kslot * rows_per_expert;
-            uint e = route_idx[kslot];
+            uint e_slot = route_idx[kslot];
             uint blocks = cols >> 5u;
-            uint row_base = (e * rows_per_expert + r) * blocks * 17u;
+            uint row_base = (e_slot * rows_per_expert + r) * blocks * 17u;
             uint blk_sub = lane >> 2u;
             uint k4 = lane & 3u;
             for (uint b = blk_sub; b < blocks; b += 8u) {
@@ -234,9 +243,9 @@ void main() {
         if (lane == 0u && row < rows_total) {
             uint kslot = row / rows_per_expert;
             uint r = row - kslot * rows_per_expert;
-            uint e = route_idx[kslot];
-            float gate = partial[lid] + bias_a[e * rows_per_expert + r];
-            float up = partial2[lid] + bias_b[e * rows_per_expert + r];
+            uint e_id = aparams[kslot];
+            float gate = partial[lid] + bias_a[e_id * rows_per_expert + r];
+            float up = partial2[lid] + bias_b[e_id * rows_per_expert + r];
             float gx = min(gate, 7.0);
             float uy = clamp(up, -7.0, 7.0);
             float act = (gx / (1.0 + exp(-1.702 * gx))) * (uy + 1.0);
@@ -258,9 +267,9 @@ void main() {
             uint k4 = lane & 3u;
             uint hstride4 = exp_ff >> 2u;
             for (uint s = 0u; s < top_k; ++s) {
-                uint e = route_idx[s];
+                uint e_slot = route_idx[s];
                 float w = route_w[s];
-                uint row_base = (e * rows_per_expert + row) * blocks * 17u;
+                uint row_base = (e_slot * rows_per_expert + row) * blocks * 17u;
                 float ag = 0.0;
                 for (uint b = blk_sub; b < blocks; b += 8u) {
                     uint base = row_base + b * 17u;
@@ -287,8 +296,8 @@ void main() {
         if (lane == 0u && row < rows_per_expert) {
             float bias_sum = 0.0;
             for (uint s = 0u; s < top_k; ++s) {
-                uint e = route_idx[s];
-                bias_sum += route_w[s] * bias_a[e * rows_per_expert + row];
+                uint e_id = aparams[s];
+                bias_sum += route_w[s] * bias_a[e_id * rows_per_expert + row];
             }
             outv[row] = residual[row] + partial[lid] + bias_sum;
         }

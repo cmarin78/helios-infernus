@@ -1,0 +1,137 @@
+// IQ4_NL quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
+//
+// Weight layout uploaded to the device: raw GGUF IQ4_NL blocks (18 bytes per
+// 32-element block, zero repack, zero per-block padding):
+//   bytes 0..1  : f16 block scale d (little-endian IEEE binary16)
+//   bytes 2..17 : 16 bytes qs, each byte holding two 4-bit indices into the
+//                 non-linear kvalues_iq4nl table; low nibble of byte j is
+//                 element j (0..15), high nibble is element j + 16 (16..31).
+// Because the raw stride is not 4-byte aligned, every multi-byte read goes
+// through a byte-safe word extractor (`load_u32`) over the `uint` view of the
+// buffer; the host upload pads the tail to the next 4-byte boundary with
+// zeroes so the window never crosses the allocation. `kvalues_iq4nl` lives in
+// shared memory, initialized once per workgroup from the const table below
+// (zero descriptor bindings, zero host uploads).
+//
+// Thread mapping: one 256-invocation workgroup computes 8 rows, one 32-lane
+// warp per row. Within a warp, `blk_sub = lane >> 2` picks one of 8
+// consecutive blocks and `k = lane & 3` picks one 4-byte qs word of that
+// block (elements 4k..4k+3 low nibbles and 16+4k..19+4k high nibbles). Each
+// lane accumulates two vec4 activation dots per block; the 32 lane partials
+// are reduced with a shared-memory tree (Vulkan 1.0 compatible, no subgroup
+// ops).
+//
+// Bindings:
+//   0 weights  (raw GGUF IQ4_NL bytes viewed as u32 words, tail padded to 4 B)
+//   1 x        (f32[cols] viewed as vec4)
+//   2 y        (f32[rows])
+//   3 bias     (f32[rows], only read when flags & 1)
+//   4 residual (f32[rows], only read when flags & 2)
+//
+// Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
+// Host dispatch grid: ceil(rows / 8) workgroups of 256 invocations.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint flags;
+    uint pad;
+} p;
+
+const float KVALUES_IQ4NL[16] = float[16](
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+);
+
+shared float s_lut[16];
+shared float partial[256];
+
+uint load_u32(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) {
+        return words[wi];
+    }
+    return (words[wi] >> sh) | (words[wi + 1u] << (32u - sh));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) {
+        s_lut[0] = KVALUES_IQ4NL[0];
+        s_lut[1] = KVALUES_IQ4NL[1];
+        s_lut[2] = KVALUES_IQ4NL[2];
+        s_lut[3] = KVALUES_IQ4NL[3];
+        s_lut[4] = KVALUES_IQ4NL[4];
+        s_lut[5] = KVALUES_IQ4NL[5];
+        s_lut[6] = KVALUES_IQ4NL[6];
+        s_lut[7] = KVALUES_IQ4NL[7];
+        s_lut[8] = KVALUES_IQ4NL[8];
+        s_lut[9] = KVALUES_IQ4NL[9];
+        s_lut[10] = KVALUES_IQ4NL[10];
+        s_lut[11] = KVALUES_IQ4NL[11];
+        s_lut[12] = KVALUES_IQ4NL[12];
+        s_lut[13] = KVALUES_IQ4NL[13];
+        s_lut[14] = KVALUES_IQ4NL[14];
+        s_lut[15] = KVALUES_IQ4NL[15];
+    }
+    barrier();
+
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + warp;
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint blocks = p.cols >> 5u;
+        uint row_base = row * blocks * 18u;
+        uint blk_sub = lane >> 2u;
+        uint k = lane & 3u;
+        for (uint b = blk_sub; b < blocks; b += 8u) {
+            uint base = row_base + b * 18u;
+            float d = unpackHalf2x16(load_u32(base)).x;
+            uint qw = load_u32(base + 2u + k * 4u);
+            vec4 wlo = vec4(
+                s_lut[qw & 0xfu],
+                s_lut[(qw >> 8u) & 0xfu],
+                s_lut[(qw >> 16u) & 0xfu],
+                s_lut[(qw >> 24u) & 0xfu]
+            );
+            vec4 whi = vec4(
+                s_lut[(qw >> 4u) & 0xfu],
+                s_lut[(qw >> 12u) & 0xfu],
+                s_lut[(qw >> 20u) & 0xfu],
+                s_lut[(qw >> 28u) & 0xfu]
+            );
+            uint xb = b * 8u + k;
+            acc += d * (dot(wlo, x4[xb]) + dot(whi, x4[xb + 4u]));
+        }
+    }
+
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) partial[lid] += partial[lid + 16u];
+    barrier();
+    if (lane < 8u) partial[lid] += partial[lid + 8u];
+    barrier();
+    if (lane < 4u) partial[lid] += partial[lid + 4u];
+    barrier();
+    if (lane < 2u) partial[lid] += partial[lid + 2u];
+    barrier();
+    if (lane < 1u) partial[lid] += partial[lid + 1u];
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
+        if ((p.flags & 1u) != 0u) out_acc += bias[row];
+        if ((p.flags & 2u) != 0u) out_acc += residual[row];
+        y[row] = out_acc;
+    }
+}

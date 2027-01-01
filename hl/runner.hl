@@ -372,7 +372,10 @@ struct ModelArgs {
     no_prefix_cache: Boolean,
     expert_cache_slots: Integer,
     expert_cache_host_mib: Integer,
-    inspect_gguf: Boolean
+    inspect_gguf: Boolean,
+    test_new_quants: Boolean,
+    test_qwen_path: Text,
+    test_mxfp4_path: Text
 }
 
 struct SplitStats {
@@ -10841,6 +10844,9 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let expert_cache_slots = 0;
     let expert_cache_host_mib = 0;
     let inspect_gguf = false;
+    let test_new_quants = false;
+    let test_qwen_path = "";
+    let test_mxfp4_path = "";
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -10995,6 +11001,20 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
             }
         } else if a == "--inspect-gguf" {
             inspect_gguf = true;
+        } else if a == "--test-new-quants" {
+            test_new_quants = true;
+        } else if a == "--test-qwen" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --test-qwen");
+            }
+            test_qwen_path = argv[i];
+        } else if a == "--test-mxfp4" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --test-mxfp4");
+            }
+            test_mxfp4_path = argv[i];
         } else if a == "--device" {
             i = i + 1;
             if i >= n {
@@ -11128,7 +11148,10 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         no_prefix_cache: no_prefix_cache,
         expert_cache_slots: expert_cache_slots,
         expert_cache_host_mib: expert_cache_host_mib,
-        inspect_gguf: inspect_gguf
+        inspect_gguf: inspect_gguf,
+        test_new_quants: test_new_quants,
+        test_qwen_path: test_qwen_path,
+        test_mxfp4_path: test_mxfp4_path
     });
 }
 
@@ -13611,6 +13634,963 @@ fn first_unsupported_quant(g: gguf::GgufInfo) -> Integer {
     return -1;
 }
 
+// --test-new-quants helpers (Phase 39: IQ4_NL / MXFP4 / IQ3_S).
+
+struct NqRawGguf {
+    data_offset: Integer,
+    names: List<Text>,
+    rel_offsets: List<Integer>,
+    cols: List<Integer>,
+    rows: List<Integer>,
+    types: List<Integer>
+}
+
+struct NqShaders {
+    iq4: Integer,
+    mx: Integer,
+    iq3: Integer
+}
+
+fn nq_iq4_lut() -> List<Integer> {
+    let t: List<Integer> = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
+    return t;
+}
+
+fn nq_mx_lut() -> List<Integer> {
+    let t: List<Integer> = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+    return t;
+}
+
+// 512-entry GGUF IQ3_S grid (ggml-common.h iq3s_grid) for the CPU reference.
+fn nq_iq3_grid() -> List<Integer> {
+    let t: List<Integer> = [
+        16843009, 16843011, 16843013, 16843019, 16843023, 16843521, 16843523, 16843525,
+        16843529, 16843533, 16844033, 16844035, 16844043, 16844551, 16845057, 16845061,
+        16845067, 16845071, 16845571, 16845575, 16846081, 16846085, 16846595, 16846601,
+        16846607, 16974081, 16974083, 16974085, 16974089, 16974593, 16974595, 16974603,
+        16975105, 16975111, 16975119, 16975619, 16975627, 16976137, 16977155, 16977163,
+        16977669, 17105153, 17105155, 17105163, 17105167, 17105665, 17105671, 17105677,
+        17106179, 17106187, 17106689, 17106697, 17107205, 17107211, 17107215, 17107715,
+        17107719, 17108737, 17108743, 17236231, 17236739, 17236747, 17237249, 17237253,
+        17237763, 17237767, 17237773, 17238281, 17238785, 17238789, 17239311, 17239811,
+        17239819, 17367297, 17367815, 17367823, 17368323, 17368329, 17368837, 17369345,
+        17369351, 17369859, 17370881, 17498373, 17498377, 17499393, 17499397, 17499405,
+        17499911, 17500419, 17500427, 17500431, 17501453, 17501959, 17629453, 17629955,
+        17629959, 17630979, 17632005, 17633027, 17760513, 17760517, 17760521, 17761537,
+        17761541, 17761549, 17762055, 17763073, 17763081, 50397441, 50397443, 50397445,
+        50397449, 50397953, 50397955, 50397959, 50397963, 50397967, 50398465, 50398469,
+        50398979, 50398985, 50398989, 50400009, 50400013, 50400515, 50401029, 50528513,
+        50528515, 50528519, 50528525, 50529025, 50529033, 50529539, 50530049, 50530055,
+        50530563, 50531073, 50531077, 50532097, 50532109, 50659585, 50660101, 50660107,
+        50660111, 50660609, 50660617, 50661125, 50661633, 50661639, 50662155, 50662657,
+        50663173, 50790659, 50790665, 50790671, 50791169, 50791175, 50791683, 50791695,
+        50792193, 50792201, 50792707, 50793733, 50794241, 50921735, 50921739, 50922245,
+        50922249, 50923267, 50923271, 50923781, 50923789, 50924289, 50924297, 51052803,
+        51053313, 51053319, 51053827, 51054337, 51054341, 51055363, 51184897, 51184905,
+        51184911, 51185929, 51185933, 51314947, 51314951, 51315457, 51315461, 51315971,
+        51316491, 51316995, 51318021, 51318529, 83951873, 83951875, 83951879, 83951883,
+        83951887, 83952385, 83952389, 83952393, 83952397, 83952899, 83952903, 83952911,
+        83953409, 83953413, 83953923, 83953927, 83953931, 83954433, 83954437, 83954959,
+        83955457, 83955463, 83955467, 84082945, 84082949, 84083457, 84083463, 84083471,
+        84083973, 84083979, 84084483, 84084489, 84084997, 84085507, 84214019, 84214025,
+        84214031, 84215043, 84215047, 84215553, 84215567, 84216067, 84216583, 84216591,
+        84217603, 84217609, 84345089, 84345093, 84345099, 84345603, 84346117, 84346121,
+        84346627, 84346631, 84347141, 84347649, 84348173, 84476163, 84476175, 84477185,
+        84477191, 84477701, 84477707, 84478211, 84479749, 84479755, 84607241, 84607747,
+        84608261, 84608783, 84609281, 84609799, 84610817, 84738305, 84738309, 84738319,
+        84739331, 84740875, 84741379, 84869387, 84869891, 84870413, 84870913, 84871431,
+        84871937, 117506309, 117506819, 117506823, 117506827, 117506831, 117507333, 117507843,
+        117507847, 117507851, 117508357, 117508361, 117508367, 117508867, 117509383, 117509891,
+        117637379, 117637383, 117637387, 117637897, 117638403, 117638407, 117639425, 117640449,
+        117640965, 117640973, 117768449, 117768965, 117769473, 117769989, 117769993, 117771009,
+        117899523, 117900033, 117900041, 117900547, 117900551, 117900559, 117901057, 117901571,
+        117901575, 117901583, 117902091, 117903111, 118030599, 118031107, 118031117, 118031621,
+        118032131, 118033157, 118033665, 118033673, 118161667, 118162177, 118162181, 118162699,
+        118163205, 118163721, 118164237, 118165255, 118293261, 118294787, 118423811, 118423815,
+        118424833, 118424837, 118425355, 151060737, 151060745, 151061253, 151061761, 151061769,
+        151061775, 151062277, 151062787, 151063297, 151064321, 151191813, 151191823, 151192323,
+        151192327, 151192837, 151193345, 151193355, 151193863, 151194371, 151194379, 151322883,
+        151322887, 151323393, 151323403, 151323907, 151324423, 151324929, 151325455, 151325957,
+        151326465, 151453961, 151454467, 151454471, 151454977, 151454981, 151455491, 151455499,
+        151585025, 151585029, 151586057, 151586575, 151587073, 151588611, 151716107, 151716111,
+        151717123, 151719173, 151847687, 151848713, 151850241, 151978753, 151978763, 151979777,
+        151980295, 151980803, 184615173, 184615681, 184615689, 184616197, 184617217, 184617225,
+        184617231, 184617733, 184618253, 184618761, 184746243, 184746247, 184746251, 184746757,
+        184747267, 184747781, 184749829, 184877313, 184877827, 184878343, 184878849, 184878861,
+        184879879, 185008389, 185008399, 185008897, 185009423, 185010441, 185010947, 185011467,
+        185011975, 185139459, 185139465, 185140481, 185140997, 185141517, 185271045, 185271565,
+        185273091, 185273095, 185403653, 185532677, 185532681, 185533701, 218170115, 218170119,
+        218170123, 218171139, 218171143, 218172673, 218300673, 218301697, 218301711, 218303753,
+        218432261, 218433289, 218433797, 218434315, 218434821, 218435329, 218562817, 218563337,
+        218563843, 218564865, 218694923, 218695943, 218696965, 218824961, 218824967, 218826505,
+        218828033, 218956043, 218958081, 219087619, 219087623, 251724033, 251724041, 251724047,
+        251725057, 251725061, 251725581, 251726081, 251726601, 251727109, 251855109, 251855619,
+        251856137, 251857159, 251857163, 251986179, 251986185, 251986689, 251986701, 251987203,
+        251987713, 251988739, 252117253, 252118789, 252118795, 252119815, 252248323, 252248331,
+        252248839, 252249345, 252250881, 252380421, 252381445, 252510469, 252512003, 252641537
+    ];
+    return t;
+}
+
+fn nq_put_u16(buf: Integer, off: Integer, bits: Integer) -> Result<Boolean, Text> {
+    std::bytes::set(buf, off, bits % 256)?;
+    std::bytes::set(buf, off + 1, (bits / 256) % 256)?;
+    return Ok(true);
+}
+
+fn nq_make_x(cols: Integer, scale: Real) -> Result<Integer, Text> {
+    let buf = std::bytes::new(cols * 4, 0)?;
+    let j = 0;
+    while j < cols {
+        let mag = 0.5 + std::math::to_real((j * 37 + 13) % 51) / 100.0;
+        let v = mag * scale;
+        if j % 2 == 0 {
+            v = -v;
+        }
+        std::bytes::write_f32(buf, j * 4, v)?;
+        j = j + 1;
+    }
+    return Ok(buf);
+}
+
+fn nq_read_x(buf: Integer, cols: Integer) -> Result<List<Real>, Text> {
+    let xs: List<Real> = [];
+    let j = 0;
+    while j < cols {
+        let v = std::bytes::read_f32(buf, j * 4)?;
+        std::list::push(xs, v);
+        j = j + 1;
+    }
+    return Ok(xs);
+}
+
+fn nq_make_bias(rows: Integer, seed: Integer) -> Result<Integer, Text> {
+    let buf = std::bytes::new(rows * 4, 0)?;
+    let r = 0;
+    while r < rows {
+        let v = (std::math::to_real((r * 7 + seed) % 19) - 9.0) * 0.01;
+        std::bytes::write_f32(buf, r * 4, v)?;
+        r = r + 1;
+    }
+    return Ok(buf);
+}
+
+fn nq_e8m0_half(e: Integer) -> Real {
+    let bits = 0;
+    if e < 2 {
+        bits = 2097152 << e;
+    } else {
+        bits = (e - 1) << 23;
+    }
+    return std::bits::f32_from_bits(bits);
+}
+
+fn nq_ref_iq4(raw: Integer, rows: Integer, cols: Integer, xvals: List<Real>, bias: Integer, res: Integer, lut: List<Integer>) -> Result<List<Real>, Text> {
+    let out: List<Real> = [];
+    let blocks = cols / 32;
+    let r = 0;
+    while r < rows {
+        let acc = 0.0;
+        let b = 0;
+        while b < blocks {
+            let off = (r * blocks + b) * 18;
+            let d = std::bytes::read_f16(raw, off)?;
+            let j = 0;
+            while j < 16 {
+                let qb = std::bytes::get(raw, off + 2 + j)?;
+                let vlo = lut[qb & 15];
+                let vhi = lut[qb >> 4];
+                let base = b * 32;
+                acc = acc + d * std::math::to_real(vlo) * xvals[base + j];
+                acc = acc + d * std::math::to_real(vhi) * xvals[base + 16 + j];
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        acc = acc + std::bytes::read_f32(bias, r * 4)?;
+        acc = acc + std::bytes::read_f32(res, r * 4)?;
+        std::list::push(out, acc);
+        r = r + 1;
+    }
+    return Ok(out);
+}
+
+fn nq_ref_mx(raw: Integer, rows: Integer, cols: Integer, xvals: List<Real>, bias: Integer, res: Integer, lut: List<Integer>) -> Result<List<Real>, Text> {
+    let out: List<Real> = [];
+    let blocks = cols / 32;
+    let r = 0;
+    while r < rows {
+        let acc = 0.0;
+        let b = 0;
+        while b < blocks {
+            let off = (r * blocks + b) * 17;
+            let e = std::bytes::get(raw, off)?;
+            let d = nq_e8m0_half(e);
+            let j = 0;
+            while j < 16 {
+                let qb = std::bytes::get(raw, off + 1 + j)?;
+                let vlo = lut[qb & 15];
+                let vhi = lut[qb >> 4];
+                let base = b * 32;
+                acc = acc + d * std::math::to_real(vlo) * xvals[base + j];
+                acc = acc + d * std::math::to_real(vhi) * xvals[base + 16 + j];
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        acc = acc + std::bytes::read_f32(bias, r * 4)?;
+        acc = acc + std::bytes::read_f32(res, r * 4)?;
+        std::list::push(out, acc);
+        r = r + 1;
+    }
+    return Ok(out);
+}
+
+fn nq_ref_iq3(raw: Integer, rows: Integer, cols: Integer, xvals: List<Real>, bias: Integer, res: Integer, grid: List<Integer>) -> Result<List<Real>, Text> {
+    let out: List<Real> = [];
+    let blocks = cols / 256;
+    let r = 0;
+    while r < rows {
+        let acc = 0.0;
+        let b = 0;
+        while b < blocks {
+            let off = (r * blocks + b) * 110;
+            let d = std::bytes::read_f16(raw, off)?;
+            let p = 0;
+            while p < 4 {
+                let sc_byte = std::bytes::get(raw, off + 106 + p)?;
+                let h = 0;
+                while h < 2 {
+                    let sc = 0;
+                    if h == 0 {
+                        sc = sc_byte & 15;
+                    } else {
+                        sc = (sc_byte >> 4) & 15;
+                    }
+                    let db = d * std::math::to_real(1 + 2 * sc);
+                    let l = 0;
+                    while l < 4 {
+                        let qs1 = std::bytes::get(raw, off + 2 + p * 16 + h * 8 + 2 * l)?;
+                        let qs2 = std::bytes::get(raw, off + 2 + p * 16 + h * 8 + 2 * l + 1)?;
+                        let qh = std::bytes::get(raw, off + 66 + 2 * p + h)?;
+                        let signs = std::bytes::get(raw, off + 74 + p * 8 + h * 4 + l)?;
+                        let idx1 = qs1 + ((qh << (8 - 2 * l)) & 256);
+                        let idx2 = qs2 + ((qh << (7 - 2 * l)) & 256);
+                        let e1 = grid[idx1];
+                        let e2 = grid[idx2];
+                        let base = b * 256 + (p * 2 + h) * 32 + l * 8;
+                        let g = 0;
+                        while g < 4 {
+                            let v1 = (e1 >> (8 * g)) & 255;
+                            let v2 = (e2 >> (8 * g)) & 255;
+                            let s1 = 1.0;
+                            if ((signs >> g) & 1) != 0 {
+                                s1 = -1.0;
+                            }
+                            let s2 = 1.0;
+                            if ((signs >> (g + 4)) & 1) != 0 {
+                                s2 = -1.0;
+                            }
+                            acc = acc + db * std::math::to_real(v1) * s1 * xvals[base + g];
+                            acc = acc + db * std::math::to_real(v2) * s2 * xvals[base + 4 + g];
+                            g = g + 1;
+                        }
+                        l = l + 1;
+                    }
+                    h = h + 1;
+                }
+                p = p + 1;
+            }
+            b = b + 1;
+        }
+        acc = acc + std::bytes::read_f32(bias, r * 4)?;
+        acc = acc + std::bytes::read_f32(res, r * 4)?;
+        std::list::push(out, acc);
+        r = r + 1;
+    }
+    return Ok(out);
+}
+
+fn nq_build_iq4(mode: Integer, rows: Integer, cols: Integer) -> Result<Integer, Text> {
+    let blocks = cols / 32;
+    let row_bytes = blocks * 18;
+    let buf = std::bytes::new(rows * row_bytes, 0)?;
+    let r = 0;
+    while r < rows {
+        let b = 0;
+        while b < blocks {
+            let off = r * row_bytes + b * 18;
+            let bits = 0;
+            if mode == 0 {
+                if r == 0 {
+                    bits = 48640;
+                } else if r == 1 {
+                    bits = 1;
+                    if b % 2 == 1 {
+                        bits = 1023;
+                    }
+                } else if r == 2 {
+                    bits = 0;
+                } else if r == 3 {
+                    bits = 15360;
+                } else if r == 4 {
+                    bits = 48128;
+                } else {
+                    bits = 13653;
+                    if b == 0 {
+                        bits = 32768;
+                    }
+                }
+            } else {
+                if r == 0 {
+                    bits = 31743;
+                } else if r == 1 {
+                    bits = 64511;
+                } else {
+                    bits = 32768;
+                }
+            }
+            nq_put_u16(buf, off, bits)?;
+            let j = 0;
+            while j < 16 {
+                let v = (r * 53 + b * 29 + j * 17 + 11) % 256;
+                if mode == 1 || r == 3 || r == 4 {
+                    if j % 2 == 0 {
+                        v = 0;
+                    } else {
+                        v = 255;
+                    }
+                }
+                std::bytes::set(buf, off + 2 + j, v)?;
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        r = r + 1;
+    }
+    return Ok(buf);
+}
+
+fn nq_build_mx(mode: Integer, rows: Integer, cols: Integer) -> Result<Integer, Text> {
+    let blocks = cols / 32;
+    let row_bytes = blocks * 17;
+    let buf = std::bytes::new(rows * row_bytes, 0)?;
+    let r = 0;
+    while r < rows {
+        let b = 0;
+        while b < blocks {
+            let off = r * row_bytes + b * 17;
+            let e = 127;
+            if mode == 0 {
+                if r == 0 {
+                    e = 127;
+                } else if r == 1 {
+                    e = b % 4;
+                } else if r == 2 {
+                    e = 0;
+                } else if r == 3 {
+                    e = 130;
+                } else if r == 4 {
+                    e = 255;
+                } else {
+                    e = 127;
+                }
+            } else {
+                if r == 0 {
+                    e = 250;
+                } else if r == 1 {
+                    e = 254;
+                } else {
+                    e = 255;
+                }
+            }
+            std::bytes::set(buf, off, e)?;
+            let j = 0;
+            while j < 16 {
+                let v = (r * 53 + b * 29 + j * 17 + 23) % 256;
+                if mode == 1 {
+                    v = 0;
+                    if r == 0 {
+                        if j % 2 == 0 {
+                            v = 127;
+                        } else {
+                            v = 247;
+                        }
+                    }
+                } else {
+                    if r == 2 || r == 4 {
+                        v = 0;
+                    } else if r == 3 {
+                        if j % 2 == 0 {
+                            v = 127;
+                        } else {
+                            v = 247;
+                        }
+                    }
+                }
+                std::bytes::set(buf, off + 1 + j, v)?;
+                j = j + 1;
+            }
+            b = b + 1;
+        }
+        r = r + 1;
+    }
+    return Ok(buf);
+}
+
+fn nq_build_iq3(mode: Integer, rows: Integer, cols: Integer) -> Result<Integer, Text> {
+    let blocks = cols / 256;
+    let row_bytes = blocks * 110;
+    let buf = std::bytes::new(rows * row_bytes, 0)?;
+    let r = 0;
+    while r < rows {
+        let b = 0;
+        while b < blocks {
+            let off = r * row_bytes + b * 110;
+            let d_bits = 13653;
+            if mode == 0 {
+                if r == 0 {
+                    d_bits = 48640;
+                } else if r == 1 {
+                    d_bits = 1;
+                    if b % 2 == 1 {
+                        d_bits = 1023;
+                    }
+                } else if r == 2 {
+                    d_bits = 0;
+                } else if r == 3 {
+                    d_bits = 15360;
+                } else if r == 4 {
+                    d_bits = 48128;
+                } else {
+                    d_bits = 13653;
+                }
+            } else {
+                if r == 0 {
+                    d_bits = 31743;
+                } else {
+                    d_bits = 64511;
+                }
+            }
+            nq_put_u16(buf, off, d_bits)?;
+            let k = 0;
+            while k < 64 {
+                let v = (r * 53 + b * 29 + k * 17 + 7) % 256;
+                if mode == 0 {
+                    if r == 3 {
+                        v = 255;
+                    } else if r == 4 {
+                        v = 0;
+                    }
+                }
+                std::bytes::set(buf, off + 2 + k, v)?;
+                k = k + 1;
+            }
+            k = 0;
+            while k < 8 {
+                let v = (r * 41 + b * 13 + k * 23 + 5) % 256;
+                if mode == 0 {
+                    if r == 3 {
+                        v = 255;
+                    } else if r == 4 {
+                        v = 0;
+                    }
+                }
+                std::bytes::set(buf, off + 66 + k, v)?;
+                k = k + 1;
+            }
+            k = 0;
+            while k < 32 {
+                let v = (r * 31 + b * 11 + k * 19 + 3) % 256;
+                if mode == 0 {
+                    if r == 3 {
+                        v = 255;
+                    } else if r == 4 {
+                        v = 0;
+                    }
+                } else {
+                    if r == 0 {
+                        v = 255;
+                    } else {
+                        v = 0;
+                    }
+                }
+                std::bytes::set(buf, off + 74 + k, v)?;
+                k = k + 1;
+            }
+            k = 0;
+            while k < 4 {
+                let v = (r * 7 + b * 5 + k * 3 + 1) % 256;
+                if mode == 0 {
+                    if r == 3 {
+                        v = 255;
+                    } else if r == 4 {
+                        v = 0;
+                    }
+                } else {
+                    if r == 0 {
+                        v = 255;
+                    } else {
+                        v = 0;
+                    }
+                }
+                std::bytes::set(buf, off + 106 + k, v)?;
+                k = k + 1;
+            }
+            b = b + 1;
+        }
+        r = r + 1;
+    }
+    return Ok(buf);
+}
+
+fn nq_scan_raw_gguf(mm: Integer) -> Result<NqRawGguf, Text> {
+    let file_len = std::bytes::len(mm)?;
+    if file_len < 24 {
+        return Error("nq raw gguf: file smaller than header");
+    }
+    let magic = std::bytes::read_u32_le(mm, 0)?;
+    if magic != 1179993927 {
+        return Error("nq raw gguf: bad magic");
+    }
+    let version = std::bytes::read_u32_le(mm, 4)?;
+    if version != 3 {
+        return Error("nq raw gguf: expected version 3");
+    }
+    let tensor_count = gguf::read_u64_le(mm, 8)?;
+    let kv_count = gguf::read_u64_le(mm, 16)?;
+    let pos = 24;
+    let alignment = 32;
+    let i = 0;
+    while i < kv_count {
+        let klen = gguf::read_u64_le(mm, pos)?;
+        let kstart = pos + 8;
+        if kstart + klen > file_len {
+            return Error("nq raw gguf: metadata key out of bounds");
+        }
+        let key = std::bytes::to_text(mm, kstart, klen)?;
+        pos = kstart + klen;
+        let vt = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        if key == "general.alignment" {
+            let al = gguf::meta_int(mm, pos, vt)?;
+            if al > 0 && al <= 65536 {
+                alignment = al;
+            }
+        }
+        pos = gguf::skip_value(mm, pos, vt, file_len)?;
+        i = i + 1;
+    }
+    let names: List<Text> = [];
+    let rel_offsets: List<Integer> = [];
+    let cols: List<Integer> = [];
+    let rows: List<Integer> = [];
+    let types: List<Integer> = [];
+    let t = 0;
+    while t < tensor_count {
+        let nlen = gguf::read_u64_le(mm, pos)?;
+        let nstart = pos + 8;
+        if nstart + nlen > file_len {
+            return Error("nq raw gguf: tensor name out of bounds");
+        }
+        let name = std::bytes::to_text(mm, nstart, nlen)?;
+        pos = nstart + nlen;
+        let nd = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        let c = 0;
+        let r = 1;
+        let d = 0;
+        while d < nd {
+            let dim = gguf::read_u64_le(mm, pos)?;
+            pos = pos + 8;
+            if d == 0 {
+                c = dim;
+            } else {
+                r = r * dim;
+            }
+            d = d + 1;
+        }
+        let ty = std::bytes::read_u32_le(mm, pos)?;
+        pos = pos + 4;
+        let off = gguf::read_u64_le(mm, pos)?;
+        pos = pos + 8;
+        std::list::push(names, name);
+        std::list::push(rel_offsets, off);
+        std::list::push(cols, c);
+        std::list::push(rows, r);
+        std::list::push(types, ty);
+        t = t + 1;
+    }
+    let data_offset = pos;
+    let rem = pos % alignment;
+    if rem != 0 {
+        data_offset = pos + (alignment - rem);
+    }
+    return Ok(record NqRawGguf {
+        data_offset: data_offset,
+        names: names,
+        rel_offsets: rel_offsets,
+        cols: cols,
+        rows: rows,
+        types: types
+    });
+}
+
+fn nq_find_raw_tensor(r: NqRawGguf, ty: Integer, block: Integer, min_rows: Integer) -> Integer {
+    let i = 0;
+    let n = std::list::len(r.types);
+    while i < n {
+        if r.types[i] == ty && r.cols[i] % block == 0 && r.rows[i] >= min_rows {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn nq_find_qwen_tensor(g: gguf::GgufInfo, ty: Integer, block: Integer, min_rows: Integer) -> Integer {
+    let i = 0;
+    let n = std::list::len(g.types);
+    while i < n {
+        if g.types[i] == ty && g.cols[i] % block == 0 && g.rows[i] >= min_rows {
+            let sid = g.shard_ids[i];
+            if sid >= 0 && sid < g.shard_count && g.shard_mms[sid] > 0 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn nq_read_tensor_slice(g: gguf::GgufInfo, i: Integer, rows_slice: Integer, row_bytes: Integer) -> Result<Integer, Text> with fs {
+    let total = rows_slice * row_bytes;
+    let buf = std::bytes::new(total, 0)?;
+    let sid = g.shard_ids[i];
+    let abs_off = g.data_offsets[sid] + g.rel_offsets[i];
+    if g.shard_mms[sid] > 0 {
+        std::bytes::copy_range(buf, 0, g.shard_mms[sid], abs_off, total)?;
+    } else {
+        let raw_list = std::mmap::read_bytes(g.shard_mmap_handles[sid], abs_off, total)?;
+        let ci = 0;
+        while ci < total {
+            std::bytes::set(buf, ci, raw_list[ci])?;
+            ci = ci + 1;
+        }
+    }
+    return Ok(buf);
+}
+
+fn nq_run_matrix(label: Text, quant: Integer, sh: Integer, raw_host: Integer, rows: Integer, cols: Integer, x_scale: Real, device: Integer, lut4: List<Integer>, lutmx: List<Integer>, grid: List<Integer>, tol: Real) -> Result<Boolean, Text> with sys, fs {
+    let row_bytes = (cols / 256) * 110;
+    if quant == 20 {
+        row_bytes = (cols / 32) * 18;
+    } else if quant == 39 {
+        row_bytes = (cols / 32) * 17;
+    }
+    let raw_len = rows * row_bytes;
+    let padded = ((raw_len + 3) / 4) * 4;
+    let x_host = nq_make_x(cols, x_scale)?;
+    let bias_host = nq_make_bias(rows, 3)?;
+    let res_host = nq_make_bias(rows, 11)?;
+    let xvals = nq_read_x(x_host, cols)?;
+    let refs: List<Real> = [];
+    if quant == 20 {
+        refs = nq_ref_iq4(raw_host, rows, cols, xvals, bias_host, res_host, lut4)?;
+    } else if quant == 39 {
+        refs = nq_ref_mx(raw_host, rows, cols, xvals, bias_host, res_host, lutmx)?;
+    } else {
+        refs = nq_ref_iq3(raw_host, rows, cols, xvals, bias_host, res_host, grid)?;
+    }
+
+    let raw_pad = std::bytes::new(padded, 0)?;
+    std::bytes::copy_range(raw_pad, 0, raw_host, 0, raw_len)?;
+    let w_buf = std::gpu::buffer_upload_bytes(raw_pad, 0, padded, device)?;
+    let x_buf = std::gpu::buffer_upload_bytes(x_host, 0, cols * 4, device)?;
+    let bias_buf = std::gpu::buffer_upload_bytes(bias_host, 0, rows * 4, device)?;
+    let res_buf = std::gpu::buffer_upload_bytes(res_host, 0, rows * 4, device)?;
+    let y_buf = alloc_gpu_zero(rows * 4, device)?;
+    let y_host = std::bytes::new(rows * 4, 0)?;
+    let push = std::bytes::new(16, 0)?;
+    push::u32_le(push, 0, rows)?;
+    push::u32_le(push, 4, cols)?;
+    push::u32_le(push, 8, 3)?;
+    push::u32_le(push, 12, 0)?;
+    let cmd = std::gpu::cmd_begin(device)?;
+    let grid_wg = (rows + 7) / 8;
+    std::gpu::cmd_dispatch(cmd, sh, [w_buf, x_buf, y_buf, bias_buf, res_buf], [grid_wg, 1, 1], push)?;
+    std::gpu::cmd_submit_wait(cmd)?;
+    std::gpu::buffer_download_bytes_into(y_buf, 0, y_host, 0, rows * 4)?;
+
+    let max_abs = 0.0;
+    let max_ref = 0.0;
+    let r = 0;
+    while r < rows {
+        let gv = std::bytes::read_f32(y_host, r * 4)?;
+        let rv = refs[r];
+        let diff = gv - rv;
+        if diff < 0.0 {
+            diff = -diff;
+        }
+        if diff > max_abs {
+            max_abs = diff;
+        }
+        let av = rv;
+        if av < 0.0 {
+            av = -av;
+        }
+        if av > max_ref {
+            max_ref = av;
+        }
+        r = r + 1;
+    }
+    let denom = max_ref;
+    if denom < 1.0 {
+        denom = 1.0;
+    }
+    let rel_err = max_abs / denom;
+    let pass = rel_err < tol;
+    let verdict = " FAIL";
+    if pass {
+        verdict = " PASS";
+    }
+    print("test_new_quants: " + label + " rows=" + std::text::from_int(rows) + " cols=" + std::text::from_int(cols) + " max_abs_err=" + std::text::from_real(max_abs) + " rel_err=" + std::text::from_real(rel_err) + " tol=" + std::text::from_real(tol) + verdict);
+
+    std::gpu::cmd_free(cmd)?;
+    std::gpu::buffer_free(w_buf)?;
+    std::gpu::buffer_free(x_buf)?;
+    std::gpu::buffer_free(bias_buf)?;
+    std::gpu::buffer_free(res_buf)?;
+    std::gpu::buffer_free(y_buf)?;
+    std::bytes::free(raw_pad)?;
+    std::bytes::free(y_host)?;
+    std::bytes::free(push)?;
+    std::bytes::free(x_host)?;
+    std::bytes::free(bias_host)?;
+    std::bytes::free(res_host)?;
+    if !pass {
+        return Error("new quant parity FAIL: " + label);
+    }
+    return Ok(true);
+}
+
+fn nq_bench(label: Text, quant: Integer, sh: Integer, rows: Integer, cols: Integer, repeats: Integer, device: Integer) -> Result<Boolean, Text> with sys, fs, time {
+    let blocks_per_row = cols / 256;
+    let block_bytes = 110;
+    if quant == 20 {
+        blocks_per_row = cols / 32;
+        block_bytes = 18;
+    } else if quant == 39 {
+        blocks_per_row = cols / 32;
+        block_bytes = 17;
+    }
+    let row_bytes = blocks_per_row * block_bytes;
+    let raw_len = rows * row_bytes;
+    let padded = ((raw_len + 3) / 4) * 4;
+    let w_host = std::bytes::new(padded, 0)?;
+    let seed = 1234567;
+    let i = 0;
+    while i + 4 <= padded {
+        seed = (seed * 1103515245 + 12345) % 2147483648;
+        std::bytes::write_u32_le(w_host, i, seed)?;
+        i = i + 4;
+    }
+    let blocks = rows * blocks_per_row;
+    let b = 0;
+    while b < blocks {
+        if quant == 20 {
+            std::bytes::set(w_host, b * 18, 0)?;
+            std::bytes::set(w_host, b * 18 + 1, 60)?;
+        } else if quant == 39 {
+            std::bytes::set(w_host, b * 17, 127)?;
+        } else {
+            std::bytes::set(w_host, b * 110, 0)?;
+            std::bytes::set(w_host, b * 110 + 1, 60)?;
+        }
+        b = b + 1;
+    }
+    let w_buf = std::gpu::buffer_upload_bytes(w_host, 0, padded, device)?;
+    let x_host = nq_make_x(cols, 0.01)?;
+    let x_buf = std::gpu::buffer_upload_bytes(x_host, 0, cols * 4, device)?;
+    let y_buf = alloc_gpu_zero(rows * 4, device)?;
+    let push = std::bytes::new(16, 0)?;
+    push::u32_le(push, 0, rows)?;
+    push::u32_le(push, 4, cols)?;
+    push::u32_le(push, 8, 0)?;
+    push::u32_le(push, 12, 0)?;
+    let cmd = std::gpu::cmd_begin(device)?;
+    let grid_wg = rows / 8;
+    let rep = 0;
+    while rep < repeats {
+        std::gpu::cmd_dispatch(cmd, sh, [w_buf, x_buf, y_buf, y_buf, y_buf], [grid_wg, 1, 1], push)?;
+        std::gpu::cmd_barrier(cmd)?;
+        rep = rep + 1;
+    }
+    std::gpu::cmd_submit_wait(cmd)?;
+    let t0 = std::datetime::monotonic_ns();
+    std::gpu::cmd_submit_wait(cmd)?;
+    let t1 = std::datetime::monotonic_ns();
+    let ns = t1 - t0;
+    let secs = std::math::to_real(ns) / 1000000000.0;
+    if secs <= 0.0 {
+        return Error("new quant bench: non-positive elapsed time");
+    }
+    let bytes_total = raw_len * repeats;
+    let ms = std::math::to_real(ns) / 1000000.0;
+    let gbs = std::math::to_real(bytes_total) / secs / 1000000000.0;
+    print("test_new_quants: " + label + " bandwidth rows=" + std::text::from_int(rows) + " cols=" + std::text::from_int(cols) + " repeats=" + std::text::from_int(repeats) + " weight_bytes=" + std::text::from_int(bytes_total) + " ms=" + std::text::from_real(ms) + " GB/s=" + std::text::from_real(gbs));
+    std::gpu::cmd_free(cmd)?;
+    std::gpu::buffer_free(w_buf)?;
+    std::gpu::buffer_free(x_buf)?;
+    std::gpu::buffer_free(y_buf)?;
+    std::bytes::free(w_host)?;
+    std::bytes::free(x_host)?;
+    std::bytes::free(push)?;
+    return Ok(true);
+}
+
+fn nq_test_qwen(path: Text, shaders: NqShaders, device: Integer, lut4: List<Integer>, lutmx: List<Integer>, grid: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    if !std::filesystem::exists(path) {
+        print("test_new_quants: Qwen3.8 real slices SKIP (missing " + path + ")");
+        return Ok(true);
+    }
+    let g = gguf::parse_file(path)?;
+    let i4 = nq_find_qwen_tensor(g, 20, 32, 16);
+    if i4 >= 0 {
+        let cols = g.cols[i4];
+        let rs = 16;
+        if g.rows[i4] < rs {
+            rs = g.rows[i4];
+        }
+        let raw = nq_read_tensor_slice(g, i4, rs, (cols / 32) * 18)?;
+        let _ok4 = nq_run_matrix("IQ4_NL real qwen tensor=" + g.names[i4], 20, shaders.iq4, raw, rs, cols, 0.5, device, lut4, lutmx, grid, 0.0001)?;
+        std::bytes::free(raw)?;
+    } else {
+        print("test_new_quants: IQ4_NL real qwen slice SKIP (no suitable tensor)");
+    }
+    let i3 = nq_find_qwen_tensor(g, 21, 256, 8);
+    if i3 >= 0 {
+        let cols = g.cols[i3];
+        let rs = 8;
+        if g.rows[i3] < rs {
+            rs = g.rows[i3];
+        }
+        let raw = nq_read_tensor_slice(g, i3, rs, (cols / 256) * 110)?;
+        let _ok3 = nq_run_matrix("IQ3_S real qwen tensor=" + g.names[i3], 21, shaders.iq3, raw, rs, cols, 0.5, device, lut4, lutmx, grid, 0.001)?;
+        std::bytes::free(raw)?;
+    } else {
+        print("test_new_quants: IQ3_S real qwen slice SKIP (no suitable tensor)");
+    }
+    gguf::free_shards(g)?;
+    return Ok(true);
+}
+
+fn nq_test_mxfp4(path: Text, shaders: NqShaders, device: Integer, lut4: List<Integer>, lutmx: List<Integer>, grid: List<Integer>) -> Result<Boolean, Text> with sys, fs {
+    if !std::filesystem::exists(path) {
+        print("test_new_quants: MXFP4 real slice SKIP (missing " + path + ")");
+        return Ok(true);
+    }
+    let mm = std::bytes::from_mmap(path)?;
+    let info_res = nq_scan_raw_gguf(mm);
+    let info = match info_res {
+        case Ok(r): { r }
+        case Error(e): {
+            std::bytes::free(mm)?;
+            return Error(e);
+        }
+    };
+    let idx = nq_find_raw_tensor(info, 39, 32, 8);
+    if idx < 0 {
+        std::bytes::free(mm)?;
+        print("test_new_quants: MXFP4 real slice SKIP (no suitable tensor)");
+        return Ok(true);
+    }
+    let cols = info.cols[idx];
+    let rs = 8;
+    if info.rows[idx] < rs {
+        rs = info.rows[idx];
+    }
+    let total = rs * (cols / 32) * 17;
+    let abs_off = info.data_offset + info.rel_offsets[idx];
+    let file_len = std::bytes::len(mm)?;
+    if abs_off + total > file_len {
+        std::bytes::free(mm)?;
+        return Error("new quant test: MXFP4 slice out of bounds");
+    }
+    let raw = std::bytes::new(total, 0)?;
+    std::bytes::copy_range(raw, 0, mm, abs_off, total)?;
+    std::bytes::free(mm)?;
+    let _okm = nq_run_matrix("MXFP4 real gpt-oss tensor=" + info.names[idx], 39, shaders.mx, raw, rs, cols, 0.5, device, lut4, lutmx, grid, 0.0001)?;
+    std::bytes::free(raw)?;
+    return Ok(true);
+}
+
+fn run_new_quants_test(device: Integer, qwen_arg: Text, mx_arg: Text) -> Result<Text, Text> with sys, fs, time {
+    print("test_new_quants: device=" + std::text::from_int(device));
+    let dinfo = std::gpu::device_info();
+    let di = 0;
+    while di + 1 < std::list::len(dinfo) {
+        if dinfo[di] == "adapter" || dinfo[di] == "device" {
+            print(std::text::concat("gpu_", std::text::concat(dinfo[di], std::text::concat(": ", dinfo[di + 1]))));
+        }
+        di = di + 2;
+    }
+    let spv_dir = spv_dir_path();
+    let spec_none: List<Integer> = [];
+    let sh_iq4 = load_shader(spv_dir, "iq4_nl_matvec.spv", 16, spec_none, device)?;
+    let sh_mx = load_shader(spv_dir, "mxfp4_matvec.spv", 16, spec_none, device)?;
+    let sh_iq3 = load_shader(spv_dir, "iq3_s_matvec.spv", 16, spec_none, device)?;
+    let shaders = record NqShaders { iq4: sh_iq4, mx: sh_mx, iq3: sh_iq3 };
+    let lut4 = nq_iq4_lut();
+    let lutmx = nq_mx_lut();
+    let grid = nq_iq3_grid();
+
+    let s4e = nq_build_iq4(0, 6, 128)?;
+    let _p1 = nq_run_matrix("IQ4_NL synthetic_edges", 20, sh_iq4, s4e, 6, 128, 0.0001, device, lut4, lutmx, grid, 0.0001)?;
+    std::bytes::free(s4e)?;
+    let s4x = nq_build_iq4(1, 3, 64)?;
+    let _p2 = nq_run_matrix("IQ4_NL synthetic_extremes", 20, sh_iq4, s4x, 3, 64, 1.0e-8, device, lut4, lutmx, grid, 0.0001)?;
+    std::bytes::free(s4x)?;
+
+    let sme = nq_build_mx(0, 6, 128)?;
+    let _p3 = nq_run_matrix("MXFP4 synthetic_edges", 39, sh_mx, sme, 6, 128, 0.0001, device, lut4, lutmx, grid, 0.0001)?;
+    std::bytes::free(sme)?;
+    let smx = nq_build_mx(1, 3, 64)?;
+    let _p4 = nq_run_matrix("MXFP4 synthetic_extremes", 39, sh_mx, smx, 3, 64, 1.0e-37, device, lut4, lutmx, grid, 0.0001)?;
+    std::bytes::free(smx)?;
+
+    let s3e = nq_build_iq3(0, 6, 1024)?;
+    let _p5 = nq_run_matrix("IQ3_S synthetic_edges", 21, sh_iq3, s3e, 6, 1024, 0.0001, device, lut4, lutmx, grid, 0.001)?;
+    std::bytes::free(s3e)?;
+    let s3x = nq_build_iq3(1, 2, 256)?;
+    let _p6 = nq_run_matrix("IQ3_S synthetic_extremes", 21, sh_iq3, s3x, 2, 256, 1.0e-8, device, lut4, lutmx, grid, 0.001)?;
+    std::bytes::free(s3x)?;
+
+    let qwen_path = "/home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
+    let qwen_use = qwen_path;
+    if qwen_arg != "" {
+        qwen_use = qwen_arg;
+    }
+    let _qr = nq_test_qwen(qwen_use, shaders, device, lut4, lutmx, grid)?;
+
+    let mx_path = "/home/cmarin78/AICore/models/lmstudio/lmstudio-community/gpt-oss-20b-GGUF/gpt-oss-20b-MXFP4.gguf";
+    let mx_use = mx_path;
+    if mx_arg != "" {
+        mx_use = mx_arg;
+    }
+    let _mr = nq_test_mxfp4(mx_use, shaders, device, lut4, lutmx, grid)?;
+
+    let _b1 = nq_bench("IQ4_NL", 20, sh_iq4, 2560, 7168, 128, device)?;
+    let _b2 = nq_bench("MXFP4", 39, sh_mx, 2560, 7168, 128, device)?;
+    let _b3 = nq_bench("IQ3_S", 21, sh_iq3, 2560, 7168, 128, device)?;
+
+    std::gpu::shader_free(sh_iq4)?;
+    std::gpu::shader_free(sh_mx)?;
+    std::gpu::shader_free(sh_iq3)?;
+    print("test_new_quants: ALL PASS");
+    return Ok("done");
+}
+
 fn inspect_gguf(model_path: Text) -> Result<Text, Text> with fs, time {
     let t0 = std::datetime::monotonic_ns();
     let g = gguf::parse_file(model_path)?;
@@ -13674,6 +14654,9 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let model_path = args.model_path;
     if args.inspect_gguf {
         return inspect_gguf(model_path);
+    }
+    if args.test_new_quants {
+        return run_new_quants_test(args.device, args.test_qwen_path, args.test_mxfp4_path);
     }
     let draft_path = args.draft_path;
     let draft_k = args.draft_k;

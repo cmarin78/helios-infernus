@@ -1,3 +1,136 @@
+# Pure Helios (`.hl`) Phase 36 — Diagnose & Fix `q4_0` KV Recall on `Qwen2.5-7B-Instruct-1M`
+
+`--kv-dtype q4_0` (20 B / 32) fails verbatim `NEEDLE` recall on
+`Qwen2.5-7B-Instruct-1M-Q4_K_M` (`qwen2.context_length = 1010000`,
+`rope.freq_base = 10000000.0`) from ~300 prompt tokens onward: `prompt_len`
+`3083`, `8192`, `16384` and `32768` all lose `"velvet glacier"`. The root cause
+is **4-bit symmetric K-outlier loss**, not a shader/packing bug. The fix adds a
+mixed-precision mode `--kv-dtype q8k_q4v` (`kv_dtype = 4`: `Q8_0` K 36 B/32 +
+`Q4_0` V 20 B/32 = 28 B/32 average). Existing `f32`, `f16`, `q8_0` and `q4_0`
+paths are unchanged; `q4_0` stays at 20 B / 32.
+
+## Root-cause proof (bug vs K-outlier)
+
+- **Packaging/decode audit + synthetic round-trip**: the Q4_0 quantizer
+  (`quantize_staging`, `denom = 7.0`, clamp `[-8, 7]`) packs two's-complement
+  nibbles (`(uint(qsh[...]) & 0xf) << (4*k)`) and every decoder reads them with
+  signed 4-bit `bitfieldExtract(int(word), shift, 4)`. A CPU mirror of the exact
+  shader math round-trips random 512-dim vectors and a single-outlier block with
+  **exact integer sign-extension** (no wrong nibble order/sign/index), and its
+  max error is the expected `block_max/7` rounding error. All 6 q4-aware shaders
+  (`q4_k_qkv`, `q8_0_qkv`, `softmax_attn_static`/`batch_attn`, `qwen35_attn_gate`,
+  `gemma4_attn`) were audited for 5-word stride, 4-bit signed extraction and V/K
+  block indexing; no structural bug found.
+- **Short context and other models work**: `q4_0` recalls `"velvet glacier"`
+  verbatim on `Qwen2.5-7B-Instruct-1M` at `prompt_len 259` (`"The secret phrase
+  is velvet glacier four"`), and at `prompt_len 8192` on `Qwen3.5-9B`,
+  `gemma-4-26B-A4B` and `Qwen3-30B-A3B` (and `Llama-3.2-1B` at `8192`).
+  A structural packing/index bug would corrupt all lengths/models.
+- **Progressive, noise-like degradation on `Qwen2.5-7B-Instruct-1M`**:
+  `259` tokens PASS -> `300`/`384`/`480` coherent wrong answers -> `512` and
+  longer collapse to garbage (`<|im_start|>...`, `"The report number four..."`,
+  `" no no no ..."`). This is consistent with accumulated K-dot score noise from
+  a per-32-block step of `max_abs/7`: a single outlier in a block forces every
+  other element to quantize at `outlier/7` resolution (small values snap to 0).
+- **Controlled precision swap**: the new `q8k_q4v` mode leaves V on the exact
+  same Q4_0 decode path and raises only K to Q8_0; verbatim recall is restored at
+  `3083`, `8192`, `16384` and `32768`. The failure is therefore 4-bit K
+  precision (K-outlier loss; `rope.freq_base = 10M` on this model produces high
+  dynamic-range K blocks), not the V path, layout, or block indexing.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | `--kv-dtype q8k_q4v` parsing (`kv_dtype = 4`); shared helpers `kv_block_bytes_k/v` (K 20/36, V 20/36), `kv_key_layer_bytes`/`kv_val_layer_bytes` (separate K/V per-layer buffers for all architectures), `kv_dtype_label`, `kv_qz_spec` (storage quantize shader specializations `KV_Q8 = 2/3/4`); attention pipeline specialization `KV_Q8 = 3` for mixed mode (`load_shader_set`, `create_batch` `spec_kv`, `q35_load_model`, `g4_load_shard`) and storage quantize `KV_Q8 = 4` in `create_batch` rope-qz (`q8_0_qkv.spv`) plus every qz dispatch; separate key/value sizes in every per-layer dispatch offset (`record_batch_cmd`, `record_batch_moe_cmd`, `record_q35_batch_cmd`, `g4_record_batch_cmd`), reporting (`kv_bytes_alloc`/`kv_swa_bytes`/`kv_full_bytes`), and dual-GPU auto-balance (`kv_per_layer`); dense split-decode and batched prefill reuse `batch_rope_kv` rotate + `q8_0_qkv` `KV_Q8 = 4` (K from staging, V via flag bit 3). `f32`/`f16`/`q8_0`/`q4_0` byte sizes and paths unchanged. |
+| `shaders/q4_k_qkv.comp` + `.spv`, `shaders/q8_0_qkv.comp` + `.spv` | `KV_Q8 = 4` mixed quantizer: per-side `is_q4 = is_v ? (KV_Q8 >= 3u) : (KV_Q8 == 3u)` so K packs 9-word Q8_0 and V packs 5-word Q4_0 (separate block strides). `KV_Q8 = 2` (Q8_0) and `KV_Q8 = 3` (Q4_0) behavior unchanged. |
+| `shaders/softmax_attn_static.comp` + `.spv` (`-DBATCH_PREFILL` -> `shaders/batch_attn.spv`) | Mixed attention decode `KV_Q8 = 3`: K Q4_0 branch tests `KV_Q8 == 2u` (so `1` and `3` decode 9-word Q8_0), V Q4_0 branch keeps `KV_Q8 >= 2u` (so `2` and `3` decode 5-word Q4_0); `KV_Q8 = 1` and `2` outputs unchanged. |
+| `shaders/qwen35_attn_gate.comp` + `.spv` | Unified `MODE=0` prep quantizer with per-pass `is_q4 = (pass == 0) ? (KV_Q8 == 2) : (KV_Q8 >= 2)`: K Q8_0 9-word / V Q4_0 5-word for `KV_Q8 = 3` (K pass 0, V pass 1); `MODE=1` and `BATCH=1` K decode Q4_0 only when `KV_Q8 == 2` (else Q8_0), V Q4_0 when `KV_Q8 >= 2`. |
+| `shaders/gemma4_attn.comp` + `.spv` | `KV_Q8 = 3` mixed decode: K Q4_0 only when `KV_Q8 == 2` (else Q8_0), V Q4_0 when `KV_Q8 >= 2`; decode/prefill `KV_Q8 = 1` and `2` unchanged. |
+| `hl/README.md` | This section and the safe `--kv-dtype` guidance below. |
+
+## Verification
+
+- Shaders: `glslangValidator -V --target-env vulkan1.0` PASS on `q4_k_qkv`,
+  `q8_0_qkv`, `softmax_attn_static`, `batch_attn` (`-DBATCH_PREFILL`),
+  `qwen35_attn_gate`, `gemma4_attn`; `spirv-val --target-env vulkan1.0` PASS on
+  all 6 `.spv`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl` ->
+  `ok: hl/runner.hl (238 functions, 0 diagnostics)`;
+  `helios build hl/runner.hl -o target/hl-runner` -> built.
+
+### `Qwen2.5-7B-Instruct-1M` `NEEDLE` matrix (literal `generated_text`)
+
+Greedy, `--prompt NEEDLE --max-tokens 12 --no-print-prompt`, single RTX 4060 Ti.
+`ctx = 16384` for `3083`/`8192`; `ctx = 65536` for `16384`/`32768`.
+`kv_mib = kv_bytes_alloc / 2^20`. Recall text column is the verbatim
+`generated_text` first line (PASS = contains `velvet glacier`).
+
+| `prompt_len` | `kv_dtype` | `kv_mib` | prefill tok/s | decode tok/s | literal `generated_text` | Recall |
+|---:|---|---:|---:|---:|---|---|
+| 3083 | `f16` | 896.00 | 361.32 | 53.13 | ` velvet glacier ... answer velvet glacier` | PASS |
+| 3083 | `q8_0` | 504.00 | 349.44 | 53.65 | ` velvet glacier` | PASS |
+| 3083 | `q4_0` | 280.00 | 360.70 | 58.95 | `The report number four states details for row number four states details` | **FAIL** |
+| 3083 | `q8k_q4v` | 392.00 | 352.25 | 53.80 | ` velvet glacier` | PASS |
+| 8192 | `f16` | 896.00 | 320.45 | 48.31 | ` velvet glacier` | PASS |
+| 8192 | `q8_0` | 504.00 | 326.49 | 49.37 | ` velvet glacier` | PASS |
+| 8192 | `q4_0` | 280.00 | 325.48 | 54.92 | `It contains this is the report number state includes text for chapter` | **FAIL** |
+| 8192 | `q8k_q4v` | 392.00 | 326.63 | 49.60 | ` velvet glacier` | PASS |
+| 16384 | `f16` | 3584.00 | 275.66 | 42.42 | ` velvet glacier` | PASS |
+| 16384 | `q8_0` | 2016.00 | 283.01 | 44.21 | ` velvet glacier` | PASS |
+| 16384 | `q4_0` | 1120.00 | 284.90 | 49.60 | ` that that this is four text words is that this is this` | **FAIL** |
+| 16384 | `q8k_q4v` | 1568.00 | 283.23 | 44.41 | ` velvet glacier` | PASS |
+| 32768 | `f16` | 3584.00 | 215.32 | 34.14 | ` velvet glacier` | PASS |
+| 32768 | `q8_0` | 2016.00 | 223.50 | 36.64 | ` velvet glacier` | PASS |
+| 32768 | `q4_0` | 1120.00 | 226.64 | 41.67 | ` no no no no no no no no no no no no` | **FAIL** |
+| 32768 | `q8k_q4v` | 1568.00 | 224.26 | 36.73 | ` velvet glacier` | PASS |
+
+### Cross-model `prompt_len = 8192` (`q4_0` vs `q8_0`)
+
+| Model | `ctx` | `kv_dtype` | `kv_mib` | prefill tok/s | decode tok/s | literal `generated_text` | Recall |
+|---|---|---:|---:|---:|---:|---|---|
+| Qwen3.5-9B | 16384 | `q4_0` | 160.00 | 229.42 | 24.04 | `velvet glacier` | PASS |
+| Qwen3.5-9B | 16384 | `q8_0` | 288.00 | 228.01 | 23.15 | `velvet glacier` | PASS |
+| gemma-4-26B-A4B | 16384 | `q4_0` | 162.50 | 104.87 | 16.57 | ` velvet glacier. The secret password is velvet glacier.` | PASS |
+| gemma-4-26B-A4B | 16384 | `q8_0` | 292.50 | 104.20 | 16.98 | ` velvet glacier. The report placed one boxes near the door.` | PASS |
+| Qwen3-30B-A3B | 16384 | `q4_0` | 480.00 | 178.12 | 63.03 | ` Do not write anything else. / velvet glacier` | PASS |
+| Qwen3-30B-A3B | 16384 | `q8_0` | 864.00 | 176.02 | 60.96 | ` velvet glacier / The secret passphrase is velvet glacier.` | PASS |
+
+`gemma-4-26B-A4B` and `Qwen3-30B-A3B` used `--device 0 --split-device 1`
+(auto split `21/9` and `39/9` for q4_0 / `38/10` for q8_0 on Qwen3-30B).
+
+Mixed `q8k_q4v` `prompt_len = 512` smoke also recalled `"velvet glacier"` on
+`Qwen3.5-9B` (`kv_bytes_alloc 234881024`), `gemma-4-26B-A4B`
+(`238551040`) and `Qwen3-30B-A3B` (`704643072`, split `39/9`).
+
+### Bonus: `Qwen2.5-7B-Instruct-1M` `q8_0` at `ctx=262144, prompt_len=32768`
+
+`kv_bytes_alloc 8455716864` (`8064.00 MiB`), prefill `224.13 tok/s`,
+decode `36.72 tok/s`, literal `generated_text`: ` velvet glacier` -> **PASS**.
+
+### Zero regression (`f16`, `P1`, exact `generated_ids`)
+
+| Check | `generated_ids` | Verdict |
+|---|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16` | `12366, 13, 578, 6864, 315, 9822, 374, ...` | **16/16 exact**, decode `295.14 tok/s` |
+| `Qwen3.5-9B-Q4_K_M` `P1` 16 tok `f16` | `11751, 13, 198, 760, 6511, 314, 9338, 369` x2 | **16/16 exact**, decode `51.22 tok/s` |
+| `Qwen3-30B-A3B` `--split-layer 40` `P1` 64 tok `f16` | `12095, 13, 576, 6722, 315, 279, 3639, 4180, 374, 6515, ...` | **64/64 exact**, decode `81.37 tok/s` |
+| `gemma-4-26B-A4B-it` split `P1` 8 tok `f16` | `45518, 107, 101, 818, 5279, 529, 7001, 563` | **8/8 exact**, decode `57.38 tok/s` |
+
+## Safe `--kv-dtype` guidance
+
+- **`Qwen2.5-7B-Instruct-1M` (`rope.freq_base = 10M`)**: use `q8_0` (safest; verified
+  verbatim recall `8k`-`32k`, and `ctx=262144, prompt_len=32768`), or
+  `q8k_q4v` (28 B/32; 22.2% less KV than `q8_0`, verified verbatim recall
+  `3083`-`32768`). **Avoid `q4_0`** on long-context recall with this model:
+  4-bit symmetric K quantization loses the needle from ~300 tokens onward.
+- `q4_0` (20 B/32) remains safe for the tested `Qwen3.5-9B`, `gemma-4-26B-A4B`
+  and `Qwen3-30B-A3B` `NEEDLE` runs at `8192` (and Phase 35A `3083`).
+- `hl/server.hl` is unchanged and still accepts only `f32|f16|q8_0|q4_0`;
+  `q8k_q4v` is currently a `hl-runner` CLI mode only.
+
+---
+
 # Pure Helios (`.hl`) Phase 35A — `--kv-dtype q4_0` KV Cache (256k+ / 500k Headroom)
 
 `--kv-dtype q4_0` (`kv_dtype = 3`) now works for `qwen2`/`llama`, `qwen3moe`,

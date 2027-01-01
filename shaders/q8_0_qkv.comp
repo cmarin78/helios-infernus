@@ -21,7 +21,8 @@ layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPLIT = 1u;
 layout(constant_id = 1) const uint KV_F16 = 0u;
 // 0 = f32/f16 store, 1 = staging write only (fused QKV + quantize pass),
-// 2 = quantize staging to Q8_0 (9-word), 3 = quantize staging to Q4_0 (5-word).
+// 2 = quantize staging to Q8_0 (9-word), 3 = quantize staging to Q4_0 (5-word),
+// 4 = mixed K Q8_0 (9-word) + V Q4_0 (5-word).
 layout(constant_id = 2) const uint KV_Q8 = 0u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
@@ -68,6 +69,8 @@ vec4 decode_q8(uint qw, float d) {
 // pass into 36-byte Q8_0 blocks (word 0 = f16 scale, words 1..8 = 32 int8).
 // KV_Q8 == 3: quantize the same staging row into 20-byte Q4_0 blocks (word 0
 // = f16 scale, words 1..4 = 32 signed 4-bit nibbles, two's complement).
+// KV_Q8 == 4: mixed-precision K Q8_0 (9-word) + V Q4_0 (5-word); each side
+// uses its own block stride.
 // When push flag bit 3 (bias_flags & 8) is set, the V row is read from the
 // VWeights binding (uintBitsToFloat) instead of the staging buffer (used by
 // the split/batched RoPE path where K and V live in separate f32 buffers).
@@ -75,11 +78,11 @@ void quantize_staging() {
     uint lid = gl_LocalInvocationID.x;
     uint warp = lid >> 5u;
     uint lane = lid & 31u;
-    bool is_q4 = KV_Q8 >= 3u;
     bool separate_v = (p.bias_flags & 8u) != 0u;
     uint blocks_one = p.kv_dim >> 5u;
     uint block_id = gl_WorkGroupID.x * 8u + warp;
     bool is_v = block_id >= blocks_one;
+    bool is_q4 = is_v ? (KV_Q8 >= 3u) : (KV_Q8 == 3u);
     uint b_in = is_v ? block_id - blocks_one : block_id;
     bool blk_active = block_id < 2u * blocks_one;
     float x = 0.0;

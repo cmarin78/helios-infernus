@@ -36,6 +36,9 @@
 // the V loop hoists the lane's block/word/bit offset out of the row loop.
 // `KV_Q8 = 2` path: 20-byte Q4_0 blocks (word 0 = f16 scale, words 1..4 =
 // 32 signed 4-bit nibbles) decoded with 4-bit `bitfieldExtract`.
+// `KV_Q8 = 3` path: mixed-precision K Q8_0 (9-word) + V Q4_0 (5-word); the
+// K branch checks `KV_Q8 == 2u` for Q4_0 so both 1 and 3 decode Q8_0, while
+// the V branch checks `KV_Q8 >= 2u` so both 2 and 3 decode Q4_0.
 // With no StreamingLLM window (`sink_count == 0`) pages are the identity map,
 // so the page-table load is skipped for every K/V row.
 #version 450
@@ -452,7 +455,7 @@ void main() {
                 vec4 s5 = vec4(0.0);
                 vec4 s6 = vec4(0.0);
                 vec4 s7 = vec4(0.0);
-                if (KV_Q8 >= 2u) {
+                if (KV_Q8 == 2u) {
                     uint kb = (page * blocks_page + kv * blocks_head) * 5u;
                     uint b = 0u;
                     while (b < blocks_head) {
@@ -904,7 +907,7 @@ void main() {
             }
             vec4 d0 = vec4(0.0);
             vec4 d1 = vec4(0.0);
-            if (KV_Q8 >= 2u) {
+            if (KV_Q8 == 2u) {
                 uint kblk = ((p.layer * p.capacity + page) * blocks_page
                     + kv * blocks_head) * 5u;
                 for (uint b = 0u; b < blocks_head; ++b) {

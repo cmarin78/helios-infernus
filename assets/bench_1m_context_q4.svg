@@ -21,12 +21,12 @@
   <rect width="960" height="400" rx="16" fill="url(#bg2)" stroke="#1E293B" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="36" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Phase 35 — q4_0 KV Cache: Up to 1,000,000 Context Without OOM</text>
-  <text x="36" y="64" fill="#94A3B8" font-size="13">20 B / 32 elements (5 u32, −68.75% vs f16, −44.4% vs q8_0) · Verbatim "velvet glacier" recall verified on every bar</text>
+  <text x="36" y="42" fill="#F8FAFC" font-size="20" font-weight="700">Phase 35 — q4_0 KV Buffer Capacity: Up to 1M Slots Without OOM</text>
+  <text x="36" y="64" fill="#94A3B8" font-size="13">20 B / 32 elems (−68.75% vs f16) · Allocated --ctx with 3k NEEDLE recall (model native ctx: 262k; filled prompt max: 32k)</text>
 
   <!-- Left panel: Max OOM-free context -->
   <rect x="36" y="88" width="540" height="266" rx="12" fill="#0B1120" stroke="#1E293B"/>
-  <text x="54" y="114" fill="#E2E8F0" font-size="14" font-weight="700">Max Verified Context Window (tokens)</text>
+  <text x="54" y="114" fill="#E2E8F0" font-size="14" font-weight="700">Max Verified KV Allocation (--ctx, OOM-free)</text>
 
   <!-- Qwen3.5-9B q4_0: 1,000,000 (w=340) -->
   <text x="54" y="152" fill="#F8FAFC" font-size="12.5" font-weight="600">Qwen3.5-9B (single 16 GB RTX 4060 Ti)</text>

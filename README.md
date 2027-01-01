@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/language-Pure%20Helios%20(.hl)-FFB703?style=for-the-badge" alt="Pure Helios" />
     <img src="https://img.shields.io/badge/vs%20CUDA%2012.8-up%20to%202.94×%20faster-10B981?style=for-the-badge" alt="Speed vs CUDA" />
-    <img src="https://img.shields.io/badge/context-1M%20Q4__0%20KV-00F5D4?style=for-the-badge" alt="1M Context" />
+    <img src="https://img.shields.io/badge/KV%20capacity-1M%20Q4__0%20slots-00F5D4?style=for-the-badge" alt="1M KV Capacity" />
     <img src="https://img.shields.io/badge/flash%20prefill-5.42×%20faster%20@%2032k-F59E0B?style=for-the-badge" alt="5.42x Flash Prefill" />
     <img src="https://img.shields.io/badge/dependencies-0%20C%20%7C%200%20CUDA%20%7C%200%20ROCm-3B82F6?style=for-the-badge" alt="Zero Dependencies" />
     <img src="https://img.shields.io/badge/streaming-True%20Chunked%20SSE-A78BFA?style=for-the-badge" alt="Real SSE Streaming" />
@@ -82,23 +82,25 @@ Online-softmax shared-memory K/V tiling (`batch_attn.spv`, `qwen35_attn_gate.com
 
 ---
 
-## Up to `1,000,000` Context (`Q4_0` & `Q8_0` KV Cache, Phases 23–35)
+## Up to `1,000,000` KV Buffer Capacity (`Q4_0` & `Q8_0` KV Cache, Phases 23–35)
 
 <p align="center">
-  <img src="assets/bench_1m_context_q4.svg" alt="Phase 35 Q4_0 KV Cache up to 1M Context" width="100%" />
+  <img src="assets/bench_1m_context_q4.svg" alt="Phase 35 Q4_0 KV Cache Capacity up to 1M" width="100%" />
 </p>
+
+> **Methodology note:** The table below measures **pre-allocated KV cache capacity (`--ctx`) without OOM** using a `~3,083`-token `NEEDLE` prompt (`"velvet glacier"` recall). The **trained `context_length`** in the GGUF headers of `Qwen3.5-9B`, `gemma-4-26B-A4B`, and `Qwen3-30B-A3B` is **`262,144` (256K)**; allocating `500k–1M` slots proves engine memory headroom (beyond `262k` requires RoPE scaling / a native 1M model). The longest **fully populated** prompts verified end-to-end are **`32,768` tokens** (`Qwen3.5-9B`, `Qwen3-30B-A3B`) and **`16,384` tokens** (`gemma-4-26B-A4B`) in Phase 34 above.
 
 4-byte-aligned **`q4_0` KV** (`5 u32 = 20 B / 32 elements`, **`−68.75%` vs `f16`**, **`−44.4%` vs `q8_0`**) and vectorized **`q8_0` KV** (`36 B / 32 elements`, `−43.75%`) across **all architectures** (`qwen2`, `llama`, `qwen3moe`, `qwen35`, `gemma4`) with per-layer buffers:
 
-| Model | Context | KV Dtype | KV VRAM | Peak GPU0 / GPU1 | Prefill / Decode (`tok/s`) | Recall |
+| Model *(native GGUF `context_length`)* | Allocated `--ctx` | KV Dtype | KV VRAM | Peak GPU0 / GPU1 | Prefill / Decode (`tok/s`) | `3k` `NEEDLE` |
 | :--- | ---: | :---: | ---: | ---: | ---: | :---: |
-| **`Qwen3.5-9B`** | **`1,000,000`** | `q4_0` | **`9,765.6 MiB`** | `14,968 / — MiB` *(16 GB!)* | **`271.96 / 34.80`** | `"velvet glacier"` |
-| **`Qwen3.5-9B`** | **`500,000`** | `q4_0` | **`4,882.8 MiB`** | `10,055 / — MiB` | **`269.24 / 35.00`** | `"velvet glacier"` |
-| **`Qwen3.5-9B`** | `500,000` | `q8_0` | `8,789.1 MiB` | `13,962 / — MiB` | `269.35 / 34.20` | `"velvet glacier"` |
-| **`gemma-4-26B-A4B`** | **`500,000`** | `q4_0` | **`3,114.3 MiB`** | `13,946 / 9,588 MiB` | **`120.47 / 26.93`** | `"velvet glacier"` |
-| **`Qwen3-30B-A3B`** | **`262,144`** | `q4_0` | **`7,680.0 MiB`** | `15,682 / 12,012 MiB` | `31.04 / 11.32` *(q8 OOM)* | `"velvet glacier"` |
-| **`Qwen3-30B-A3B`** | **`131,072`** | `q4_0` | **`3,840.0 MiB`** | `15,237 / 11,112 MiB` | **`170.60 / 68.05`** *(`4.9×` vs q8)* | `"velvet glacier"` |
-| **`Llama-3.2-1B`** | **`65,536`** | `q4_0` | **`640.0 MiB`** | `2,186 / — MiB` | **`1,545.59 / 184.27`** *(32/32 exact)* | `"velvet glacier"` |
+| **`Qwen3.5-9B`** *(`262k`)* | **`1,000,000`** | `q4_0` | **`9,765.6 MiB`** | `14,968 / — MiB` *(16 GB!)* | **`271.96 / 34.80`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** *(`262k`)* | **`500,000`** | `q4_0` | **`4,882.8 MiB`** | `10,055 / — MiB` | **`269.24 / 35.00`** | `"velvet glacier"` |
+| **`Qwen3.5-9B`** *(`262k`)* | `500,000` | `q8_0` | `8,789.1 MiB` | `13,962 / — MiB` | `269.35 / 34.20` | `"velvet glacier"` |
+| **`gemma-4-26B-A4B`** *(`262k`)* | **`500,000`** | `q4_0` | **`3,114.3 MiB`** | `13,946 / 9,588 MiB` | **`120.47 / 26.93`** | `"velvet glacier"` |
+| **`Qwen3-30B-A3B`** *(`262k`)* | **`262,144`** | `q4_0` | **`7,680.0 MiB`** | `15,682 / 12,012 MiB` | `31.04 / 11.32` *(q8 OOM)* | `"velvet glacier"` |
+| **`Qwen3-30B-A3B`** *(`262k`)* | **`131,072`** | `q4_0` | **`3,840.0 MiB`** | `15,237 / 11,112 MiB` | **`170.60 / 68.05`** *(`4.9×` vs q8)* | `"velvet glacier"` |
+| **`Llama-3.2-1B`** *(`128k`)* | **`65,536`** | `q4_0` | **`640.0 MiB`** | `2,186 / — MiB` | **`1,545.59 / 184.27`** *(32/32 exact)* | `"velvet glacier"` |
 
 <p align="center">
   <img src="assets/bench_long_context_q8.svg" alt="32k and 64k Long-Context Q8_0 KV Cache" width="100%" />

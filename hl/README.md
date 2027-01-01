@@ -1,3 +1,223 @@
+# Pure Helios (`.hl`) Phase 38 — Multi-Shard GGUF Loader (`split.count > 1`) + `--inspect-gguf`
+
+`hl/gguf.hl` now parses multi-shard GGUF v3 files (`*-00001-of-0000N.gguf` ..
+`*-0000N-of-0000N.gguf`), discovers/validates every shard, then merges the
+tensor directories in shard order and keeps one read-only mapping per shard.
+`hl/runner.hl` adds a read-only `--inspect-gguf` mode (no GPU/shader
+allocation, no weight upload) that prints the shard table, merged tensor
+count, quant-type histogram, architecture, `context_length`,
+`expert_count`/`expert_used_count` and total tensor bytes in milliseconds.
+Inference on `qwen4exp` / `deepseek41` fails closed with a clear
+unsupported-architecture error (and any tensor type outside
+`F32/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K` fails closed with an unsupported-quant error)
+before any GPU call. Single-shard files (`split.count` absent or `1`) keep
+the existing path with zero behavioral regression.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | `GgufInfo` adds `arch_name`, `arch_supported`, `arch_qwen4exp`, `arch_deepseek41`, `split_no/count/tensors_count`, `shard_count`, `shard_paths`, per-tensor `shard_ids`, per-shard `data_offsets`, `shard_file_sizes`, `shard_tensor_counts`, `shard_mms` (`std::bytes::from_mmap` handles) and `shard_mmap_handles` (`std::mmap::open_ro` handles). `meta_int` also accepts i16/i32 value types with sign extension (`split.count` is u16, already decoded; `split.tensors.count` is i32, whose signed value was the new case). GGUF v3 ggml type table covering every type present in the local models plus the standard block types (ids 0-3, 6-30, 34, 35, 39, 42; incl. `IQ3_S`=21, `IQ2_XXS`=16, `IQ2_XS`=17, `IQ2_S`=22, `IQ4_NL`=20, `IQ4_XS`=23, `IQ1_M`=29, `BF16`=30, `Q2_0`=42 with block 256/72 B verified against file gaps; unlisted ids fail closed as unsupported ggml tensor type). Tensor directory parsing moved into bounds-aware `parse_tensor_dir` (shared by entry and non-entry shards). `parse_entry` parses `split.*` plus `qwen4exp.*`/`deepseek41.*` metadata (and `<arch>.context_length` for qwen2/qwen3moe/qwen35/gemma4) and skips model-shape validation for inspect-only architectures. Pure `parse(mm)` stays 1-arg and fails closed when `split.count > 1` (so `server.hl` and the existing single-shard loaders cannot silently load shard 0). New `parse_file(path)` (fs): maps the entry shard, enforces `split.no == 0` and `*-00001-of-0000N.gguf` naming, checks every shard exists / is GGUF v3 / agrees on `split.count`, `split.no` and `split.tensors.count`, merges tensors in order, rejects duplicate names, enforces `merged == split.tensors.count` when present, and keeps shard 0 metadata/tokenizer offsets. Shards above the runtime `std::bytes::from_mmap` limits (64 GiB per file **and** 64 GiB cumulative live mappings — e.g. Qwen shard idx 0+1 = 83.6 GB (77.9 GiB) and the 110.6 GB DeepSeek `-00003-of-00007.gguf`) are parsed through `std::mmap::open_ro` + growing header read windows (4 KiB / 64 KiB / 1 MiB / 4 MiB) and kept mapped. Every shard's present `split.tensors.count` is validated against the resolved total (including when shard 0 omits the key) and a multi-shard entry missing `split.no` is rejected. New `free_shards(g)` and `tensor_shard` / `tensor_data_offset` / `tensor_mmap_handle` / `tensor_mmap_text_handle` helpers for the Phase 39 weight-upload path. |
+| `hl/runner.hl` | `--inspect-gguf` CLI flag (`ModelArgs.inspect_gguf`), read-only `inspect_gguf(model_path)` early-returns from `run()` before any GPU/shader call; prints `architecture`, `context_length`, `expert_count`, `expert_used_count`, `split_no`, `split_count`, `split_tensors_count`, `shard_count`, shard table (`idx split_no tensors data_offset file_bytes tensor_bytes path`), `merged_tensors`, `tensor_bytes`, per-type quant histogram (`quant tensors bytes`) and `inspect_ms`; frees every shard handle via `gguf::free_shards`. `run()` now probes with `gguf::parse_file` and fails closed before any GPU work for `arch_supported == 0` (`unsupported architecture for inference: <arch>`), `shard_count > 1` (`multi-shard inference is not yet supported`), or any tensor type outside `{F32, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K}` (`unsupported quant type for inference: <name> (type <id>) in tensor <name>`). All probe frees use `gguf::free_shards`; `tc_build` reads shard 0's mmap handle (`probe_g.shard_mms[0]`). Existing single-shard loaders (`load_model`, `load_shard`, `q35_run`, `g4_run`) are untouched and go through `gguf::parse`. |
+| `hl/README.md` | This Phase 38 section and verified inventory. |
+
+`hl/server.hl`, `shaders/*`, `sourcelang`, `kronos`, `light-reasoning` and
+ComfyUI are untouched.
+
+## `--inspect-gguf` — verified output (2-shard Qwen, 78 GB)
+
+```
+$ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+    /home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --inspect-gguf
+inspect_gguf: /home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+architecture: qwen4exp
+context_length: 262144
+expert_count: 512
+expert_used_count: 10
+split_no: 0
+split_count: 2
+split_tensors_count: 1224
+shard_count: 2
+shard_table: idx split_no tensors data_offset file_bytes tensor_bytes path
+0 0 1223 11024384 54817524224 54806499840 /home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+1 1 1 192 28800138432 28800138240 /home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf
+merged_tensors: 1224
+tensor_bytes: 83606638080
+quant_histogram: quant tensors bytes
+F32 292 10063360
+F16 1 81920
+Q8_0 1 1740800
+Q4_K 47 198696960
+Q5_K 35 346931200
+Q6_K 129 1877836800
+IQ3_XXS 34 10918297600
+IQ4_NL 87 47245962240
+IQ3_S 20 7208960000
+IQ2_S 40 10747904000
+IQ4_XS 45 1398906880
+BF16 484 1527889920
+Q2_0 9 2123366400
+inspect_ms: 97.755
+```
+
+`Qwen3.8-Flash-Next` (78 GB, 2 shards): **1,224 merged tensors**
+(1,223 + 1 = `split.tensors.count`), `83,606,638,080` tensor bytes
+(`77.86 GiB`), `general.architecture = qwen4exp`, `context_length = 262144`,
+`expert_count = 512`, `expert_used_count = 10`. Type 42 is `Q2_0`
+(block 256, 72 B; 838,860,800 elements → 235,929,600 B matches the file's
+tensor gaps exactly). `IQ4_NL` dominates bytes (47.2 GB) followed by
+`IQ3_XXS` (10.9 GB), `IQ2_S` (10.7 GB), `IQ3_S` (7.2 GB), `Q2_0` (2.1 GB) —
+the Phase 39 forward pass needs `IQ3_S`/`IQ2_S`/`IQ3_XXS`/`IQ4_NL`/`IQ4_XS`/
+`Q2_0` plus `BF16`/`F32`/`F16`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`.
+
+## `--inspect-gguf` — verified output (7-shard DeepSeek, 232 GB)
+
+```
+$ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+    /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf \
+    --inspect-gguf
+inspect_gguf: /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf
+architecture: deepseek41
+context_length: 1048576
+expert_count: 384
+expert_used_count: 6
+split_no: 0
+split_count: 7
+split_tensors_count: 1043
+shard_count: 7
+shard_table: idx split_no tensors data_offset file_bytes tensor_bytes path
+0 0 0 5779232 5779232 0 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf
+1 1 2 224 455086304 455086080 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf
+2 2 1 192 110595290592 110595290400 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf
+3 3 309 19296 37857465952 37857446216 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf
+4 4 290 18368 37282531776 37282512968 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf
+5 5 275 17344 36755743168 36755725384 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf
+6 6 166 10560 26039645760 26039634920 /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf
+merged_tensors: 1043
+tensor_bytes: 248985695968
+quant_histogram: quant tensors bytes
+F32 571 474120640
+Q8_0 80 389939200
+Q5_K 244 5329223680
+IQ2_XXS 42 49049763840
+IQ2_XS 18 23569367040
+IQ4_NL 1 110595290400
+IQ1_M 60 59454259200
+BF16 27 123731968
+inspect_ms: 64.522
+```
+
+`DeepSeek-V4.1-Flash` (232 GB, 7 shards): **1,043 merged tensors** (0 + 2 + 1
++ 309 + 290 + 275 + 166 = `split.tensors.count`), `248,985,695,968` tensor
+bytes (`231.89 GiB`), `general.architecture = deepseek41`,
+`context_length = 1048576`, `expert_count = 384`, `expert_used_count = 6`.
+Shard 0 carries only metadata/tokenizer; the third shard
+(`...-00003-of-00007.gguf`, table `idx 2`) is 110.6 GB (> the 64 GiB
+single-file `std::bytes::from_mmap` limit) and is parsed through the
+`std::mmap` header window. `IQ2_XXS` (49.0 GB), `IQ1_M` (59.5 GB), `IQ2_XS`
+(23.6 GB) and the giant `IQ4_NL` tensor in `...-00003-of-00007.gguf`
+(110.6 GB, 1 tensor) are the Phase 39 quant surface, plus
+`Q5_K`/`Q8_0`/`F32`/`BF16`.
+
+## `--inspect-gguf` — single-shard regression (`Qwen2.5-7B-Instruct-1M`, `split.count = 1`)
+
+```
+inspect_gguf: /home/cmarin78/Documents/Projects/pi/models/Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf
+architecture: qwen2
+context_length: 1010000
+expert_count: -1
+expert_used_count: -1
+split_no: 0
+split_count: 1
+split_tensors_count: none
+shard_count: 1
+shard_table: idx split_no tensors data_offset file_bytes tensor_bytes path
+0 0 339 5954144 4683074144 4677120000 /home/cmarin78/Documents/Projects/pi/models/Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf
+merged_tensors: 339
+tensor_bytes: 4677120000
+quant_histogram: quant tensors bytes
+F32 141 1333248
+Q4_K 169 3427909632
+Q6_K 29 1247877120
+inspect_ms: 43.551
+```
+
+## Fail-closed verification (all exit 1)
+
+| Case | Result |
+|---|---|
+| `--inspect-gguf` with shard `00002-of-00002` passed directly | exit 1: `gguf: entry shard must have split.no = 0 (multi-shard entry is *-00001-of-0000N.gguf)` |
+| `--inspect-gguf` in temp symlink dir with shard `00002` absent | exit 1: `std::bytes::from_mmap: ... cannot be opened: Too many levels of symbolic links (os error 40)` (symlinks refused by `from_mmap`, fail-closed) |
+| `--inspect-gguf` in temp dir with regular-file shard `00001` (sparse, exact size) and shard `00002` absent | exit 1: `gguf: missing shard 2 of 2: /tmp/p38_missing2/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf` |
+| Inference (no `--inspect-gguf`) on `Qwen3.8-Flash-Next` (`qwen4exp`) | exit 1: `hl-runner: unsupported architecture for inference: qwen4exp (only --inspect-gguf is supported for qwen4exp/deepseek41)` |
+| Inference (no `--inspect-gguf`) on `DeepSeek-V4.1-Flash` (`deepseek41`) | exit 1: `hl-runner: unsupported architecture for inference: deepseek41 (only --inspect-gguf is supported for qwen4exp/deepseek41)` |
+| Any tensor type outside `{F32, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K}` on a supported architecture | exit 1: `hl-runner: unsupported quant type for inference: <name> (type <id>) in tensor <name> ...` |
+
+## Zero regression (single-shard, new binary vs baseline built from `main @ e343642`)
+
+| Check | `generated_ids` | Verdict |
+|---|---|---|
+| Single-shard `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16` | `12366, 13, 578, 6864, 315, 9822, 374, 12366, 13, 578, 6864, 315, 9822, 374, 12366, 13` | **16/16 exact**, full output identical excluding timing; `233.88 tok/s` new vs `234.35 tok/s` baseline (shared host) |
+| Single-shard `Qwen3-30B-A3B` 40/8 `--device 0 --split-device 1 --split-layer 40` `P1` 64 tok `f16` | `12095, 13, 576, 6722, 315, 279, 3639, 4180, 374, 6515, ...` | **64/64 exact** vs baseline; `6.44 tok/s` new vs `6.61 tok/s` baseline (shared host, ComfyUI active) |
+| Single-shard `Qwen2.5-7B-Instruct-1M` `--inspect-gguf` | 339 tensors, histogram `F32 141 / Q4_K 169 / Q6_K 29`, `split_count = 1` | PASS |
+| `hl/server.hl` check | `ok: hl/server.hl (102 functions, 0 diagnostics)` | PASS (not modified) |
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl   # ok: 271 functions, 0 diagnostics
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/server.hl   # ok: 102 functions, 0 diagnostics
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+# Read-only inspect (2 shards, 78 GB; 7 shards, 232 GB; single shard)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  /home/cmarin78/AICore/models/strata/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --inspect-gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  /home/cmarin78/AICore/models/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --inspect-gguf
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  /home/cmarin78/Documents/Projects/pi/models/Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf --inspect-gguf
+
+# Single-shard regression
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  /home/cmarin78/Documents/Projects/pi/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf \
+  --prompt P1 --max-tokens 16 --kv-dtype f16 --no-print-prompt
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  /home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf \
+  --prompt P1 --max-tokens 64 --kv-dtype f16 --no-print-prompt \
+  --device 0 --split-device 1 --split-layer 40
+```
+
+## Honest limits
+
+- `std::bytes::from_mmap` caps a single mapping at 64 GiB and the sum of live
+  mappings at 64 GiB on this runtime; `parse_file` keeps each shard that fits
+  in the remaining cumulative budget as a `std::bytes` handle (`shard_mms`)
+  and maps shards exceeding either limit with `std::mmap::open_ro`
+  (`shard_mmap_handles`). A fallback shard consumes no `std::bytes` budget, so
+  later smaller shards can still use `std::bytes` handles: for DeepSeek,
+  idx 0/1/3/6 are `std::bytes` handles and idx 2/4/5 are `std::mmap` handles;
+  for Qwen, idx 0 is a `std::bytes` handle and idx 1 (54.8 GB + 28.8 GB =
+  83.6 GB > 64 GiB) is a `std::mmap` handle. The 110.6 GB DeepSeek shard
+  (`...-00003-of-00007.gguf`) cannot be exposed as a `std::bytes` handle at
+  all, so Phase 39 weight uploads must chunk through a staged host buffer for
+  shards that only have a `std::mmap` handle.
+- Multi-shard **inference** is not enabled in Phase 38: any `shard_count > 1`
+  model fails closed in `runner.hl` even for a supported architecture. Only
+  `--inspect-gguf` exercises the merged tensor table end to end.
+- The oversized-shard header window is capped at 4 MiB; a >64 GiB shard whose
+  metadata + tensor directory exceeds that fails closed with
+  `gguf: shard header exceeds the inspect window`.
+- The entry shard (shard 0) must itself fit `std::bytes::from_mmap` (<= 64 GiB
+  and within the cumulative live-mapping budget); both local models satisfy
+  this (5.7 MB / 54.8 GB). The `std::mmap` window fallback applies only to
+  non-entry shards, because shard 0's full metadata/tokenizer offsets must
+  stay addressable through the entry mapping.
+- No commit or push was made; `hl/.helios` and temp fixtures were removed;
+  zero `hl-runner`/`hl-server` orphans remained after the runs.
+
+---
+
 # Pure Helios (`.hl`) Phase 37 — Early `stop`-String Termination in `--serve-unix` + `n_predict` Alias
 
 A `POST /v1/completions` with `stop: ["."]` and `max_tokens: -1` under

@@ -371,7 +371,8 @@ struct ModelArgs {
     serve_unix: Text,
     no_prefix_cache: Boolean,
     expert_cache_slots: Integer,
-    expert_cache_host_mib: Integer
+    expert_cache_host_mib: Integer,
+    inspect_gguf: Boolean
 }
 
 struct SplitStats {
@@ -10839,6 +10840,7 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let no_prefix_cache = false;
     let expert_cache_slots = 0;
     let expert_cache_host_mib = 0;
+    let inspect_gguf = false;
     let argv = std::env::args();
     let n = std::list::len(argv);
     let i = 0;
@@ -10991,6 +10993,8 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
                 case Ok(v): { expert_cache_host_mib = v; }
                 case Error(e): { return Error(std::text::concat("bad --expert-cache-host-mib: ", e)); }
             }
+        } else if a == "--inspect-gguf" {
+            inspect_gguf = true;
         } else if a == "--device" {
             i = i + 1;
             if i >= n {
@@ -11123,7 +11127,8 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         serve_unix: serve_unix,
         no_prefix_cache: no_prefix_cache,
         expert_cache_slots: expert_cache_slots,
-        expert_cache_host_mib: expert_cache_host_mib
+        expert_cache_host_mib: expert_cache_host_mib,
+        inspect_gguf: inspect_gguf
     });
 }
 
@@ -13591,9 +13596,85 @@ fn batch_scratch_bytes(st: State, chunk: Integer, capacity: Integer) -> Integer 
     return total;
 }
 
+fn quant_inference_supported(gtype: Integer) -> Boolean {
+    return gtype == 0 || gtype == 7 || gtype == 8 || gtype == 12 || gtype == 13 || gtype == 14;
+}
+
+fn first_unsupported_quant(g: gguf::GgufInfo) -> Integer {
+    let i = 0;
+    while i < std::list::len(g.types) {
+        if !quant_inference_supported(g.types[i]) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn inspect_gguf(model_path: Text) -> Result<Text, Text> with fs, time {
+    let t0 = std::datetime::monotonic_ns();
+    let g = gguf::parse_file(model_path)?;
+    let n_tensors = std::list::len(g.names);
+    let type_counts: List<Integer> = std::list::repeat(64, 0);
+    let type_bytes: List<Integer> = std::list::repeat(64, 0);
+    let shard_bytes: List<Integer> = std::list::repeat(g.shard_count, 0);
+    let total_bytes = 0;
+    let i = 0;
+    while i < n_tensors {
+        let t = g.types[i];
+        if t >= 0 && t < 64 {
+            std::list::set(type_counts, t, type_counts[t] + 1);
+            std::list::set(type_bytes, t, type_bytes[t] + g.byte_sizes[i]);
+        }
+        total_bytes = total_bytes + g.byte_sizes[i];
+        let sid = g.shard_ids[i];
+        if sid >= 0 && sid < g.shard_count {
+            std::list::set(shard_bytes, sid, shard_bytes[sid] + g.byte_sizes[i]);
+        }
+        i = i + 1;
+    }
+    print("inspect_gguf: " + model_path);
+    print("architecture: " + g.arch_name);
+    print("context_length: " + std::text::from_int(g.context_length));
+    print("expert_count: " + std::text::from_int(g.n_experts));
+    print("expert_used_count: " + std::text::from_int(g.top_k));
+    print("split_no: " + std::text::from_int(g.split_no));
+    print("split_count: " + std::text::from_int(g.split_count));
+    if g.split_tensors_count >= 0 {
+        print("split_tensors_count: " + std::text::from_int(g.split_tensors_count));
+    } else {
+        print("split_tensors_count: none");
+    }
+    print("shard_count: " + std::text::from_int(g.shard_count));
+    print("shard_table: idx split_no tensors data_offset file_bytes tensor_bytes path");
+    let s = 0;
+    while s < g.shard_count {
+        let line = std::text::from_int(s) + " " + std::text::from_int(s) + " " + std::text::from_int(g.shard_tensor_counts[s]) + " " + std::text::from_int(g.data_offsets[s]) + " " + std::text::from_int(g.shard_file_sizes[s]) + " " + std::text::from_int(shard_bytes[s]) + " " + g.shard_paths[s];
+        print(line);
+        s = s + 1;
+    }
+    print("merged_tensors: " + std::text::from_int(n_tensors));
+    print("tensor_bytes: " + std::text::from_int(total_bytes));
+    print("quant_histogram: quant tensors bytes");
+    let q = 0;
+    while q < 64 {
+        if type_counts[q] > 0 {
+            print(gguf::ggml_type_name(q) + " " + std::text::from_int(type_counts[q]) + " " + std::text::from_int(type_bytes[q]));
+        }
+        q = q + 1;
+    }
+    let ms = std::math::round((std::math::to_real(std::datetime::monotonic_ns() - t0) / 1000000.0) * 1000.0) / 1000.0;
+    print("inspect_ms: " + std::text::from_real(ms));
+    gguf::free_shards(g)?;
+    return Ok("done");
+}
+
 fn run() -> Result<Text, Text> with sys, fs, time, net {
     let args = parse_args()?;
     let model_path = args.model_path;
+    if args.inspect_gguf {
+        return inspect_gguf(model_path);
+    }
     let draft_path = args.draft_path;
     let draft_k = args.draft_k;
     let has_lookup = args.lookup;
@@ -13610,44 +13691,61 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let profile_head = args.profile_head;
     let expert_cache_slots = args.expert_cache_slots;
     let expert_cache_host_mib = args.expert_cache_host_mib;
-    let probe_mm = std::bytes::from_mmap(model_path)?;
-    let probe_g = gguf::parse(probe_mm)?;
+    let probe_g = gguf::parse_file(model_path)?;
+    if probe_g.arch_supported == 0 {
+        let bad_arch = probe_g.arch_name;
+        gguf::free_shards(probe_g)?;
+        return Error("hl-runner: unsupported architecture for inference: " + bad_arch + " (only --inspect-gguf is supported for qwen4exp/deepseek41)");
+    }
+    if probe_g.shard_count > 1 {
+        let nsh = probe_g.shard_count;
+        gguf::free_shards(probe_g)?;
+        return Error("hl-runner: multi-shard inference is not yet supported (split.count = " + std::text::from_int(nsh) + "); use --inspect-gguf");
+    }
+    let bad_q = first_unsupported_quant(probe_g);
+    if bad_q >= 0 {
+        let bq_type = probe_g.types[bad_q];
+        let bq_name = probe_g.names[bad_q];
+        let bq_label = gguf::ggml_type_name(bq_type);
+        gguf::free_shards(probe_g)?;
+        return Error("hl-runner: unsupported quant type for inference: " + bq_label + " (type " + std::text::from_int(bq_type) + ") in tensor " + bq_name + " (supported: F32, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K; use --inspect-gguf)");
+    }
     if expert_cache_slots > 0 {
         if probe_g.arch_moe == 0 {
-            std::bytes::free(probe_mm)?;
+            gguf::free_shards(probe_g)?;
             return Error("--expert-cache-slots is only supported for qwen3moe models");
         }
         if expert_cache_slots < probe_g.top_k {
-            std::bytes::free(probe_mm)?;
+            gguf::free_shards(probe_g)?;
             return Error(std::text::concat("--expert-cache-slots must be >= model top_k (", std::text::concat(std::text::from_int(probe_g.top_k), ")")));
         }
         if expert_cache_slots > probe_g.n_experts {
-            std::bytes::free(probe_mm)?;
+            gguf::free_shards(probe_g)?;
             return Error(std::text::concat("--expert-cache-slots must be <= model n_experts (", std::text::concat(std::text::from_int(probe_g.n_experts), ")")));
         }
     }
     if kv_dtype >= 2 {
         let dt = kv_dtype_label(kv_dtype);
         if probe_g.head_dim % 32 != 0 {
-            std::bytes::free(probe_mm)?;
+            gguf::free_shards(probe_g)?;
             return Error(std::text::concat("--kv-dtype ", std::text::concat(dt, " requires head_dim to be a multiple of 32")));
         }
         if probe_g.kv_dim % 32 != 0 {
-            std::bytes::free(probe_mm)?;
+            gguf::free_shards(probe_g)?;
             return Error(std::text::concat("--kv-dtype ", std::text::concat(dt, " requires kv_dim to be a multiple of 32")));
         }
     }
     if probe_g.arch_qwen35 != 0 {
-        std::bytes::free(probe_mm)?;
+        gguf::free_shards(probe_g)?;
         return q35_run(args);
     }
     if probe_g.arch_gemma4 != 0 {
-        std::bytes::free(probe_mm)?;
+        gguf::free_shards(probe_g)?;
         return g4_run(args);
     }
     let is_moe = probe_g.arch_moe;
     if is_moe != 0 && args.lookup {
-        std::bytes::free(probe_mm)?;
+        gguf::free_shards(probe_g)?;
         return Error("--lookup is not supported with qwen3moe split");
     }
     let n_layer_total = probe_g.n_layer;
@@ -13678,7 +13776,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         if expert_cache_host_mib > 0 {
             host_budget_total = expert_cache_host_mib * 1048576;
             if host_budget_total > host_limit_bytes {
-                std::bytes::free(probe_mm)?;
+                gguf::free_shards(probe_g)?;
                 let max_mib = host_limit_bytes / 1048576;
                 return Error(std::text::concat("--expert-cache-host-mib exceeds the Helios std::bytes live-buffer limit (max ", std::text::concat(std::text::from_int(max_mib), " MiB for this model)")));
             }
@@ -13707,7 +13805,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         if std::text::length(ptext) == 0 {
             return Error("prompt text is empty");
         }
-        let tok_static = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
+        let tok_static = tc_build(probe_g.shard_mms[0], probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
         static_prompt = tc_encode(tok_static, ptext)?;
     }
     let pname_trim = std::text::to_lower(std::text::trim(args.prompt_name));
@@ -13722,7 +13820,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             target = 3072;
         }
         if probe_g.arch_llama != 0 {
-            let tok_llama = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
+            let tok_llama = tc_build(probe_g.shard_mms[0], probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
             prompt = needle_prompt_ids_llama(tok_llama, target)?;
         } else {
             prompt = needle_prompt_ids(target);
@@ -13738,7 +13836,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             } else {
                 return Error("unknown --prompt (use P1 or P2)");
             }
-            let tok_llama = tc_build(probe_mm, probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
+            let tok_llama = tc_build(probe_g.shard_mms[0], probe_g.metadata_count, probe_g.token_offsets, probe_g.arch_llama)?;
             base_prompt = tc_encode(tok_llama, ptext_llama)?;
         } else {
             base_prompt = prompt_ids_for(args.prompt_name)?;
@@ -13756,7 +13854,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
             prompt = base_prompt;
         }
     }
-    std::bytes::free(probe_mm)?;
+    gguf::free_shards(probe_g)?;
     let prompt_len = std::list::len(prompt);
     let positions = 32;
     if serve_mode {

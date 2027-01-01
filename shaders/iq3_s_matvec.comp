@@ -1,0 +1,348 @@
+// IQ3_S quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
+//
+// Weight layout uploaded to the device: raw GGUF IQ3_S blocks (110 bytes per
+// 256-element block, zero repack, zero per-block padding):
+//   bytes   0..1   : f16 block scale d (little-endian IEEE binary16)
+//   bytes   2..65  : qs[64]   (8 sub-blocks x 8 bytes of grid-index low bytes)
+//   bytes  66..73  : qh[8]    (high bit 8 of the 9-bit grid index, 1 byte/sub-block)
+//   bytes  74..105 : signs[32] (4 sign bytes per sub-block, bit j = sign of element j)
+//   bytes 106..109 : scales[4] (one byte per pair of sub-blocks: low nibble =
+//                     first sub-block, high nibble = second sub-block; the
+//                     sub-block scale is d * (1 + 2 * nibble))
+// Dequant mapping (exactly ggml-quants.c dequantize_row_iq3_s): sub-block
+// s = 2p + h (p = 0..3, h = 0..1) covers elements s*32 .. s*32+31. For
+// l = 0..3 and j = 0..3:
+//   grid1 = iq3s_grid[qs[p*16 + h*8 + 2l]   | ((qh[2p+h] << (8-2l)) & 256)]
+//   grid2 = iq3s_grid[qs[p*16 + h*8 + 2l+1] | ((qh[2p+h] << (7-2l)) & 256)]
+//   element s*32 + l*8 + j     = db * grid1.byte[j] * sign(signs[p*8+h*4+l], j)
+//   element s*32 + l*8 + 4 + j = db * grid2.byte[j] * sign(signs[p*8+h*4+l], j+4)
+// The 110-byte raw stride is byte-extracted with `load_u8` / `load_u16_even`
+// over the `uint` view; the host upload pads the tail to the next 4-byte
+// boundary with zeroes. `iq3_s_grid` (512 uint32 entries) lives in shared
+// memory, initialized once per workgroup from the const table below via a
+// constant-case extractor (zero descriptor bindings, zero host uploads, no
+// per-invocation private-array copy).
+//
+// Thread mapping: one 256-invocation workgroup computes 8 rows, one 32-lane
+// warp per row. A 32-lane warp covers one whole 256-element block per
+// iteration: lane `s = lane >> 2` selects the sub-block (0..7) and `l =
+// lane & 3` selects the 8-element group inside it; each lane decodes two
+// grid quads (8 weights) and accumulates two vec4 activation dots. The 32
+// lane partials are reduced with a shared-memory tree (Vulkan 1.0
+// compatible, no subgroup ops).
+//
+// Bindings:
+//   0 weights  (raw GGUF IQ3_S bytes viewed as u32 words, tail padded to 4 B)
+//   1 x        (f32[cols] viewed as vec4)
+//   2 y        (f32[rows])
+//   3 bias     (f32[rows], only read when flags & 1)
+//   4 residual (f32[rows], only read when flags & 2)
+//
+// Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
+// Host dispatch grid: ceil(rows / 8) workgroups of 256 invocations.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint flags;
+    uint pad;
+} p;
+
+const uint IQ3S_GRID[512] = uint[512](
+    0x01010101u, 0x01010103u, 0x01010105u, 0x0101010bu, 0x0101010fu, 0x01010301u, 0x01010303u, 0x01010305u,
+    0x01010309u, 0x0101030du, 0x01010501u, 0x01010503u, 0x0101050bu, 0x01010707u, 0x01010901u, 0x01010905u,
+    0x0101090bu, 0x0101090fu, 0x01010b03u, 0x01010b07u, 0x01010d01u, 0x01010d05u, 0x01010f03u, 0x01010f09u,
+    0x01010f0fu, 0x01030101u, 0x01030103u, 0x01030105u, 0x01030109u, 0x01030301u, 0x01030303u, 0x0103030bu,
+    0x01030501u, 0x01030507u, 0x0103050fu, 0x01030703u, 0x0103070bu, 0x01030909u, 0x01030d03u, 0x01030d0bu,
+    0x01030f05u, 0x01050101u, 0x01050103u, 0x0105010bu, 0x0105010fu, 0x01050301u, 0x01050307u, 0x0105030du,
+    0x01050503u, 0x0105050bu, 0x01050701u, 0x01050709u, 0x01050905u, 0x0105090bu, 0x0105090fu, 0x01050b03u,
+    0x01050b07u, 0x01050f01u, 0x01050f07u, 0x01070107u, 0x01070303u, 0x0107030bu, 0x01070501u, 0x01070505u,
+    0x01070703u, 0x01070707u, 0x0107070du, 0x01070909u, 0x01070b01u, 0x01070b05u, 0x01070d0fu, 0x01070f03u,
+    0x01070f0bu, 0x01090101u, 0x01090307u, 0x0109030fu, 0x01090503u, 0x01090509u, 0x01090705u, 0x01090901u,
+    0x01090907u, 0x01090b03u, 0x01090f01u, 0x010b0105u, 0x010b0109u, 0x010b0501u, 0x010b0505u, 0x010b050du,
+    0x010b0707u, 0x010b0903u, 0x010b090bu, 0x010b090fu, 0x010b0d0du, 0x010b0f07u, 0x010d010du, 0x010d0303u,
+    0x010d0307u, 0x010d0703u, 0x010d0b05u, 0x010d0f03u, 0x010f0101u, 0x010f0105u, 0x010f0109u, 0x010f0501u,
+    0x010f0505u, 0x010f050du, 0x010f0707u, 0x010f0b01u, 0x010f0b09u, 0x03010101u, 0x03010103u, 0x03010105u,
+    0x03010109u, 0x03010301u, 0x03010303u, 0x03010307u, 0x0301030bu, 0x0301030fu, 0x03010501u, 0x03010505u,
+    0x03010703u, 0x03010709u, 0x0301070du, 0x03010b09u, 0x03010b0du, 0x03010d03u, 0x03010f05u, 0x03030101u,
+    0x03030103u, 0x03030107u, 0x0303010du, 0x03030301u, 0x03030309u, 0x03030503u, 0x03030701u, 0x03030707u,
+    0x03030903u, 0x03030b01u, 0x03030b05u, 0x03030f01u, 0x03030f0du, 0x03050101u, 0x03050305u, 0x0305030bu,
+    0x0305030fu, 0x03050501u, 0x03050509u, 0x03050705u, 0x03050901u, 0x03050907u, 0x03050b0bu, 0x03050d01u,
+    0x03050f05u, 0x03070103u, 0x03070109u, 0x0307010fu, 0x03070301u, 0x03070307u, 0x03070503u, 0x0307050fu,
+    0x03070701u, 0x03070709u, 0x03070903u, 0x03070d05u, 0x03070f01u, 0x03090107u, 0x0309010bu, 0x03090305u,
+    0x03090309u, 0x03090703u, 0x03090707u, 0x03090905u, 0x0309090du, 0x03090b01u, 0x03090b09u, 0x030b0103u,
+    0x030b0301u, 0x030b0307u, 0x030b0503u, 0x030b0701u, 0x030b0705u, 0x030b0b03u, 0x030d0501u, 0x030d0509u,
+    0x030d050fu, 0x030d0909u, 0x030d090du, 0x030f0103u, 0x030f0107u, 0x030f0301u, 0x030f0305u, 0x030f0503u,
+    0x030f070bu, 0x030f0903u, 0x030f0d05u, 0x030f0f01u, 0x05010101u, 0x05010103u, 0x05010107u, 0x0501010bu,
+    0x0501010fu, 0x05010301u, 0x05010305u, 0x05010309u, 0x0501030du, 0x05010503u, 0x05010507u, 0x0501050fu,
+    0x05010701u, 0x05010705u, 0x05010903u, 0x05010907u, 0x0501090bu, 0x05010b01u, 0x05010b05u, 0x05010d0fu,
+    0x05010f01u, 0x05010f07u, 0x05010f0bu, 0x05030101u, 0x05030105u, 0x05030301u, 0x05030307u, 0x0503030fu,
+    0x05030505u, 0x0503050bu, 0x05030703u, 0x05030709u, 0x05030905u, 0x05030b03u, 0x05050103u, 0x05050109u,
+    0x0505010fu, 0x05050503u, 0x05050507u, 0x05050701u, 0x0505070fu, 0x05050903u, 0x05050b07u, 0x05050b0fu,
+    0x05050f03u, 0x05050f09u, 0x05070101u, 0x05070105u, 0x0507010bu, 0x05070303u, 0x05070505u, 0x05070509u,
+    0x05070703u, 0x05070707u, 0x05070905u, 0x05070b01u, 0x05070d0du, 0x05090103u, 0x0509010fu, 0x05090501u,
+    0x05090507u, 0x05090705u, 0x0509070bu, 0x05090903u, 0x05090f05u, 0x05090f0bu, 0x050b0109u, 0x050b0303u,
+    0x050b0505u, 0x050b070fu, 0x050b0901u, 0x050b0b07u, 0x050b0f01u, 0x050d0101u, 0x050d0105u, 0x050d010fu,
+    0x050d0503u, 0x050d0b0bu, 0x050d0d03u, 0x050f010bu, 0x050f0303u, 0x050f050du, 0x050f0701u, 0x050f0907u,
+    0x050f0b01u, 0x07010105u, 0x07010303u, 0x07010307u, 0x0701030bu, 0x0701030fu, 0x07010505u, 0x07010703u,
+    0x07010707u, 0x0701070bu, 0x07010905u, 0x07010909u, 0x0701090fu, 0x07010b03u, 0x07010d07u, 0x07010f03u,
+    0x07030103u, 0x07030107u, 0x0703010bu, 0x07030309u, 0x07030503u, 0x07030507u, 0x07030901u, 0x07030d01u,
+    0x07030f05u, 0x07030f0du, 0x07050101u, 0x07050305u, 0x07050501u, 0x07050705u, 0x07050709u, 0x07050b01u,
+    0x07070103u, 0x07070301u, 0x07070309u, 0x07070503u, 0x07070507u, 0x0707050fu, 0x07070701u, 0x07070903u,
+    0x07070907u, 0x0707090fu, 0x07070b0bu, 0x07070f07u, 0x07090107u, 0x07090303u, 0x0709030du, 0x07090505u,
+    0x07090703u, 0x07090b05u, 0x07090d01u, 0x07090d09u, 0x070b0103u, 0x070b0301u, 0x070b0305u, 0x070b050bu,
+    0x070b0705u, 0x070b0909u, 0x070b0b0du, 0x070b0f07u, 0x070d030du, 0x070d0903u, 0x070f0103u, 0x070f0107u,
+    0x070f0501u, 0x070f0505u, 0x070f070bu, 0x09010101u, 0x09010109u, 0x09010305u, 0x09010501u, 0x09010509u,
+    0x0901050fu, 0x09010705u, 0x09010903u, 0x09010b01u, 0x09010f01u, 0x09030105u, 0x0903010fu, 0x09030303u,
+    0x09030307u, 0x09030505u, 0x09030701u, 0x0903070bu, 0x09030907u, 0x09030b03u, 0x09030b0bu, 0x09050103u,
+    0x09050107u, 0x09050301u, 0x0905030bu, 0x09050503u, 0x09050707u, 0x09050901u, 0x09050b0fu, 0x09050d05u,
+    0x09050f01u, 0x09070109u, 0x09070303u, 0x09070307u, 0x09070501u, 0x09070505u, 0x09070703u, 0x0907070bu,
+    0x09090101u, 0x09090105u, 0x09090509u, 0x0909070fu, 0x09090901u, 0x09090f03u, 0x090b010bu, 0x090b010fu,
+    0x090b0503u, 0x090b0d05u, 0x090d0307u, 0x090d0709u, 0x090d0d01u, 0x090f0301u, 0x090f030bu, 0x090f0701u,
+    0x090f0907u, 0x090f0b03u, 0x0b010105u, 0x0b010301u, 0x0b010309u, 0x0b010505u, 0x0b010901u, 0x0b010909u,
+    0x0b01090fu, 0x0b010b05u, 0x0b010d0du, 0x0b010f09u, 0x0b030103u, 0x0b030107u, 0x0b03010bu, 0x0b030305u,
+    0x0b030503u, 0x0b030705u, 0x0b030f05u, 0x0b050101u, 0x0b050303u, 0x0b050507u, 0x0b050701u, 0x0b05070du,
+    0x0b050b07u, 0x0b070105u, 0x0b07010fu, 0x0b070301u, 0x0b07050fu, 0x0b070909u, 0x0b070b03u, 0x0b070d0bu,
+    0x0b070f07u, 0x0b090103u, 0x0b090109u, 0x0b090501u, 0x0b090705u, 0x0b09090du, 0x0b0b0305u, 0x0b0b050du,
+    0x0b0b0b03u, 0x0b0b0b07u, 0x0b0d0905u, 0x0b0f0105u, 0x0b0f0109u, 0x0b0f0505u, 0x0d010303u, 0x0d010307u,
+    0x0d01030bu, 0x0d010703u, 0x0d010707u, 0x0d010d01u, 0x0d030101u, 0x0d030501u, 0x0d03050fu, 0x0d030d09u,
+    0x0d050305u, 0x0d050709u, 0x0d050905u, 0x0d050b0bu, 0x0d050d05u, 0x0d050f01u, 0x0d070101u, 0x0d070309u,
+    0x0d070503u, 0x0d070901u, 0x0d09050bu, 0x0d090907u, 0x0d090d05u, 0x0d0b0101u, 0x0d0b0107u, 0x0d0b0709u,
+    0x0d0b0d01u, 0x0d0d010bu, 0x0d0d0901u, 0x0d0f0303u, 0x0d0f0307u, 0x0f010101u, 0x0f010109u, 0x0f01010fu,
+    0x0f010501u, 0x0f010505u, 0x0f01070du, 0x0f010901u, 0x0f010b09u, 0x0f010d05u, 0x0f030105u, 0x0f030303u,
+    0x0f030509u, 0x0f030907u, 0x0f03090bu, 0x0f050103u, 0x0f050109u, 0x0f050301u, 0x0f05030du, 0x0f050503u,
+    0x0f050701u, 0x0f050b03u, 0x0f070105u, 0x0f070705u, 0x0f07070bu, 0x0f070b07u, 0x0f090103u, 0x0f09010bu,
+    0x0f090307u, 0x0f090501u, 0x0f090b01u, 0x0f0b0505u, 0x0f0b0905u, 0x0f0d0105u, 0x0f0d0703u, 0x0f0f0101u
+);
+
+shared uint s_grid[512];
+shared float partial[256];
+
+uvec4 grid4(uint i) {
+    switch (i) {
+        case 0u: return uvec4(IQ3S_GRID[0u], IQ3S_GRID[1u], IQ3S_GRID[2u], IQ3S_GRID[3u]);
+        case 1u: return uvec4(IQ3S_GRID[4u], IQ3S_GRID[5u], IQ3S_GRID[6u], IQ3S_GRID[7u]);
+        case 2u: return uvec4(IQ3S_GRID[8u], IQ3S_GRID[9u], IQ3S_GRID[10u], IQ3S_GRID[11u]);
+        case 3u: return uvec4(IQ3S_GRID[12u], IQ3S_GRID[13u], IQ3S_GRID[14u], IQ3S_GRID[15u]);
+        case 4u: return uvec4(IQ3S_GRID[16u], IQ3S_GRID[17u], IQ3S_GRID[18u], IQ3S_GRID[19u]);
+        case 5u: return uvec4(IQ3S_GRID[20u], IQ3S_GRID[21u], IQ3S_GRID[22u], IQ3S_GRID[23u]);
+        case 6u: return uvec4(IQ3S_GRID[24u], IQ3S_GRID[25u], IQ3S_GRID[26u], IQ3S_GRID[27u]);
+        case 7u: return uvec4(IQ3S_GRID[28u], IQ3S_GRID[29u], IQ3S_GRID[30u], IQ3S_GRID[31u]);
+        case 8u: return uvec4(IQ3S_GRID[32u], IQ3S_GRID[33u], IQ3S_GRID[34u], IQ3S_GRID[35u]);
+        case 9u: return uvec4(IQ3S_GRID[36u], IQ3S_GRID[37u], IQ3S_GRID[38u], IQ3S_GRID[39u]);
+        case 10u: return uvec4(IQ3S_GRID[40u], IQ3S_GRID[41u], IQ3S_GRID[42u], IQ3S_GRID[43u]);
+        case 11u: return uvec4(IQ3S_GRID[44u], IQ3S_GRID[45u], IQ3S_GRID[46u], IQ3S_GRID[47u]);
+        case 12u: return uvec4(IQ3S_GRID[48u], IQ3S_GRID[49u], IQ3S_GRID[50u], IQ3S_GRID[51u]);
+        case 13u: return uvec4(IQ3S_GRID[52u], IQ3S_GRID[53u], IQ3S_GRID[54u], IQ3S_GRID[55u]);
+        case 14u: return uvec4(IQ3S_GRID[56u], IQ3S_GRID[57u], IQ3S_GRID[58u], IQ3S_GRID[59u]);
+        case 15u: return uvec4(IQ3S_GRID[60u], IQ3S_GRID[61u], IQ3S_GRID[62u], IQ3S_GRID[63u]);
+        case 16u: return uvec4(IQ3S_GRID[64u], IQ3S_GRID[65u], IQ3S_GRID[66u], IQ3S_GRID[67u]);
+        case 17u: return uvec4(IQ3S_GRID[68u], IQ3S_GRID[69u], IQ3S_GRID[70u], IQ3S_GRID[71u]);
+        case 18u: return uvec4(IQ3S_GRID[72u], IQ3S_GRID[73u], IQ3S_GRID[74u], IQ3S_GRID[75u]);
+        case 19u: return uvec4(IQ3S_GRID[76u], IQ3S_GRID[77u], IQ3S_GRID[78u], IQ3S_GRID[79u]);
+        case 20u: return uvec4(IQ3S_GRID[80u], IQ3S_GRID[81u], IQ3S_GRID[82u], IQ3S_GRID[83u]);
+        case 21u: return uvec4(IQ3S_GRID[84u], IQ3S_GRID[85u], IQ3S_GRID[86u], IQ3S_GRID[87u]);
+        case 22u: return uvec4(IQ3S_GRID[88u], IQ3S_GRID[89u], IQ3S_GRID[90u], IQ3S_GRID[91u]);
+        case 23u: return uvec4(IQ3S_GRID[92u], IQ3S_GRID[93u], IQ3S_GRID[94u], IQ3S_GRID[95u]);
+        case 24u: return uvec4(IQ3S_GRID[96u], IQ3S_GRID[97u], IQ3S_GRID[98u], IQ3S_GRID[99u]);
+        case 25u: return uvec4(IQ3S_GRID[100u], IQ3S_GRID[101u], IQ3S_GRID[102u], IQ3S_GRID[103u]);
+        case 26u: return uvec4(IQ3S_GRID[104u], IQ3S_GRID[105u], IQ3S_GRID[106u], IQ3S_GRID[107u]);
+        case 27u: return uvec4(IQ3S_GRID[108u], IQ3S_GRID[109u], IQ3S_GRID[110u], IQ3S_GRID[111u]);
+        case 28u: return uvec4(IQ3S_GRID[112u], IQ3S_GRID[113u], IQ3S_GRID[114u], IQ3S_GRID[115u]);
+        case 29u: return uvec4(IQ3S_GRID[116u], IQ3S_GRID[117u], IQ3S_GRID[118u], IQ3S_GRID[119u]);
+        case 30u: return uvec4(IQ3S_GRID[120u], IQ3S_GRID[121u], IQ3S_GRID[122u], IQ3S_GRID[123u]);
+        case 31u: return uvec4(IQ3S_GRID[124u], IQ3S_GRID[125u], IQ3S_GRID[126u], IQ3S_GRID[127u]);
+        case 32u: return uvec4(IQ3S_GRID[128u], IQ3S_GRID[129u], IQ3S_GRID[130u], IQ3S_GRID[131u]);
+        case 33u: return uvec4(IQ3S_GRID[132u], IQ3S_GRID[133u], IQ3S_GRID[134u], IQ3S_GRID[135u]);
+        case 34u: return uvec4(IQ3S_GRID[136u], IQ3S_GRID[137u], IQ3S_GRID[138u], IQ3S_GRID[139u]);
+        case 35u: return uvec4(IQ3S_GRID[140u], IQ3S_GRID[141u], IQ3S_GRID[142u], IQ3S_GRID[143u]);
+        case 36u: return uvec4(IQ3S_GRID[144u], IQ3S_GRID[145u], IQ3S_GRID[146u], IQ3S_GRID[147u]);
+        case 37u: return uvec4(IQ3S_GRID[148u], IQ3S_GRID[149u], IQ3S_GRID[150u], IQ3S_GRID[151u]);
+        case 38u: return uvec4(IQ3S_GRID[152u], IQ3S_GRID[153u], IQ3S_GRID[154u], IQ3S_GRID[155u]);
+        case 39u: return uvec4(IQ3S_GRID[156u], IQ3S_GRID[157u], IQ3S_GRID[158u], IQ3S_GRID[159u]);
+        case 40u: return uvec4(IQ3S_GRID[160u], IQ3S_GRID[161u], IQ3S_GRID[162u], IQ3S_GRID[163u]);
+        case 41u: return uvec4(IQ3S_GRID[164u], IQ3S_GRID[165u], IQ3S_GRID[166u], IQ3S_GRID[167u]);
+        case 42u: return uvec4(IQ3S_GRID[168u], IQ3S_GRID[169u], IQ3S_GRID[170u], IQ3S_GRID[171u]);
+        case 43u: return uvec4(IQ3S_GRID[172u], IQ3S_GRID[173u], IQ3S_GRID[174u], IQ3S_GRID[175u]);
+        case 44u: return uvec4(IQ3S_GRID[176u], IQ3S_GRID[177u], IQ3S_GRID[178u], IQ3S_GRID[179u]);
+        case 45u: return uvec4(IQ3S_GRID[180u], IQ3S_GRID[181u], IQ3S_GRID[182u], IQ3S_GRID[183u]);
+        case 46u: return uvec4(IQ3S_GRID[184u], IQ3S_GRID[185u], IQ3S_GRID[186u], IQ3S_GRID[187u]);
+        case 47u: return uvec4(IQ3S_GRID[188u], IQ3S_GRID[189u], IQ3S_GRID[190u], IQ3S_GRID[191u]);
+        case 48u: return uvec4(IQ3S_GRID[192u], IQ3S_GRID[193u], IQ3S_GRID[194u], IQ3S_GRID[195u]);
+        case 49u: return uvec4(IQ3S_GRID[196u], IQ3S_GRID[197u], IQ3S_GRID[198u], IQ3S_GRID[199u]);
+        case 50u: return uvec4(IQ3S_GRID[200u], IQ3S_GRID[201u], IQ3S_GRID[202u], IQ3S_GRID[203u]);
+        case 51u: return uvec4(IQ3S_GRID[204u], IQ3S_GRID[205u], IQ3S_GRID[206u], IQ3S_GRID[207u]);
+        case 52u: return uvec4(IQ3S_GRID[208u], IQ3S_GRID[209u], IQ3S_GRID[210u], IQ3S_GRID[211u]);
+        case 53u: return uvec4(IQ3S_GRID[212u], IQ3S_GRID[213u], IQ3S_GRID[214u], IQ3S_GRID[215u]);
+        case 54u: return uvec4(IQ3S_GRID[216u], IQ3S_GRID[217u], IQ3S_GRID[218u], IQ3S_GRID[219u]);
+        case 55u: return uvec4(IQ3S_GRID[220u], IQ3S_GRID[221u], IQ3S_GRID[222u], IQ3S_GRID[223u]);
+        case 56u: return uvec4(IQ3S_GRID[224u], IQ3S_GRID[225u], IQ3S_GRID[226u], IQ3S_GRID[227u]);
+        case 57u: return uvec4(IQ3S_GRID[228u], IQ3S_GRID[229u], IQ3S_GRID[230u], IQ3S_GRID[231u]);
+        case 58u: return uvec4(IQ3S_GRID[232u], IQ3S_GRID[233u], IQ3S_GRID[234u], IQ3S_GRID[235u]);
+        case 59u: return uvec4(IQ3S_GRID[236u], IQ3S_GRID[237u], IQ3S_GRID[238u], IQ3S_GRID[239u]);
+        case 60u: return uvec4(IQ3S_GRID[240u], IQ3S_GRID[241u], IQ3S_GRID[242u], IQ3S_GRID[243u]);
+        case 61u: return uvec4(IQ3S_GRID[244u], IQ3S_GRID[245u], IQ3S_GRID[246u], IQ3S_GRID[247u]);
+        case 62u: return uvec4(IQ3S_GRID[248u], IQ3S_GRID[249u], IQ3S_GRID[250u], IQ3S_GRID[251u]);
+        case 63u: return uvec4(IQ3S_GRID[252u], IQ3S_GRID[253u], IQ3S_GRID[254u], IQ3S_GRID[255u]);
+        case 64u: return uvec4(IQ3S_GRID[256u], IQ3S_GRID[257u], IQ3S_GRID[258u], IQ3S_GRID[259u]);
+        case 65u: return uvec4(IQ3S_GRID[260u], IQ3S_GRID[261u], IQ3S_GRID[262u], IQ3S_GRID[263u]);
+        case 66u: return uvec4(IQ3S_GRID[264u], IQ3S_GRID[265u], IQ3S_GRID[266u], IQ3S_GRID[267u]);
+        case 67u: return uvec4(IQ3S_GRID[268u], IQ3S_GRID[269u], IQ3S_GRID[270u], IQ3S_GRID[271u]);
+        case 68u: return uvec4(IQ3S_GRID[272u], IQ3S_GRID[273u], IQ3S_GRID[274u], IQ3S_GRID[275u]);
+        case 69u: return uvec4(IQ3S_GRID[276u], IQ3S_GRID[277u], IQ3S_GRID[278u], IQ3S_GRID[279u]);
+        case 70u: return uvec4(IQ3S_GRID[280u], IQ3S_GRID[281u], IQ3S_GRID[282u], IQ3S_GRID[283u]);
+        case 71u: return uvec4(IQ3S_GRID[284u], IQ3S_GRID[285u], IQ3S_GRID[286u], IQ3S_GRID[287u]);
+        case 72u: return uvec4(IQ3S_GRID[288u], IQ3S_GRID[289u], IQ3S_GRID[290u], IQ3S_GRID[291u]);
+        case 73u: return uvec4(IQ3S_GRID[292u], IQ3S_GRID[293u], IQ3S_GRID[294u], IQ3S_GRID[295u]);
+        case 74u: return uvec4(IQ3S_GRID[296u], IQ3S_GRID[297u], IQ3S_GRID[298u], IQ3S_GRID[299u]);
+        case 75u: return uvec4(IQ3S_GRID[300u], IQ3S_GRID[301u], IQ3S_GRID[302u], IQ3S_GRID[303u]);
+        case 76u: return uvec4(IQ3S_GRID[304u], IQ3S_GRID[305u], IQ3S_GRID[306u], IQ3S_GRID[307u]);
+        case 77u: return uvec4(IQ3S_GRID[308u], IQ3S_GRID[309u], IQ3S_GRID[310u], IQ3S_GRID[311u]);
+        case 78u: return uvec4(IQ3S_GRID[312u], IQ3S_GRID[313u], IQ3S_GRID[314u], IQ3S_GRID[315u]);
+        case 79u: return uvec4(IQ3S_GRID[316u], IQ3S_GRID[317u], IQ3S_GRID[318u], IQ3S_GRID[319u]);
+        case 80u: return uvec4(IQ3S_GRID[320u], IQ3S_GRID[321u], IQ3S_GRID[322u], IQ3S_GRID[323u]);
+        case 81u: return uvec4(IQ3S_GRID[324u], IQ3S_GRID[325u], IQ3S_GRID[326u], IQ3S_GRID[327u]);
+        case 82u: return uvec4(IQ3S_GRID[328u], IQ3S_GRID[329u], IQ3S_GRID[330u], IQ3S_GRID[331u]);
+        case 83u: return uvec4(IQ3S_GRID[332u], IQ3S_GRID[333u], IQ3S_GRID[334u], IQ3S_GRID[335u]);
+        case 84u: return uvec4(IQ3S_GRID[336u], IQ3S_GRID[337u], IQ3S_GRID[338u], IQ3S_GRID[339u]);
+        case 85u: return uvec4(IQ3S_GRID[340u], IQ3S_GRID[341u], IQ3S_GRID[342u], IQ3S_GRID[343u]);
+        case 86u: return uvec4(IQ3S_GRID[344u], IQ3S_GRID[345u], IQ3S_GRID[346u], IQ3S_GRID[347u]);
+        case 87u: return uvec4(IQ3S_GRID[348u], IQ3S_GRID[349u], IQ3S_GRID[350u], IQ3S_GRID[351u]);
+        case 88u: return uvec4(IQ3S_GRID[352u], IQ3S_GRID[353u], IQ3S_GRID[354u], IQ3S_GRID[355u]);
+        case 89u: return uvec4(IQ3S_GRID[356u], IQ3S_GRID[357u], IQ3S_GRID[358u], IQ3S_GRID[359u]);
+        case 90u: return uvec4(IQ3S_GRID[360u], IQ3S_GRID[361u], IQ3S_GRID[362u], IQ3S_GRID[363u]);
+        case 91u: return uvec4(IQ3S_GRID[364u], IQ3S_GRID[365u], IQ3S_GRID[366u], IQ3S_GRID[367u]);
+        case 92u: return uvec4(IQ3S_GRID[368u], IQ3S_GRID[369u], IQ3S_GRID[370u], IQ3S_GRID[371u]);
+        case 93u: return uvec4(IQ3S_GRID[372u], IQ3S_GRID[373u], IQ3S_GRID[374u], IQ3S_GRID[375u]);
+        case 94u: return uvec4(IQ3S_GRID[376u], IQ3S_GRID[377u], IQ3S_GRID[378u], IQ3S_GRID[379u]);
+        case 95u: return uvec4(IQ3S_GRID[380u], IQ3S_GRID[381u], IQ3S_GRID[382u], IQ3S_GRID[383u]);
+        case 96u: return uvec4(IQ3S_GRID[384u], IQ3S_GRID[385u], IQ3S_GRID[386u], IQ3S_GRID[387u]);
+        case 97u: return uvec4(IQ3S_GRID[388u], IQ3S_GRID[389u], IQ3S_GRID[390u], IQ3S_GRID[391u]);
+        case 98u: return uvec4(IQ3S_GRID[392u], IQ3S_GRID[393u], IQ3S_GRID[394u], IQ3S_GRID[395u]);
+        case 99u: return uvec4(IQ3S_GRID[396u], IQ3S_GRID[397u], IQ3S_GRID[398u], IQ3S_GRID[399u]);
+        case 100u: return uvec4(IQ3S_GRID[400u], IQ3S_GRID[401u], IQ3S_GRID[402u], IQ3S_GRID[403u]);
+        case 101u: return uvec4(IQ3S_GRID[404u], IQ3S_GRID[405u], IQ3S_GRID[406u], IQ3S_GRID[407u]);
+        case 102u: return uvec4(IQ3S_GRID[408u], IQ3S_GRID[409u], IQ3S_GRID[410u], IQ3S_GRID[411u]);
+        case 103u: return uvec4(IQ3S_GRID[412u], IQ3S_GRID[413u], IQ3S_GRID[414u], IQ3S_GRID[415u]);
+        case 104u: return uvec4(IQ3S_GRID[416u], IQ3S_GRID[417u], IQ3S_GRID[418u], IQ3S_GRID[419u]);
+        case 105u: return uvec4(IQ3S_GRID[420u], IQ3S_GRID[421u], IQ3S_GRID[422u], IQ3S_GRID[423u]);
+        case 106u: return uvec4(IQ3S_GRID[424u], IQ3S_GRID[425u], IQ3S_GRID[426u], IQ3S_GRID[427u]);
+        case 107u: return uvec4(IQ3S_GRID[428u], IQ3S_GRID[429u], IQ3S_GRID[430u], IQ3S_GRID[431u]);
+        case 108u: return uvec4(IQ3S_GRID[432u], IQ3S_GRID[433u], IQ3S_GRID[434u], IQ3S_GRID[435u]);
+        case 109u: return uvec4(IQ3S_GRID[436u], IQ3S_GRID[437u], IQ3S_GRID[438u], IQ3S_GRID[439u]);
+        case 110u: return uvec4(IQ3S_GRID[440u], IQ3S_GRID[441u], IQ3S_GRID[442u], IQ3S_GRID[443u]);
+        case 111u: return uvec4(IQ3S_GRID[444u], IQ3S_GRID[445u], IQ3S_GRID[446u], IQ3S_GRID[447u]);
+        case 112u: return uvec4(IQ3S_GRID[448u], IQ3S_GRID[449u], IQ3S_GRID[450u], IQ3S_GRID[451u]);
+        case 113u: return uvec4(IQ3S_GRID[452u], IQ3S_GRID[453u], IQ3S_GRID[454u], IQ3S_GRID[455u]);
+        case 114u: return uvec4(IQ3S_GRID[456u], IQ3S_GRID[457u], IQ3S_GRID[458u], IQ3S_GRID[459u]);
+        case 115u: return uvec4(IQ3S_GRID[460u], IQ3S_GRID[461u], IQ3S_GRID[462u], IQ3S_GRID[463u]);
+        case 116u: return uvec4(IQ3S_GRID[464u], IQ3S_GRID[465u], IQ3S_GRID[466u], IQ3S_GRID[467u]);
+        case 117u: return uvec4(IQ3S_GRID[468u], IQ3S_GRID[469u], IQ3S_GRID[470u], IQ3S_GRID[471u]);
+        case 118u: return uvec4(IQ3S_GRID[472u], IQ3S_GRID[473u], IQ3S_GRID[474u], IQ3S_GRID[475u]);
+        case 119u: return uvec4(IQ3S_GRID[476u], IQ3S_GRID[477u], IQ3S_GRID[478u], IQ3S_GRID[479u]);
+        case 120u: return uvec4(IQ3S_GRID[480u], IQ3S_GRID[481u], IQ3S_GRID[482u], IQ3S_GRID[483u]);
+        case 121u: return uvec4(IQ3S_GRID[484u], IQ3S_GRID[485u], IQ3S_GRID[486u], IQ3S_GRID[487u]);
+        case 122u: return uvec4(IQ3S_GRID[488u], IQ3S_GRID[489u], IQ3S_GRID[490u], IQ3S_GRID[491u]);
+        case 123u: return uvec4(IQ3S_GRID[492u], IQ3S_GRID[493u], IQ3S_GRID[494u], IQ3S_GRID[495u]);
+        case 124u: return uvec4(IQ3S_GRID[496u], IQ3S_GRID[497u], IQ3S_GRID[498u], IQ3S_GRID[499u]);
+        case 125u: return uvec4(IQ3S_GRID[500u], IQ3S_GRID[501u], IQ3S_GRID[502u], IQ3S_GRID[503u]);
+        case 126u: return uvec4(IQ3S_GRID[504u], IQ3S_GRID[505u], IQ3S_GRID[506u], IQ3S_GRID[507u]);
+        case 127u: return uvec4(IQ3S_GRID[508u], IQ3S_GRID[509u], IQ3S_GRID[510u], IQ3S_GRID[511u]);
+    }
+    return uvec4(0u);
+}
+
+uint load_u8(uint byte_off) {
+    return (words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+// Byte offset is always even, so the 16-bit value fits inside one aligned
+// 32-bit word (low half at offset mod 4 == 0, high half at mod 4 == 2).
+uint load_u16_even(uint byte_off) {
+    return (words[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffffu;
+}
+
+float signed_grid(uint entry_byte, uint sign_bit, uint signs) {
+    float v = float(entry_byte);
+    return (signs & sign_bit) != 0u ? -v : v;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    if (lid < 128u) {
+        uvec4 q = grid4(lid);
+        uint gb = lid * 4u;
+        s_grid[gb] = q.x;
+        s_grid[gb + 1u] = q.y;
+        s_grid[gb + 2u] = q.z;
+        s_grid[gb + 3u] = q.w;
+    }
+    barrier();
+
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + warp;
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint blocks = p.cols >> 8u;
+        uint row_base = row * blocks * 110u;
+        uint s = lane >> 2u;      // sub-block 0..7
+        uint l = lane & 3u;       // 8-element group inside the sub-block
+        for (uint b = 0u; b < blocks; ++b) {
+            uint base = row_base + b * 110u;
+            float d = unpackHalf2x16(load_u16_even(base)).x;
+            uint qs2 = load_u16_even(base + 2u + s * 8u + l * 2u);
+            uint qh = load_u8(base + 66u + s);
+            uint signs = load_u8(base + 74u + s * 4u + l);
+            uint sc_byte = load_u8(base + 106u + (s >> 1u));
+            uint sc = (s & 1u) == 0u ? (sc_byte & 0xfu) : (sc_byte >> 4u);
+            float db = d * float(1u + 2u * sc);
+            uint g1idx = (qs2 & 0xffu) | ((qh << (8u - 2u * l)) & 256u);
+            uint g2idx = ((qs2 >> 8u) & 0xffu) | ((qh << (7u - 2u * l)) & 256u);
+            uint e1 = s_grid[g1idx];
+            uint e2 = s_grid[g2idx];
+            vec4 wlo = vec4(
+                signed_grid(e1 & 0xffu, 1u, signs),
+                signed_grid((e1 >> 8u) & 0xffu, 2u, signs),
+                signed_grid((e1 >> 16u) & 0xffu, 4u, signs),
+                signed_grid((e1 >> 24u) & 0xffu, 8u, signs)
+            );
+            vec4 whi = vec4(
+                signed_grid(e2 & 0xffu, 16u, signs),
+                signed_grid((e2 >> 8u) & 0xffu, 32u, signs),
+                signed_grid((e2 >> 16u) & 0xffu, 64u, signs),
+                signed_grid((e2 >> 24u) & 0xffu, 128u, signs)
+            );
+            uint xb = b * 64u + s * 8u + l * 2u;
+            acc += db * (dot(wlo, x4[xb]) + dot(whi, x4[xb + 1u]));
+        }
+    }
+
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) partial[lid] += partial[lid + 16u];
+    barrier();
+    if (lane < 8u) partial[lid] += partial[lid + 8u];
+    barrier();
+    if (lane < 4u) partial[lid] += partial[lid + 4u];
+    barrier();
+    if (lane < 2u) partial[lid] += partial[lid + 2u];
+    barrier();
+    if (lane < 1u) partial[lid] += partial[lid + 1u];
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
+        if ((p.flags & 1u) != 0u) out_acc += bias[row];
+        if ((p.flags & 2u) != 0u) out_acc += residual[row];
+        y[row] = out_acc;
+    }
+}

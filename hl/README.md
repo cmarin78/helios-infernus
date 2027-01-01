@@ -1,3 +1,185 @@
+# Pure Helios (`.hl`) Phase 39 — Pure Vulkan 1.0 Dequant/Matvec Shaders for `IQ4_NL`, `MXFP4`, `IQ3_S`
+
+Three new pure Vulkan 1.0 compute shaders implement the matvec
+`y[r] = dot(W[r], x) + bias[r] + residual[r]` directly on raw GGUF blocks,
+with **zero repack and zero per-block padding**:
+
+| Shader | GGUF type | Block bytes | Block elems | Bytes / 32 elems | Table inside shader |
+|---|---:|---:|---:|---:|---|
+| `shaders/iq4_nl_matvec.comp` / `.spv` | `IQ4_NL` (20) | 18 | 32 | 18 | `kvalues_iq4nl[16]` |
+| `shaders/mxfp4_matvec.comp` / `.spv` | `MXFP4` (39) | 17 | 32 | 17 | E2M1 LUT (`kvalues_fp4[16]`, doubled) |
+| `shaders/iq3_s_matvec.comp` / `.spv` | `IQ3_S` (21) | 110 | 256 | 13.75 | `iq3s_grid[512]` |
+
+All three expose the same descriptor/push-constant contract as the existing
+`q4_k`/`q6_k`/`q8_0` matvecs so Phase 40 forward passes can bind them directly:
+
+- bindings `0` weights (`uint` view of raw GGUF bytes, tail zero-padded to a
+  multiple of 4 bytes), `1` x (`vec4` view of `f32[cols]`), `2` y (`f32[rows]`),
+  `3` bias (`f32[rows]`, read only when `flags & 1`), `4` residual
+  (`f32[rows]`, read only when `flags & 2`);
+- push constants 16 B: `rows`, `cols`, `flags`, `pad` (little-endian `u32`);
+- workgroup `256` invocations, one 32-lane warp per row, 8 rows per workgroup,
+  host grid `ceil(rows / 8)`; shared-memory tree reduction (no subgroup ops,
+  Vulkan 1.0 only).
+
+`kvalues_iq4nl`, the E2M1 LUT and `iq3_s_grid` stay inside the shaders
+(no extra descriptors, no host upload). Because glslang lowers a dynamically
+indexed `const` array to a private function array (2 KiB copied per
+invocation for `iq3s_grid`), the tables are copied once per workgroup into
+shared memory: the 16-entry LUTs by thread 0 from constant-indexed references,
+and the 512-entry IQ3_S grid by threads `0..127` through a 128-case
+constant-case extractor (`grid4`) returning `uvec4` quads. `spirv-dis` confirms
+the only table storage is the `Workgroup` variable `s_grid[512]` (no
+`Private`/`Function` array copy).
+
+## Verified GGML block layouts (`ggml-common.h` @ local llama.cpp tree)
+
+- **`IQ4_NL` (20), 18 B / 32 elems** — `block_iq4_nl`: `f16 d` (bytes `0..1`),
+  `uint8_t qs[16]` (bytes `2..17`). `y[j] = d * kvalues_iq4nl[qs[j] & 0xf]`,
+  `y[j+16] = d * kvalues_iq4nl[qs[j] >> 4]`, with
+  `kvalues_iq4nl = {-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113}`.
+  Raw stride 18 is not 4-byte aligned; the shader reads d/index words through
+  `load_u32` (two-word byte extraction when `byte_off & 3 != 0`).
+- **`MXFP4` (39), 17 B / 32 elems** — `block_mxfp4`: `uint8_t e` (E8M0,
+  byte `0`), `uint8_t qs[16]` (bytes `1..16`). Scale is
+  `ggml_e8m0_to_fp32_half(e)`: `bits = 0x00200000 << e` for `e < 2`
+  (`2^-128`, `2^-127`), else `bits = (e - 1) << 23` (`0.5 * 2^(e-127)`).
+  LUT is the doubled E2M1 table `{0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}`;
+  the half-scaled `d` cancels the doubling exactly. Raw stride 17 uses the same
+  byte-safe `load_u32` / `load_u8` extractors.
+- **`IQ3_S` (21), 110 B / 256 elems** — `block_iq3_s`: `f16 d` (bytes `0..1`),
+  `uint8_t qs[64]` (`2..65`), `uint8_t qh[8]` (`66..73`),
+  `uint8_t signs[32]` (`74..105`), `uint8_t scales[4]` (`106..109`;
+  `IQ3S_N_SCALE = QK_K/64 = 4`). Dequant matches
+  `dequantize_row_iq3_s`: for sub-block `s = 2p + h` (`p = 0..3`, `h = 0..1`,
+  32 elements), grid indices are
+  `idx1 = qs[2+16p+8h+2l] | ((qh[2p+h] << (8-2l)) & 256)`,
+  `idx2 = qs[2+16p+8h+2l+1] | ((qh[2p+h] << (7-2l)) & 256)`,
+  scale `db = d * (1 + 2 * nibble)` where `nibble = scales[p] & 0xf` for `h=0`
+  and `scales[p] >> 4` for `h=1`; signs `signs[p*8 + h*4 + l]` bits `0..3`
+  negate `grid1[0..3]` and bits `4..7` negate `grid2[0..3]`.
+  `iq3s_grid` is 512 `uint32` entries (each 4 little-endian grid bytes, values
+  `{1,3,5,7,9,11,13,15}`), copied byte-for-byte from `ggml-common.h`.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `shaders/iq4_nl_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 18 B `IQ4_NL` blocks; byte-safe word extraction, shared `kvalues_iq4nl[16]`, 8 rows/workgroup. |
+| `shaders/mxfp4_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 17 B `MXFP4` blocks; E8M0 half-scale + doubled E2M1 LUT in shared memory, 8 rows/workgroup. |
+| `shaders/iq3_s_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 110 B `IQ3_S` blocks; 9-bit `iq3s_grid` in shared memory initialized via constant-case extractor, 8 rows/workgroup. |
+| `hl/runner.hl` | `--test-new-quants` (plus optional `--test-qwen <path>` / `--test-mxfp4 <path>` overrides): deterministic synthetic edge-case matrices (negative scales, f16 subnormals, zero blocks, extreme/max/min values, E8M0 `e = 0,1,2,3,127,130,250,254,255`) and real tensor slices (`Qwen3.8-Flash-Next`: `IQ4_NL` `blk.0.ffn_down_exps.weight` 16 rows × 640, `IQ3_S` `blk.17.ffn_gate_exps.weight` 8 rows × 2560; `gpt-oss-20b-MXFP4`: `blk.0.ffn_down_exps.weight` 8 rows × 2880) against a Helios FP64 CPU reference, plus a 2560 × 7168 MoE-sized bandwidth benchmark (128 replays). Only the three new shaders are loaded; existing model paths are untouched. |
+| `hl/README.md` | This Phase 39 section. |
+
+All existing `.comp` / `.spv` shaders are byte-unchanged. `hl/server.hl`,
+`hl/gguf.hl`, `sourcelang`, `kronos`, `light-reasoning` and ComfyUI are
+untouched.
+
+## `--test-new-quants` — numerical parity (RTX 4060 Ti hardware unavailable; see below)
+
+```
+$ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner --test-new-quants --device 0
+test_new_quants: device=0
+gpu_adapter: helios-vulkan
+gpu_device: AMD Radeon RX 6700 XT (RADV NAVI22)
+test_new_quants: IQ4_NL synthetic_edges rows=6 cols=128 max_abs_err=0.00000005988 rel_err=0.00000004966 tol=0.0001 PASS
+test_new_quants: IQ4_NL synthetic_extremes rows=3 cols=64 max_abs_err=0.00000014045 rel_err=0.00000003742 tol=0.0001 PASS
+test_new_quants: MXFP4 synthetic_edges rows=6 cols=128 max_abs_err=0.00000000466 rel_err=0.00000000466 tol=0.0001 PASS
+test_new_quants: MXFP4 synthetic_extremes rows=3 cols=64 max_abs_err=0.00000170618 rel_err=0.00000113182 tol=0.0001 PASS
+test_new_quants: IQ3_S synthetic_edges rows=6 cols=1024 max_abs_err=0.00000000605 rel_err=0.00000000605 tol=0.001 PASS
+test_new_quants: IQ3_S synthetic_extremes rows=2 cols=256 max_abs_err=0.00000017396 rel_err=0.00000017396 tol=0.001 PASS
+test_new_quants: IQ4_NL real qwen tensor=blk.0.ffn_down_exps.weight rows=16 cols=640 max_abs_err=0.00000002042 rel_err=0.00000002042 tol=0.0001 PASS
+test_new_quants: IQ3_S real qwen tensor=blk.17.ffn_gate_exps.weight rows=8 cols=2560 max_abs_err=0.00000005214 rel_err=0.00000005214 tol=0.001 PASS
+test_new_quants: MXFP4 real gpt-oss tensor=blk.0.ffn_down_exps.weight rows=8 cols=2880 max_abs_err=0.00000038277 rel_err=0.00000018215 tol=0.0001 PASS
+test_new_quants: ALL PASS
+```
+
+`pass = (max_abs_err / max(1.0, max|ref|)) < tol`; every element of every row
+is compared against the FP64 Helios reference (dequant tables, f16/E8M0
+scales, signs, grid, bias and residual). The same suite passes on the software
+Vulkan device `llvmpipe` (`HELIOS_GPU_DEVICE=1`).
+
+## Measured effective weight bandwidth (2560 × 7168, 128 replays)
+
+`GB/s = weight_bytes * repeats / elapsed_s` (weight bytes only; x is
+28,672 B and y is 10,240 B per dispatch). Five consecutive runs on
+**Vulkan device 0 = AMD Radeon RX 6700 XT (RADV NAVI22)**:
+
+| Format | Weight bytes / replay | Median GB/s | Range GB/s |
+|---|---:|---:|---|
+| `IQ4_NL` | 10,321,920 | **308.0** | 244.8–329.0 |
+| `MXFP4` | 9,748,480 | **226.3** | 143.6–321.2 |
+| `IQ3_S` | 7,884,800 | **165.9** | 128.9–189.5 |
+
+Range is due to shared-host GPU contention / DVFS; every run reported
+`ALL PASS`. On software `llvmpipe`: `IQ4_NL 318.4`, `MXFP4 181.0`,
+`IQ3_S 167.0 GB/s` (parity PASS).
+
+### RTX 4060 Ti measurement blocked (environment, not code)
+
+The RTX 4060 Ti is **not exposed to Vulkan in this session**:
+`/usr/share/vulkan/icd.d/nvidia_icd.json` fails with
+`vkEnumeratePhysicalDevices failed with VkResult -3` when forced with
+`VK_ICD_FILENAMES=.../nvidia_icd.json`, and the Vulkan loader removes
+`libGLX_nvidia.so.595.112.13` ("not having any physical devices"). The kernel
+module is `595.112.07` while userspace is `595.112.13`;
+`/usr/bin/nvidia-smi` fails with `Failed to initialize NVML: Driver/library
+version mismatch`. The only Vulkan physical devices are
+`0: AMD Radeon RX 6700 XT (RADV NAVI22)` and
+`1: llvmpipe (LLVM 22.1.2, 256 bits)` (the pre-existing README assignment
+`device 0 = RTX 4060 Ti, device 1 = RX 6700 XT` no longer matches the live
+loader order). No RTX 4060 Ti number is fabricated; reloading the NVIDIA
+module would disrupt the running ComfyUI process (`pid=341837`) and is out of
+scope. The benchmark will report RTX 4060 Ti numbers unchanged once the
+driver/library versions match and the device enumerates.
+
+## Verification evidence
+
+- `glslangValidator -V --target-env vulkan1.0` + `spirv-val --target-env vulkan1.0` PASS on all three new shaders
+  (`iq4_nl_matvec.spv` 9,672 B, `mxfp4_matvec.spv` 10,344 B, `iq3_s_matvec.spv` 29,716 B).
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`:
+  `ok: hl/runner.hl (295 functions, 0 diagnostics)`.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`: PASS (4.2 MB).
+- `--test-new-quants --device 0`: all 6 synthetic + 3 real-slice cases PASS
+  (tables above); `ALL PASS`.
+- Zero regression:
+  - `Llama-3.2-1B-Instruct-Q4_K_M` `f16` `P1` 16 tok:
+    `generated_ids: 12366, 13, 578, 6864, 315, 9822, 374, 12366, 13, 578, 6864, 315, 9822, 374, 12366, 13`
+    (**16/16 exact** vs Phase 38).
+  - `Qwen3.8-Flash-Next` `--inspect-gguf`: identical Phase 38 output
+    (`qwen4exp`, 2 shards, 1,224 merged tensors, `83,606,638,080` tensor bytes,
+    histogram incl. `IQ4_NL 87 / 47,245,962,240 B`, `IQ3_S 20 / 7,208,960,000 B`).
+- `git status` allowlist contains only the 3 new `.comp`/`.spv` pairs,
+  `hl/runner.hl`, `hl/README.md` (`hl/.helios` removed; zero orphan
+  `hl-runner` processes).
+
+## Gotchas discovered
+
+- **`iq3s_grid` table / shared memory:** the table is 512 `uint32` (2 KiB),
+  not 256; a `const uint[512]` indexed dynamically makes glslang copy 2 KiB into
+  a private array per invocation (kills bandwidth). Use shared memory
+  initialized once per workgroup from constant-indexed references (the
+  `grid4` switch avoids any private array; `spirv-dis` shows only
+  `Workgroup` storage).
+- **`IQ3_S` scale nibble scope:** each `scales[p]` byte covers **two**
+  32-element sub-blocks (`low` = `2p`, `high` = `2p+1`) with multiplier
+  `1 + 2 * nibble` (not `1 + nibble`); `scales` is 4 bytes (`QK_K/64`).
+- **`MXFP4` E8M0 edges:** `e = 0,1` use the denormal bit patterns
+  `0x00200000 << e`; `e = 254` gives `d = 2^126`, so a nonzero E2M1 nibble
+  `±12` overflows FP32 (`~1e39`, same as llama.cpp's helper); `e = 255` is not
+  NaN-guarded in `ggml_e8m0_to_fp32_half` and maps to `0x7F000000`
+  (`~1.70e38`, finite). Synthetic extremes test `e = 250` with nonzero LUT and
+  `e = 254/255` with zero LUT (`0 * huge = 0`).
+- **`IQ4_NL`/`MXFP4` 4-lane block mapping:** one 4-byte `qs` word per lane
+  holds 4 low nibbles (elements `4k..4k+3`) and 4 high nibbles (elements
+  `16+4k..19+4k`); 4 lanes cover a 32-element block, 8 blocks per warp
+  iteration.
+- **Byte offsets:** `IQ4_NL` block offsets alternate `mod 4 = 0/2`, `MXFP4`
+  cycles all four alignments; host uploads must zero-pad the tail to 4 bytes so
+  the shader's two-word `load_u32` never reads past the allocation.
+
+---
+
 # Pure Helios (`.hl`) Phase 38 — Multi-Shard GGUF Loader (`split.count > 1`) + `--inspect-gguf`
 
 `hl/gguf.hl` now parses multi-shard GGUF v3 files (`*-00001-of-0000N.gguf` ..

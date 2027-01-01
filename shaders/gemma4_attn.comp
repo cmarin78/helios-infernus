@@ -4,7 +4,9 @@
 // Specialization constants:
 //   id 0 KV_F16 : 0 = f32 words, 1 = packed f16 pairs.
 //   id 1 KV_Q8  : 0 = f32/f16 layout, 1 = Q8_0 9-word blocks
-//                 (word 0 = f16 scale, words 1..8 = 32 signed int8).
+//                 (word 0 = f16 scale, words 1..8 = 32 signed int8),
+//                 2 = Q4_0 5-word blocks (word 0 = f16 scale, words 1..4 =
+//                 32 signed 4-bit nibbles).
 //
 // Bindings:
 //   0 q       (f32[q_dim])
@@ -187,7 +189,34 @@ void main() {
             uint len = re - k0;
             if (len > bk) { len = bk; }
 
-            if (KV_Q8 != 0u) {
+            if (KV_Q8 >= 2u) {
+                uint nb = len * blocks_head;
+                uint bi = lid;
+                while (bi < nb) {
+                    uint row = bi / blocks_head;
+                    uint blkh = bi - row * blocks_head;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * blocks_page * 5u
+                        + kv * blocks_head * 5u + blkh * 5u;
+                    float ks = unpackHalf2x16(keys[wb]).x;
+                    uint tb = row * hd + blkh * 32u;
+                    uint w = 0u;
+                    while (w < 4u) {
+                        int sv = int(keys[wb + 1u + w]);
+                        b_tile_u[tb + 8u * w + 0u] = floatBitsToUint(float(bitfieldExtract(sv, 0, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 1u] = floatBitsToUint(float(bitfieldExtract(sv, 4, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 2u] = floatBitsToUint(float(bitfieldExtract(sv, 8, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 3u] = floatBitsToUint(float(bitfieldExtract(sv, 12, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 4u] = floatBitsToUint(float(bitfieldExtract(sv, 16, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 5u] = floatBitsToUint(float(bitfieldExtract(sv, 20, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 6u] = floatBitsToUint(float(bitfieldExtract(sv, 24, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 7u] = floatBitsToUint(float(bitfieldExtract(sv, 28, 4)) * ks);
+                        w = w + 1u;
+                    }
+                    bi = bi + 128u;
+                }
+            } else if (KV_Q8 != 0u) {
                 uint nb = len * blocks_head;
                 uint bi = lid;
                 while (bi < nb) {
@@ -275,7 +304,34 @@ void main() {
                 }
             }
 
-            if (KV_Q8 != 0u) {
+            if (KV_Q8 >= 2u) {
+                uint nb = len * blocks_head;
+                uint bi = lid;
+                while (bi < nb) {
+                    uint row = bi / blocks_head;
+                    uint blkh = bi - row * blocks_head;
+                    uint kk = k0 + row;
+                    uint page = kk % p.stride;
+                    uint wb = p.base + page * blocks_page * 5u
+                        + kv * blocks_head * 5u + blkh * 5u;
+                    float ks = unpackHalf2x16(values[wb]).x;
+                    uint tb = row * hd + blkh * 32u;
+                    uint w = 0u;
+                    while (w < 4u) {
+                        int sv = int(values[wb + 1u + w]);
+                        b_tile_u[tb + 8u * w + 0u] = floatBitsToUint(float(bitfieldExtract(sv, 0, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 1u] = floatBitsToUint(float(bitfieldExtract(sv, 4, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 2u] = floatBitsToUint(float(bitfieldExtract(sv, 8, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 3u] = floatBitsToUint(float(bitfieldExtract(sv, 12, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 4u] = floatBitsToUint(float(bitfieldExtract(sv, 16, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 5u] = floatBitsToUint(float(bitfieldExtract(sv, 20, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 6u] = floatBitsToUint(float(bitfieldExtract(sv, 24, 4)) * ks);
+                        b_tile_u[tb + 8u * w + 7u] = floatBitsToUint(float(bitfieldExtract(sv, 28, 4)) * ks);
+                        w = w + 1u;
+                    }
+                    bi = bi + 128u;
+                }
+            } else if (KV_Q8 != 0u) {
                 uint nb = len * blocks_head;
                 uint bi = lid;
                 while (bi < nb) {
@@ -431,7 +487,29 @@ void main() {
     for (uint t = lid; t < count; t += 128u) {
         uint page = (start + t) % p.stride;
         float dotv = 0.0;
-        if (KV_Q8 != 0u) {
+        if (KV_Q8 >= 2u) {
+            uint blocks_page = p.kv_dim >> 5u;
+            uint blocks_head = hd >> 5u;
+            uint kbase = p.base + page * blocks_page * 5u + kv * blocks_head * 5u;
+            for (uint b = 0u; b < blocks_head; ++b) {
+                uint blk = kbase + b * 5u;
+                float ks = unpackHalf2x16(keys[blk]).x;
+                uint qb = b * 32u;
+                float acc = 0.0;
+                for (uint w = 0u; w < 4u; ++w) {
+                    int sv = int(keys[blk + 1u + w]);
+                    acc += q_sh[qb + 8u * w + 0u] * float(bitfieldExtract(sv, 0, 4))
+                         + q_sh[qb + 8u * w + 1u] * float(bitfieldExtract(sv, 4, 4))
+                         + q_sh[qb + 8u * w + 2u] * float(bitfieldExtract(sv, 8, 4))
+                         + q_sh[qb + 8u * w + 3u] * float(bitfieldExtract(sv, 12, 4))
+                         + q_sh[qb + 8u * w + 4u] * float(bitfieldExtract(sv, 16, 4))
+                         + q_sh[qb + 8u * w + 5u] * float(bitfieldExtract(sv, 20, 4))
+                         + q_sh[qb + 8u * w + 6u] * float(bitfieldExtract(sv, 24, 4))
+                         + q_sh[qb + 8u * w + 7u] * float(bitfieldExtract(sv, 28, 4));
+                }
+                dotv += acc * ks;
+            }
+        } else if (KV_Q8 != 0u) {
             uint blocks_page = p.kv_dim >> 5u;
             uint blocks_head = hd >> 5u;
             uint kbase = p.base + page * blocks_page * 9u + kv * blocks_head * 9u;
@@ -503,7 +581,39 @@ void main() {
     barrier();
 
     // Phase 3: weighted V sum; each thread owns NeoX pairs (pid, pid+half).
-    if (KV_Q8 != 0u) {
+    if (KV_Q8 >= 2u) {
+        uint blocks_page = p.kv_dim >> 5u;
+        uint blocks_head = hd >> 5u;
+        for (uint pid = lid; pid < half_dim; pid += 128u) {
+            uint d0 = pid;
+            uint d1 = pid + half_dim;
+            uint blk0 = (kv * blocks_head + (d0 >> 5u)) * 5u;
+            uint blk1 = (kv * blocks_head + (d1 >> 5u)) * 5u;
+            uint r0 = d0 & 31u;
+            uint r1 = d1 & 31u;
+            uint w0 = r0 >> 3u;
+            uint w1 = r1 >> 3u;
+            int s0 = int((r0 & 7u) * 4u);
+            int s1 = int((r1 & 7u) * 4u);
+            float acc_a = 0.0;
+            float acc_b = 0.0;
+            for (uint t = 0u; t < count; ++t) {
+                float wt = scores[scores_base + t];
+                uint page = (start + t) % p.stride;
+                uint row = p.base + page * blocks_page * 5u;
+                float ka = unpackHalf2x16(values[row + blk0]).x;
+                uint qa = values[row + blk0 + 1u + w0];
+                float va = float(bitfieldExtract(int(qa), s0, 4)) * ka;
+                acc_a += wt * va;
+                float kb = unpackHalf2x16(values[row + blk1]).x;
+                uint qb = values[row + blk1 + 1u + w1];
+                float vb = float(bitfieldExtract(int(qb), s1, 4)) * kb;
+                acc_b += wt * vb;
+            }
+            outv[qbase + pid] = acc_a * inv_l;
+            outv[qbase + pid + half_dim] = acc_b * inv_l;
+        }
+    } else if (KV_Q8 != 0u) {
         uint blocks_page = p.kv_dim >> 5u;
         uint blocks_head = hd >> 5u;
         for (uint pid = lid; pid < half_dim; pid += 128u) {

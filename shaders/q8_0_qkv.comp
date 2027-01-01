@@ -20,6 +20,8 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPLIT = 1u;
 layout(constant_id = 1) const uint KV_F16 = 0u;
+// 0 = f32/f16 store, 1 = staging write only (fused QKV + quantize pass),
+// 2 = quantize staging to Q8_0 (9-word), 3 = quantize staging to Q4_0 (5-word).
 layout(constant_id = 2) const uint KV_Q8 = 0u;
 
 layout(std430, binding = 0) readonly buffer QWeights { uint words_q[]; };
@@ -64,10 +66,17 @@ vec4 decode_q8(uint qw, float d) {
 
 // KV_Q8 == 2: quantize the per-layer f32 staging row written by the compute
 // pass into 36-byte Q8_0 blocks (word 0 = f16 scale, words 1..8 = 32 int8).
+// KV_Q8 == 3: quantize the same staging row into 20-byte Q4_0 blocks (word 0
+// = f16 scale, words 1..4 = 32 signed 4-bit nibbles, two's complement).
+// When push flag bit 3 (bias_flags & 8) is set, the V row is read from the
+// VWeights binding (uintBitsToFloat) instead of the staging buffer (used by
+// the split/batched RoPE path where K and V live in separate f32 buffers).
 void quantize_staging() {
     uint lid = gl_LocalInvocationID.x;
     uint warp = lid >> 5u;
     uint lane = lid & 31u;
+    bool is_q4 = KV_Q8 >= 3u;
+    bool separate_v = (p.bias_flags & 8u) != 0u;
     uint blocks_one = p.kv_dim >> 5u;
     uint block_id = gl_WorkGroupID.x * 8u + warp;
     bool is_v = block_id >= blocks_one;
@@ -75,9 +84,13 @@ void quantize_staging() {
     bool blk_active = block_id < 2u * blocks_one;
     float x = 0.0;
     if (blk_active) {
-        uint st = p.layer * 2u * p.kv_dim
-            + (is_v ? p.kv_dim : 0u) + b_in * 32u + lane;
-        x = staging[st];
+        if (is_v && separate_v) {
+            x = uintBitsToFloat(words_v[b_in * 32u + lane]);
+        } else {
+            uint st = p.layer * 2u * p.kv_dim
+                + (is_v ? p.kv_dim : 0u) + b_in * 32u + lane;
+            x = staging[st];
+        }
     }
     partial[lid] = abs(x);
     barrier();
@@ -90,31 +103,55 @@ void quantize_staging() {
         }
         barrier();
     }
+    float denom = is_q4 ? 7.0 : 127.0;
     float sf = unpackHalf2x16(
-        packHalf2x16(vec2(partial[warp * 32u] / 127.0, 0.0))
+        packHalf2x16(vec2(partial[warp * 32u] / denom, 0.0))
     ).x;
     int qi = 0;
     if (sf > 0.0) {
         qi = int(round(x / sf));
-        if (qi > 127) { qi = 127; }
-        if (qi < -127) { qi = -127; }
+        if (is_q4) {
+            if (qi > 7) { qi = 7; }
+            if (qi < -8) { qi = -8; }
+        } else {
+            if (qi > 127) { qi = 127; }
+            if (qi < -127) { qi = -127; }
+        }
     }
     qsh[lid] = qi;
     barrier();
     if (blk_active) {
         uint page = params[0];
-        uint wbase = ((p.layer * p.capacity + page) * blocks_one + b_in) * 9u;
-        if (lane == 0u) {
-            if (is_v) { values[wbase] = packHalf2x16(vec2(sf, 0.0)); }
-            else { keys[wbase] = packHalf2x16(vec2(sf, 0.0)); }
-        }
-        if ((lane & 3u) == 0u) {
-            uint word = (uint(qsh[lid]) & 0xffu)
-                | ((uint(qsh[lid + 1u]) & 0xffu) << 8u)
-                | ((uint(qsh[lid + 2u]) & 0xffu) << 16u)
-                | ((uint(qsh[lid + 3u]) & 0xffu) << 24u);
-            if (is_v) { values[wbase + 1u + (lane >> 2u)] = word; }
-            else { keys[wbase + 1u + (lane >> 2u)] = word; }
+        if (is_q4) {
+            uint wbase = ((p.layer * p.capacity + page) * blocks_one + b_in) * 5u;
+            if (lane == 0u) {
+                if (is_v) { values[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+                else { keys[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+            }
+            if ((lane & 7u) == 0u) {
+                uint word = 0u;
+                uint k = 0u;
+                while (k < 8u) {
+                    word |= (uint(qsh[lid + k]) & 0xfu) << (4u * k);
+                    k = k + 1u;
+                }
+                if (is_v) { values[wbase + 1u + (lane >> 3u)] = word; }
+                else { keys[wbase + 1u + (lane >> 3u)] = word; }
+            }
+        } else {
+            uint wbase = ((p.layer * p.capacity + page) * blocks_one + b_in) * 9u;
+            if (lane == 0u) {
+                if (is_v) { values[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+                else { keys[wbase] = packHalf2x16(vec2(sf, 0.0)); }
+            }
+            if ((lane & 3u) == 0u) {
+                uint word = (uint(qsh[lid]) & 0xffu)
+                    | ((uint(qsh[lid + 1u]) & 0xffu) << 8u)
+                    | ((uint(qsh[lid + 2u]) & 0xffu) << 16u)
+                    | ((uint(qsh[lid + 3u]) & 0xffu) << 24u);
+                if (is_v) { values[wbase + 1u + (lane >> 2u)] = word; }
+                else { keys[wbase + 1u + (lane >> 2u)] = word; }
+            }
         }
     }
 }

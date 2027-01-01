@@ -1,3 +1,89 @@
+# Pure Helios (`.hl`) Phase 35A — `--kv-dtype q4_0` KV Cache (256k+ / 500k Headroom)
+
+`--kv-dtype q4_0` (`kv_dtype = 3`) now works for `qwen2`/`llama`, `qwen3moe`,
+`qwen35` and `gemma4`. Each 32-element KV block is 20 bytes / 5 `u32` words:
+`f16` scale padded to one `u32` + 32 signed 4-bit nibbles (two's complement,
+`q ∈ [-8, 7]`) packed in 4 `u32` words. Footprint is exactly `20/36` of `q8_0`
+(`-44.4%`) and `20/64` of `f16` (`-68.75%`). Existing `f32`, `f16` and `q8_0`
+paths are unchanged and use distinct specialization values: staging quantize
+`KV_Q8 = 3`, attention decode `KV_Q8 = 2` (`q4_0`) vs `1` (`q8_0`).
+
+## What changed
+
+| File | Change |
+|---|---|
+| `shaders/q4_k_qkv.comp` + `.spv`, `shaders/q8_0_qkv.comp` + `.spv` | `KV_Q8 = 3` staging quantizer emits 5-word Q4_0 blocks (`f16` scale + 4 packed nibble words, denominator `7.0`, clamp `[-8, 7]`); `KV_Q8 = 2` q8 path unchanged. `q8_0_qkv` also accepts push flag bit 3 (`bias_flags & 8`) to read V from the existing `VWeights` binding as f32 bits, enabling the split/batch RoPE path where K and V live in separate buffers. |
+| `shaders/softmax_attn_static.comp` + `.spv` (`-DBATCH_PREFILL` → `shaders/batch_attn.spv`) | `KV_Q8 = 2` Q4_0 decode in both tiled prefill and decode/split kernels: 5-word block stride, 4-bit signed `bitfieldExtract` for K dot and V accumulation. |
+| `shaders/qwen35_attn_gate.comp` + `.spv` | `KV_Q8 = 2` direct in-shader Q4_0 store (`MODE=0`), decode K/V (`MODE=1`) and tiled prefill K/V decode (`BATCH=1`). |
+| `shaders/gemma4_attn.comp` + `.spv` | `KV_Q8 = 2` Q4_0 decode in tiled prefill and decode kernels; `gemma4_qk_norm` still stages f32 and `q8_0_qkv` quantizes with `KV_Q8 = 3`. |
+| `hl/runner.hl` | `--kv-dtype q4_0` parsing (`kv_dtype = 3`); 20-byte block sizing in `alloc_bufs`/`q35_alloc_bufs`/`g4_alloc_bufs`/`g4_kv_layer_bytes*`/tiling/reporting/auto-balance; per-architecture `KV_Q8 = 3` staging and `KV_Q8 = 2` attention specializations; dense `qwen2`/`llama` batched prefill uses `batch_rope_kv` `KV_Q8 = 1` rotate-in-place followed by per-token `q8_0_qkv` Q4_0 quantize (K from `k_batch`, V via flag bit 3), split decode uses the same rotate+quantize pair with `k_buf`/`v_buf`; fail-closed `head_dim`/`kv_dim` % 32 checks; `Llama-3.2-1B` NEEDLE prompt support via whole-haystack Llama BPE tokenization. |
+
+## Long-context `NEEDLE` sweep (`"velvet glacier"` verbatim recall)
+
+Greedy, `--prompt NEEDLE --prompt-len 3083 --max-tokens 32 --no-print-prompt`.
+`Qwen3.5-9B` and `Llama-3.2-1B` single RTX 4060 Ti; `gemma4` and `qwen3moe`
+dual-GPU (`--device 0 --split-device 1`). `kv_mib = kv_bytes_alloc / 2^20`;
+peak is whole-process `nvidia-smi` GPU0 / `card1` VRAM peak (card1 includes
+shared-host ComfyUI baseline ~3.5 GiB). `Qwen3.5-9B` prompt_tokens `3083`;
+`gemma4` `3077`; `Llama-3.2-1B` `3076`.
+
+| Model | `ctx` | `kv_dtype` | `kv_mib` | Peak GPU0 / GPU1 MiB | prefill tok/s | decode tok/s | Recall |
+|---|---:|---|---:|---:|---:|---:|---|
+| Qwen3.5-9B | `262144` | `q4_0` | `2560.00` | `7717` / `3974` | `270.89` | `34.92` | PASS (`271, 861, 16612, 90533`) |
+| Qwen3.5-9B | `262144` | `q8_0` | `4608.00` | `9765` / `3957` | `270.78` | `34.19` | PASS (`271, 861, 16612, 90533`) |
+| Qwen3.5-9B | `500000` | `q4_0` | `4882.81` | `10055` / `4046` | `269.24` | `35.00` | PASS (`271, 861, 16612, 90533`) |
+| Qwen3.5-9B | `500000` | `q8_0` | `8789.06` | `13962` / `3859` | `269.35` | `34.20` | PASS (`271, 861, 16612, 90533`) |
+| Qwen3.5-9B | `1000000` | `q4_0` | `9765.63` | `14968` / `3371` | `271.96` | `34.80` | PASS (`271, 861, 16612, 90533`) |
+| gemma-4-26B-A4B | `262144` | `q4_0` | `1662.50` | `12031` / `10078` | `117.66` | `25.23` | PASS (`velvet glacier. The secret password is velvet glacier. …`) |
+| gemma-4-26B-A4B | `262144` | `q8_0` | `2992.50` | `13352` / `10005` | `116.92` | `25.41` | PASS (`velvet glacier. …`) |
+| gemma-4-26B-A4B | `500000` | `q4_0` | `3114.26` | `13946` / `9588` | `120.47` | `26.93` | PASS (`velvet glacier. The secret password is velvet glacier. …`) |
+| gemma-4-26B-A4B | `500000` | `q8_0` | `5605.66` | `12863` / `11953` | `114.72` | `20.61` | PASS (`velvet glacier. …`) |
+| Qwen3-30B-A3B | `131072` | `q4_0` | `3840.00` | `15237` / `11112` | `170.60` | `68.05` | PASS (`velvet glacier`) |
+| Qwen3-30B-A3B | `131072` | `q8_0` | `6912.00` | `15329` / `12130` | `49.55` | `13.87` | PASS (`velvet glacier`) |
+| Qwen3-30B-A3B | `262144` | `q4_0` | `7680.00` | `15682` / `12012` | `31.04` | `11.32` | PASS (`velvet glacier`) |
+| Qwen3-30B-A3B | `262144` | `q8_0` | `13824.00` | `15411` / `12149` | — | — | **OOM**: `Vulkan: the persistent buffers of 34590367588 bytes exceed the 34359738368 byte limit` |
+| Llama-3.2-1B | `65536` | `q4_0` | `640.00` | `2186` / `4040` | `1545.59` | `184.27` | PASS (`velvet glacier`) |
+| Llama-3.2-1B | `65536` | `q8_0` | `1152.00` | `2696` / `4068` | `1552.87` | `182.11` | PASS (`velvet glacier`) |
+| Llama-3.2-1B | `65536` | `f16` | `2048.00` | `3590` / `4066` | `1436.79` | `179.10` | PASS (`velvet glacier`) |
+
+- Qwen3.5-9B q4 at `500000` cuts peak GPU0 from `13962` to `10055 MiB`
+  (`-3.9 GiB`) and `kv_mib` from `8789.06` to `4882.81`; `1000000` context also
+  fits (`14968 MiB`, `kv_mib 9765.63`).
+- gemma-4-26B-A4B q4 at `500000` saves `2044 MiB` KV vs q8 and lowers card1 peak
+  from `11953` to `9588 MiB`; both contexts fit comfortably.
+- Qwen3-30B-A3B q4 unlocks `262144` (q8 fails the 32 GiB persistent-buffer
+  ceiling); the smaller KV footprint also lets the auto-balancer put more
+  layers on the faster GPU0 (`split_layer 33` vs `29` at `131072`, hence the
+  large decode delta). `262144` peaks at `15682/12012 MiB`; `393216` was not
+  run because card1 is already at ~93% of its `12.6 GiB`.
+- Llama-3.2-1B q4 and q8 emit identical 32/32 tokens at `ctx=65536`; f16
+  matches as well.
+
+## Quality sanity check (`P2`, 64 tokens)
+
+| Model | `q4_0` | `q8_0` | Verdict |
+|---|---|---|---|
+| Qwen3.5-9B | 64/64 generated IDs identical (`198, 262, 2353, …`) | same | no degradation |
+| Qwen3-30B-A3B | coherent recursive Fibonacci (`fn fibonacci`, `return fibonacci(n - 1) + fibonacci(n - 2);`) | coherent iterative Fibonacci (`let mut a = 0; let mut b = 1; …`) | both valid; no quality collapse |
+
+## Regression (`f16`, new worktree vs `main @ 510f388` baseline binary)
+
+| Check | Result |
+|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16` | exact 16/16 IDs (`12366, 13, 578, …`); new `240.90`/`289.90` vs baseline `243.34`/`295.86` tok/s |
+| `Qwen3.5-9B-Q4_K_M` `P1` 16 tok `f16` | exact 16/16 IDs (`11751, 13, 198, …`); new `15.79`/`50.99` vs baseline `11.27`/`50.48` tok/s |
+| `Qwen3-30B-A3B` `--split-layer 40` `P1` 64 tok `f16` | exact 64/64 IDs vs baseline; new `14.69`/`81.42` vs baseline `17.39`/`81.31` tok/s |
+| `gemma-4-26B-A4B-it` split `P1` 8 tok `f16` | exact 8/8 IDs `45518, 107, 101, 818, 5279, 529, 7001, 563`; `14.92`/`58.48` tok/s |
+| Shaders | `glslangValidator -V --target-env vulkan1.0` + `spirv-val --target-env vulkan1.0` PASS on `q4_k_qkv`, `q8_0_qkv`, `softmax_attn_static`, `batch_attn` (`-DBATCH_PREFILL`), `qwen35_attn_gate`, `gemma4_attn` |
+| Check/build | `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl` → `ok: hl/runner.hl (231 functions, 0 diagnostics)`; `helios build hl/runner.hl -o target/hl-runner` → built |
+| Teardown | zero orphan `hl-runner` processes; `hl/.helios` removed |
+
+Note: `q4_0` KV is lossy by design; gold tokens can differ from `q8_0`/`f16`
+on low-margin prompts while NEEDLE recall remains verbatim. `f16` is
+byte-identical to baseline.
+
+---
+
 # Pure Helios (`.hl`) Phase 34 — Tiled Online-Softmax (Flash-style) Prefill
 
 Long-prompt prefill (`q8_0` KV) now tiles the KV loop across a block of query

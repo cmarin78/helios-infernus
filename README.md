@@ -89,6 +89,8 @@ Online-softmax shared-memory K/V tiling (`batch_attn.spv`, `qwen35_attn_gate.com
 </p>
 
 > **Methodology note:** The table below measures **pre-allocated KV cache capacity (`--ctx`) without OOM** using a `~3,083`-token `NEEDLE` prompt (`"velvet glacier"` recall). The **trained `context_length`** in the GGUF headers of `Qwen3.5-9B`, `gemma-4-26B-A4B`, and `Qwen3-30B-A3B` is **`262,144` (256K)**; allocating `500k–1M` slots proves engine memory headroom (beyond `262k` requires RoPE scaling / a native 1M model). The longest **fully populated** prompts verified end-to-end are **`32,768` tokens** (`Qwen3.5-9B`, `Qwen3-30B-A3B`) and **`16,384` tokens** (`gemma-4-26B-A4B`) in Phase 34 above.
+>
+> **Precision warning:** For `Qwen2.5-7B-Instruct-1M`, use `--kv-dtype q8_0` or `--kv-dtype q8k_q4v`. Avoid `q4_0` with this model, because recall fails from about 300 prompt tokens onward (see Phase 36).
 
 4-byte-aligned **`q4_0` KV** (`5 u32 = 20 B / 32 elements`, **`−68.75%` vs `f16`**, **`−44.4%` vs `q8_0`**) and vectorized **`q8_0` KV** (`36 B / 32 elements`, `−43.75%`) across **all architectures** (`qwen2`, `llama`, `qwen3moe`, `qwen35`, `gemma4`) with per-layer buffers:
 

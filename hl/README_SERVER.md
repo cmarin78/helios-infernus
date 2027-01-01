@@ -49,7 +49,7 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
 | `--kv-dtype` | `f32` | KV cache dtype forwarded verbatim to the resident runner: `f32`, `f16`, `q8_0` or `q4_0`. Any other value fails closed before listening. `q8_0` is supported on `qwen2`, `llama`, `qwen35`, `gemma4` and `qwen3moe` (non-32-divisible head/kv dims fail closed in the runner). `q4_0` is accepted by the server and enforced by the runner (Phase 35A; see `hl/README.md`). |
-| `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
+| `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or `n_predict: -1`, or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. `n_predict` is accepted as an alias when `max_tokens` is absent; when both are present `max_tokens` wins. |
 | `--max-body-bytes` | `8388608` (8 MiB) | HTTP request body ceiling in bytes (`1..=33554432`, max 32 MiB). Oversized bodies return `400` JSON. |
 | `--max-prompt-bytes` | `4194304` (4 MiB) | Rendered prompt ceiling in bytes (`1..=16777216`, max 16 MiB). Must be `<= --max-body-bytes`. Oversized prompts return `400` JSON. |
 | `--ctx` | `8192` | Resident context capacity (`16..=524288`, max 512K). Passed to the resident runner. |
@@ -390,7 +390,7 @@ Every error is a controlled JSON response; the server loop stays alive:
 
 | Condition | Status |
 |---|---|
-| Invalid JSON, missing fields, bad types, bad `max_tokens` (`0`, `< -1`, non-integer), bad `temperature`/`enable_thinking`, oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
+| Invalid JSON, missing fields, bad types, bad `max_tokens`/`n_predict` (`0`, `< -1`, non-integer), bad `temperature`/`enable_thinking`, invalid `stop` (non-string scalar such as number/bool/object, non-string array entry, >16 entries, >128 bytes per string; >14 user stops with the `gemma` template), oversized body/prompt, too many messages, `tools` not an array | `400` JSON error |
 | `prompt + max_tokens` exceeds resident context | `400` JSON error (`context_exceeded`) |
 | Malformed `<tool_call>` body/schema when `tools` was provided | `502` JSON error (`tool_call_error`, fail-closed) |
 | Unknown method/path | `404` JSON error |
@@ -430,17 +430,41 @@ Every error is a controlled JSON response; the server loop stays alive:
   the resident context (`prompt_tokens + max_tokens + 8 <= ctx`), so run
   with `--ctx 16384` (or larger) if you want a full `max_tokens: 8192`
   generation to return `200` under `--max-tokens 8192`.
+- `n_predict` (llama-server alias): accepted when `max_tokens` is absent,
+  with the exact same rules (`-1` → server cap, integers above the cap
+  clamp, `0`/`< -1`/non-integer/non-number → `400`). When both keys are
+  present, `max_tokens` wins.
 - `temperature`: number in `0..=2`; validated and accepted. The current
   runner is deterministic greedy decoding, so temperature does not
   change sampling.
 - `stream`: supported on `/v1/chat/completions` and `/v1/completions`
   (and `/completion`). `stream:false` (or omitted) returns one JSON
   response; `stream:true` returns `text/event-stream`.
-- `stop`: string or array of strings (up to 16 entries). Applied as
-  post-processing: the first matching stop string truncates `choices[].text`
-  / `message.content` and the streamed piece list (and the runner still
-  generates to EOS or `max_tokens` before truncation). With the resolved
-  `gemma` template, `<end_of_turn>` is added automatically as a stop.
+- `stop`: string or array of strings (up to 16 entries, at most 128 bytes
+  each). Forwarded to the resident runner over the Unix socket in the
+  request line, so the decode loops (`qwen2`/`llama`, `qwen3moe`,
+  `qwen35`, `gemma4`, speculative) stop the instant any stop string
+  appears in the accumulated text — the remaining `max_tokens` are never
+  generated. The response then reports `finish_reason: "stop"`,
+  `completion_tokens` equals the tokens actually generated up to and
+  including the stop match, and the stop string itself is trimmed from
+  `choices[].text` / `message.content` (streaming keeps the suffix-hold
+  so no stop byte ever leaks into a chunk; the SSE stream ends with the
+  final `finish_reason: "stop"` chunk and `data: [DONE]`). Omitted/empty
+  `stop` (`[]`, `null`, `""`) keeps the legacy decode path byte-identical.
+  Invalid values fail closed on both layers: a non-string scalar (number,
+  bool, object), a non-string array entry, more than 16 entries or a
+  string over 128 bytes → `400`; the runner's own socket rejects the same
+  shapes (its array scanner tolerates JSON whitespace). Type detection is
+  JSON-aware, so scalar strings are forwarded verbatim (no trimming:
+  `"\n"`, `" END "`, `"null"`, `"["`, `"{abc}"` all keep their exact
+  bytes) and scalar vs array forms of the same stop behave identically;
+  JSON `stop: null` and `stop: ""` mean no stops. Array elements are
+  decoded from the canonical array text, so a stray top-level `"stop.0"`
+  key cannot shadow them. With the resolved `gemma` template, `<turn|>`
+  and `<end_of_turn>` are reserved first in the forwarded list (2 of the
+  16 slots), so at most 14 user stops are accepted there and both turn
+  markers are always present.
 - `cache_prompt`, `grammar`, `response_format`, `tools` (on completions)
   are accepted cleanly and ignored; prefix caching is always active for
   the resident `qwen2`/`qwen3moe` loops (disable it for A/B runs with
@@ -1088,6 +1112,87 @@ regression covers `--kv-dtype f16` and `--kv-dtype q8_0` on
 `Llama-3.2-1B-Instruct-Q4_K_M.gguf` (HTTP 200 SSE streaming, accurate
 `/stats.kv_dtype`, clean `SIGTERM` teardown with zero orphan
 `hl-server`/`hl-runner` processes).
+
+## Phase 37 — Early `stop`-string termination in `--serve-unix` + `n_predict` alias
+
+`hl/server.hl` now forwards the request `stop` array to the resident
+runner (`"stop":[...]` in the Unix-socket request line; omitted when
+empty) and trusts the runner's `finish` field on all three paths
+(`stream_generation`, `handle_chat`, `handle_completions`) instead of
+recomputing `length` from `completion_tokens >= max_tokens` — so a stop
+match at exactly `max_tokens` still reports `stop`. `hl/runner.hl`
+validates `stop` (JSON array of strings, max 16 entries, max 128 bytes
+each, whitespace-tolerant scanner; absent/empty/null is the legacy path)
+and checks the accumulated generated text after each emitted token delta
+in every `--serve-unix` decode loop (`qwen2`/`llama`, `qwen3moe`,
+`qwen35`, `gemma4`, lookup and draft speculative). The first stop match
+sets `finish: "stop"` and breaks the loop; `completion_tokens` counts the
+tokens actually generated up to and including the stop match. The HTTP
+layer validates `stop` fail-closed too via a JSON-aware top-level member
+classifier (`json_top_value_kind`): non-string scalar/entry, >16 entries
+or >128 bytes → `400`, while scalar strings starting with `[`/`{` stay
+valid strings; `null`/`""` = no stops. With the `gemma` template it
+reserves `<turn|>` + `<end_of_turn>` first (≤14 user stops, >14 → `400`)
+instead of silently dropping the turn markers.
+
+`hl/server.hl` also accepts `n_predict` as an alias for `max_tokens` when
+`max_tokens` is absent (both share `parse_limit_field`: `-1` → cap, above
+cap clamps, `0`/`< -1`/non-integer → `400`; `max_tokens` wins when both
+are present).
+
+Live reproducer (`hl-server` + `hl-runner`, `Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf`,
+`--kv-dtype q8k_q4v --ctx 16384 --max-tokens 4096`, greedy
+`"The capital of France is"`, `temperature: 0.0`):
+
+| Request | HTTP | Wall | `choices[0].text` / stream | `finish_reason` | `completion_tokens` |
+|---|---|---|---:|---|---:|
+| `max_tokens: -1`, `stop: ["."]` (non-stream) | `200` | `0.116 s` | `" Paris"` (no trailing `.`) | `stop` | `2` |
+| `max_tokens: -1`, `stop: ["."]`, `stream: true` | `200` | `0.048 s` | `" Paris"` delta + final chunk + `data: [DONE]`; zero `.` chunks | `stop` | `2` |
+| `n_predict: -1` (no `max_tokens`), `stop: ["."]` | `200` | `0.057 s` | `" Paris"` | `stop` | `2` |
+| `max_tokens: 2`, `stop: ["."]` (stop match at the cap) | `200` | `0.051 s` | `" Paris"` | `stop` (not `length`) | `2` |
+
+Runner `generated_text` behind the non-stream case: ` Paris.` (`2`
+generated tokens: `12095, 13`) — the loop broke on the `.` token instead
+of generating the `4096`-token cap (previously a `64 s` timeout). `n_predict`
+validation: `0`/`-2`/`1.5` → `400` `n_predict must be -1 or an integer in 1..=4096`;
+`"abc"` → `400` `n_predict must be a number`; `max_tokens: 8` + invalid
+`n_predict: 0` → `200` (`max_tokens` wins).
+
+Cross-arch early stop (live `hl-server`, `kv-dtype f16`, `ctx 8192`):
+
+| Model | Request | HTTP | Wall | `finish_reason` | Output |
+|---|---|---|---:|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` | completions `stop: ["."]`, `max_tokens: 512` | `200` | `0.115 s` | `stop` (`2` tok) | `" Paris"` (stream `0.016 s`, `[DONE]`) |
+| `gemma-4-12b-it-Q4_K_M` | chat `stream: true`, ES prompt (auto `gemma` stops `<turn\|>`/`<end_of_turn>`) | `200` | `0.727 s` | `stop` (`8` tok) | `La capital de España es **Madrid**.` (no `<turn\|>`/`<end_of_turn>` leak, `[DONE]`) |
+| `gemma-4-12b-it-Q4_K_M` | chat `stop: ["**"]`, ES prompt (stream) | `200` | `0.377 s` | `stop` (`6` tok) | `La capital de España es ` (no `**` leak; runner stopped at token `5213`) |
+| `gemma-4-12b-it-Q4_K_M` | completions `stop: ["."]`, `stream: true` | `200` | `0.525 s` | `stop` | zero `.` chunks, `[DONE]` |
+| `gemma-4-12b-it` gemma stop cap | chat with `14` user stops → `200`; `15` user stops → `400` | `200` / `400` | — | — | `stop must hold at most 14 strings with the gemma template` |
+| `Qwen3.5-9B-Q4_K_M` | completions `stop: ["."]`, `max_tokens: 512` | `200` | `0.293 s` | `stop` (`2` tok) | `" Paris"` (stream `0.224 s`, `[DONE]`) |
+
+HTTP `stop` validation (7B server, JSON-aware type classification):
+`stop: 5`, `stop: true`, `stop: {}`, `stop: {"a":1}`, `stop: [5]`,
+`stop: [true]`, `stop: [{"a":1}]`, `stop: [["a"]]`, `stop: [null]` → `400`
+`stop must be a string or an array of strings`; 17 entries → `400`
+`stop must hold at most 16 strings`; 129 bytes → `400` `stop strings must
+be at most 128 bytes`; scalar strings including `"["`, `"[END]"`, `"{"`,
+`"{abc}"`, `"[]"`, `"."`, `"\n"`, `"null"`, `" END "` → `200` and are
+forwarded verbatim (scalar `"\n"` and array `["\n"]` produce identical
+trimmed output; scalar `"null"` and `["null"]` stop at the literal
+keyword while JSON `stop: null` does not stop); `stop: ""`, `stop: null`,
+`stop: []` → `200` (legacy no-stop path). A top-level `"stop.0":"x"`
+companion key no longer shadows array elements (`stop: ["a"]` +
+`"stop.0":"x"` still stops at `"a"`; scalar `"[END]"` + `"stop.0":"x"`
+→ `200`). Runner socket: spaced JSON (`json.dumps` defaults, tabs),
+escaped/tricky strings (`"a,]"`, `"["`, `q\"r`, `b\\c`, `ñ`, `"\n"`),
+16 stops and `"stop.0"` shadowing accepted; 17 entries, scalar `stop`,
+number/bool/null entries and 129-byte strings rejected; `stop: ["."]`
+stops at token 2.
+
+Regression: `stop: []` and omitted `stop` produce byte-identical legacy
+decode (`4` tokens, `finish_reason: length` at `max_tokens: 4` on the
+7B model and direct runner socket). `gemma-4-12b` chat without explicit
+stops still ends at EOS with `finish_reason: "stop"`. Clean `SIGTERM`
+teardown on every server; zero orphan `hl-server`/`hl-runner` processes.
 
 ## Real-world eval (`benches/real_world_eval.py`)
 

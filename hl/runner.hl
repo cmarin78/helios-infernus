@@ -423,6 +423,234 @@ fn stop_token_ids(mm: Integer, g: gguf::GgufInfo) -> List<Integer> {
     return out;
 }
 
+// Bounded stop-string parsing for the resident Unix-socket request line.
+// Absent/empty/null means "no early stop": the decode loop is byte-identical
+// to the legacy path. A present value must be a JSON array of strings with
+// at most 16 entries of at most 128 bytes each (fail-closed).
+fn runner_is_json_space(c: Text) -> Boolean {
+    if c == " " || c == "\t" || c == "\n" || c == "\r" {
+        return true;
+    }
+    return false;
+}
+
+// Counts the elements of a JSON array when every element is a JSON string;
+// returns -1 for any other shape (non-array, scalar/number/bool/null/object/
+// nested-array element). JSON whitespace between tokens is tolerated.
+fn runner_stop_array_count(raw: Text) -> Integer {
+    let n = std::text::length(raw);
+    let i = 0;
+    while i < n && runner_is_json_space(std::text::slice(raw, i, i + 1)) {
+        i = i + 1;
+    }
+    if i >= n {
+        return -1;
+    }
+    if std::text::slice(raw, i, i + 1) != "[" {
+        return -1;
+    }
+    i = i + 1;
+    let count = 0;
+    let more = true;
+    while more {
+        while i < n && runner_is_json_space(std::text::slice(raw, i, i + 1)) {
+            i = i + 1;
+        }
+        if i >= n {
+            return -1;
+        }
+        let c0 = std::text::slice(raw, i, i + 1);
+        if c0 == "]" {
+            i = i + 1;
+            more = false;
+        } else if c0 == "\"" {
+            i = i + 1;
+            let closed = false;
+            while i < n && !closed {
+                let s = std::text::slice(raw, i, i + 1);
+                if s == "\\" {
+                    i = i + 2;
+                } else if s == "\"" {
+                    i = i + 1;
+                    closed = true;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if !closed {
+                return -1;
+            }
+            count = count + 1;
+            let sep_ok = false;
+            while i < n && !sep_ok {
+                let s = std::text::slice(raw, i, i + 1);
+                if runner_is_json_space(s) {
+                    i = i + 1;
+                } else if s == "," {
+                    i = i + 1;
+                    sep_ok = true;
+                } else if s == "]" {
+                    i = i + 1;
+                    sep_ok = true;
+                    more = false;
+                } else {
+                    return -1;
+                }
+            }
+            if !sep_ok {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    }
+    while i < n && runner_is_json_space(std::text::slice(raw, i, i + 1)) {
+        i = i + 1;
+    }
+    if i != n {
+        return -1;
+    }
+    return count;
+}
+
+fn runner_json_skip_ws(t: Text, i: Integer) -> Integer {
+    let n = std::text::length(t);
+    let j = i;
+    while j < n && runner_is_json_space(std::text::slice(t, j, j + 1)) {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn runner_json_skip_string(t: Text, i: Integer) -> Integer {
+    let n = std::text::length(t);
+    let j = i + 1;
+    let done = false;
+    while j < n && !done {
+        let q = -1;
+        match std::text::index_of_from(t, "\"", j) {
+            case Ok(v): { q = v; }
+            case Error(_): { }
+        }
+        let b = -1;
+        match std::text::index_of_from(t, "\\", j) {
+            case Ok(v): { b = v; }
+            case Error(_): { }
+        }
+        if q < 0 && b < 0 {
+            return n;
+        }
+        if b >= 0 && (q < 0 || b < q) {
+            j = b + 2;
+        } else {
+            return q + 1;
+        }
+    }
+    return j;
+}
+
+// Decodes the target-th element of a canonical JSON array of strings text.
+// Avoids dotted std::json paths, which can be shadowed by literal keys.
+fn runner_json_array_string_at(raw: Text, target: Integer) -> Result<Text, Text> {
+    let n = std::text::length(raw);
+    let i = runner_json_skip_ws(raw, 0);
+    let out = "";
+    let failed = false;
+    if i >= n || std::text::slice(raw, i, i + 1) != "[" {
+        failed = true;
+    } else {
+        i = i + 1;
+        let idx = 0;
+        let more = true;
+        while more && !failed {
+            i = runner_json_skip_ws(raw, i);
+            if i >= n {
+                failed = true;
+            } else {
+                let c = std::text::slice(raw, i, i + 1);
+                if c == "]" {
+                    more = false;
+                    failed = idx <= target;
+                } else if c == "\"" {
+                    let ke = runner_json_skip_string(raw, i);
+                    if idx == target {
+                        let token = std::text::slice(raw, i, ke);
+                        let probe = "{\"e\":" + token + "}";
+                        match std::json::get(probe, "e") {
+                            case Ok(v): { out = v; }
+                            case Error(_): { failed = true; }
+                        }
+                        more = false;
+                    } else {
+                        idx = idx + 1;
+                        i = runner_json_skip_ws(raw, ke);
+                        if i < n && std::text::slice(raw, i, i + 1) == "," {
+                            i = i + 1;
+                        }
+                    }
+                } else {
+                    failed = true;
+                }
+            }
+        }
+    }
+    if failed {
+        return Error("stop must be an array of strings");
+    }
+    return Ok(out);
+}
+
+fn runner_parse_stops(req_line: Text) -> Result<List<Text>, Text> {
+    let stops: List<Text> = [];
+    let raw = "";
+    match std::json::get(req_line, "stop") {
+        case Ok(v): { raw = std::text::trim(v); }
+        case Error(_): { return Ok(stops); }
+    }
+    if raw == "" || raw == "null" {
+        return Ok(stops);
+    }
+    let count = runner_stop_array_count(raw);
+    if count < 0 {
+        return Error("stop must be an array of strings");
+    }
+    if count > 16 {
+        return Error("stop must hold at most 16 strings");
+    }
+    let i = 0;
+    while i < count {
+        let s = "";
+        match runner_json_array_string_at(raw, i) {
+            case Ok(v): { s = v; }
+            case Error(_): { return Error("stop must be an array of strings"); }
+        }
+        if std::text::length(s) > 128 {
+            return Error("stop strings must be at most 128 bytes");
+        }
+        if s != "" {
+            std::list::push(stops, s);
+        }
+        i = i + 1;
+    }
+    return Ok(stops);
+}
+
+fn runner_has_stop(text: Text, stops: List<Text>) -> Boolean {
+    let si = 0;
+    let hit = false;
+    while si < std::list::len(stops) && !hit {
+        let s = stops[si];
+        if std::text::length(s) > 0 {
+            match std::text::index_of(text, s) {
+                case Ok(_): { hit = true; }
+                case Error(_): { }
+            }
+        }
+        si = si + 1;
+    }
+    return hit;
+}
+
 fn check_quant(gtype: Integer, cols: Integer, rows: Integer, want_cols: Integer, want_rows: Integer, name: Text) -> Result<Boolean, Text> {
     if gtype != 7 && gtype != 8 && gtype != 12 && gtype != 13 && gtype != 14 {
         return Error(std::text::concat("unsupported tensor type for: ", name));
@@ -8699,6 +8927,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     while requests_active {
         let req_prompt: List<Integer> = [];
         let req_max_tokens = default_max_tokens;
+        let req_stops: List<Text> = [];
         let client_id = "";
         if serve_mode {
             let stop = false;
@@ -8805,6 +9034,13 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                     req_max_tokens = std::math::to_int(v);
                 }
                 case Error(_): { }
+            }
+            match runner_parse_stops(req_line) {
+                case Ok(stop_list): { req_stops = stop_list; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
             }
             if std::text::length(ptext) == 0 {
                 runner_send_error(client_id, "prompt must not be empty")?;
@@ -8921,6 +9157,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         let pos = prompt_len;
         let step = 0;
         let running = true;
+        let stopped_by_stop = false;
         let current_index = first_index;
         let dec_dev0_s = 0.0;
         let dec_xfer_s = 0.0;
@@ -8941,9 +9178,13 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                     if serve_mode {
                         let _emitted = runner_emit_token(client_id, acc.piece)?;
                     }
+                    if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                        stopped_by_stop = true;
+                        running = false;
+                    }
                 }
                 step = step + 1;
-                if step < max_tokens {
+                if step < max_tokens && running {
                     let next_index = -1;
                     if is_split != 0 {
                         let sp = g4_run_token_split(st0, fwd_cmd, sh1.st, sh1.fwd_cmd, sh1.warm_cmd, tok, pos, true)?;
@@ -9029,7 +9270,7 @@ fn g4_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 req_load_ms = load_ms_total;
             }
             let finish = "stop";
-            if gen_count >= max_tokens {
+            if !stopped_by_stop && gen_count >= max_tokens {
                 finish = "length";
             }
             let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)
@@ -13010,6 +13251,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
     while requests_active {
         let req_prompt: List<Integer> = [];
         let req_max_tokens = default_max_tokens;
+        let req_stops: List<Text> = [];
         let client_id = "";
         if serve_mode {
             let stop = false;
@@ -13117,6 +13359,13 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 }
                 case Error(_): { }
             }
+            match runner_parse_stops(req_line) {
+                case Ok(stop_list): { req_stops = stop_list; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
+            }
             if std::text::length(ptext) == 0 {
                 runner_send_error(client_id, "prompt must not be empty")?;
                 continue;
@@ -13193,6 +13442,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
         let pos = prompt_len;
         let step = 0;
         let running = true;
+        let stopped_by_stop = false;
         let current_index = first_index;
         while step < max_tokens && running {
             let tok = current_index;
@@ -13213,9 +13463,13 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                     if serve_mode {
                         let _emitted = runner_emit_token(client_id, acc.piece)?;
                     }
+                    if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                        stopped_by_stop = true;
+                        running = false;
+                    }
                 }
                 step = step + 1;
-                if step < max_tokens {
+                if step < max_tokens && running {
                     let next_index = q35_run_token(st, fwd_cmd, tok, pos, true)?;
                     current_index = next_index;
                     pos = pos + 1;
@@ -13269,7 +13523,7 @@ fn q35_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time, net {
                 req_load_ms = load_ms_total;
             }
             let finish = "stop";
-            if gen_count >= max_tokens {
+            if !stopped_by_stop && gen_count >= max_tokens {
                 finish = "length";
             }
             let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)
@@ -13958,6 +14212,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     while requests_active {
         let req_prompt: List<Integer> = [];
         let req_max_tokens = default_max_tokens;
+        let req_stops: List<Text> = [];
         let client_id = "";
         let single_shot = false;
         if serve_mode {
@@ -14065,6 +14320,13 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     req_max_tokens = std::math::to_int(v);
                 }
                 case Error(_): { }
+            }
+            match runner_parse_stops(req_line) {
+                case Ok(stop_list): { req_stops = stop_list; }
+                case Error(e): {
+                    runner_send_error(client_id, e)?;
+                    continue;
+                }
             }
             if std::text::length(ptext) == 0 {
                 runner_send_error(client_id, "prompt must not be empty")?;
@@ -14216,6 +14478,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let dec_dev1_s = 0.0;
     let dec_head_s = 0.0;
     let dec_forwards = 0;
+    let stopped_by_stop = false;
 
     if has_lookup {
         let all_tokens: List<Integer> = [];
@@ -14247,6 +14510,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                         std::list::push(pieces, acc.piece);
                         if serve_mode {
                             let _emitted = runner_emit_token(client_id, acc.piece)?;
+                        }
+                        if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                            stopped_by_stop = true;
+                            running = false;
                         }
                     }
                 }
@@ -14330,6 +14597,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                                 if serve_mode {
                                     let _emitted_b = runner_emit_token(client_id, acc.piece)?;
                                 }
+                                if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                                    stopped = true;
+                                    stopped_by_stop = true;
+                                }
                             }
                         }
                         ei = ei + 1;
@@ -14348,6 +14619,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                                 std::list::push(pieces, acc.piece);
                                 if serve_mode {
                                     let _emitted_n = runner_emit_token(client_id, acc.piece)?;
+                                }
+                                if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                                    stopped = true;
+                                    stopped_by_stop = true;
                                 }
                             }
                         }
@@ -14382,9 +14657,13 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                     if serve_mode {
                         let _emitted = runner_emit_token(client_id, acc.piece)?;
                     }
+                    if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                        stopped_by_stop = true;
+                        running = false;
+                    }
                 }
                 step = step + 1;
-                if step < max_tokens {
+                if step < max_tokens && running {
                     let next_index = -1;
                     if is_moe != 0 {
                         if cache_mode {
@@ -14584,6 +14863,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                         if serve_mode {
                             let _emitted = runner_emit_token(client_id, acc.piece)?;
                         }
+                        if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                            stopped = true;
+                            stopped_by_stop = true;
+                        }
                     }
                 }
                 ei = ei + 1;
@@ -14602,6 +14885,10 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                         std::list::push(pieces, acc.piece);
                         if serve_mode {
                             let _emitted = runner_emit_token(client_id, acc.piece)?;
+                        }
+                        if std::list::len(req_stops) > 0 && runner_has_stop(gen_text, req_stops) {
+                            stopped = true;
+                            stopped_by_stop = true;
                         }
                     }
                 }
@@ -14917,7 +15204,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 req_load_ms = load_ms_total;
             }
             let finish = "stop";
-            if gen_count >= max_tokens {
+            if !stopped_by_stop && gen_count >= max_tokens {
                 finish = "length";
             }
             let done_line = "{\"event\":\"done\",\"ok\":true,\"text\":\"" + runner_json_escape(gen_text)

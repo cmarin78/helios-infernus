@@ -1,3 +1,122 @@
+# Pure Helios (`.hl`) Phase 37 — Early `stop`-String Termination in `--serve-unix` + `n_predict` Alias
+
+A `POST /v1/completions` with `stop: ["."]` and `max_tokens: -1` under
+`--max-tokens 4096` used to run the full decode budget before the server
+trimmed the text post-generation (a live Synap reproducer timed out at
+`64 s`). `hl/server.hl` now forwards the `stop` array in the Unix-socket
+request line (`"stop":[...]`, omitted when empty) and trusts the runner's
+`finish` field; `hl/runner.hl` validates `stop` (JSON array of strings,
+max 16 entries, max 128 bytes each, fail-closed; absent/empty is the
+legacy path) and checks the accumulated generated text after each emitted
+token delta in every `--serve-unix` decode loop (`qwen2`/`llama`,
+`qwen3moe`, `qwen35`, `gemma4`, lookup and draft speculative). The first
+match breaks the loop, sets `finish: "stop"` and reports the actual
+`completion_tokens` (up to and including the stop match). Server-side
+`stop_suffix_hold` + `earliest_stop` trimming is kept, so no stop byte
+leaks into streamed SSE chunks or non-stream responses.
+
+The HTTP layer validates `stop` fail-closed before forwarding with a
+JSON-aware top-level member classifier: a non-string scalar
+(number/bool/object), a non-string array entry, more than 16 entries or a
+string over 128 bytes → `400`; `stop: null`/`""` mean no stops. Scalar
+strings are forwarded verbatim (no trimming: `"\n"`, `" END "`, `"null"`,
+`"["`, `"{abc}"` keep their exact bytes and behave identically to their
+array forms); array elements are decoded from the canonical array text,
+so a stray `"stop.0"` key cannot shadow them. With the resolved `gemma`
+template, `<turn|>` and `<end_of_turn>` are reserved first in the
+forwarded list (2 of 16 slots), so at most 14 user stops are accepted
+(`> 14` → `400`) and the turn markers are never silently dropped. The
+runner's own socket validates the same array shapes with a
+whitespace-tolerant JSON array scanner.
+
+`hl/server.hl` also accepts `n_predict` as a `max_tokens` alias when
+`max_tokens` is absent (same `parse_limit_field` rules: `-1` → cap, above
+cap clamps, `0`/`< -1`/non-integer → `400`; `max_tokens` wins when both
+are present). All three HTTP paths (`stream_generation`, `handle_chat`,
+`handle_completions`) trust the runner's `finish` field, so a stop match
+at exactly `max_tokens` reports `stop` in both stream and non-stream.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | `runner_is_json_space` / `runner_stop_array_count` / `runner_parse_stops` / `runner_has_stop` + raw-array element decoding (`runner_json_array_string_at`; no dotted-path shadowing); bounded `stop` parsing (whitespace-tolerant, max 16 strings × 128 bytes) in all three serve request loops; early-stop check after each emitted token delta in `g4_run`, `q35_run` and `run()` (lookup, plain, draft-speculative); `stopped_by_stop` suppresses the `length` finish override. |
+| `hl/server.hl` | `stops_json` + `"stop":[...]` forwarding in `runner_open_request`/`runner_request`/`stream_generation`; `parse_limit_field` + `n_predict` alias; `is_json_space` / `stop_array_count` / `json_top_value_kind` / `json_array_string_at` type-aware fail-closed `stop` validation (string or array of strings, ≤16, ≤128 bytes, non-string scalar/entry → `400`, scalar strings forwarded verbatim including `"\n"`/`"null"`/`[`/`{`-leading values, no dotted-path shadowing); `with_gemma_stop` prepends `<turn|>`/`<end_of_turn>` and caps user stops at 14 (15+ → `400`); `finish_reason` trusts the runner on all three paths (`stream_generation`, `handle_chat`, `handle_completions`). |
+| `hl/README.md`, `hl/README_SERVER.md` | Early stop-string termination, `n_predict` alias and Phase 37 evidence. |
+
+## Verification
+
+- Allowlist: `git diff --name-only HEAD` = `hl/README.md`,
+  `hl/README_SERVER.md`, `hl/runner.hl`, `hl/server.hl`; `hl/.helios` removed.
+- `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl` ->
+  `ok: hl/runner.hl (245 functions, 0 diagnostics)`;
+  `helios check hl/server.hl` -> `ok: hl/server.hl (79 functions, 0 diagnostics)`;
+  both `helios build` -> `built`.
+- HTTP `stop` validation (`7B` server, JSON-aware type classification):
+  `stop: 5`, `stop: true`, `stop: {}`, `stop: {"a":1}`, `stop: [5]`,
+  `stop: [true]`, `stop: [{"a":1}]`, `stop: [["a"]]`, `stop: [null]` ->
+  `400` `stop must be a string or an array of strings`; 17 entries ->
+  `400` `stop must hold at most 16 strings`; 129 bytes -> `400`
+  `stop strings must be at most 128 bytes`; scalar strings `"["`, `"[END]"`,
+  `"{"`, `"{abc}"`, `"[]"`, `"."`, `"\n"`, `"null"`, `" END "` -> `200`
+  and forwarded verbatim (scalar `"\n"` == array `["\n"]` output; scalar
+  `"null"` == `["null"]` stops at the keyword while JSON `stop: null`
+  does not stop); `stop: ""`, `stop: null`, `stop: []` -> `200` (legacy
+  no-stop path). Top-level `"stop.0":"x"` no longer shadows:
+  `stop: ["a"]` + `"stop.0":"x"` still stops at `"a"` (`" P"`), scalar
+  `"[END]"` + `"stop.0":"x"` -> `200`.
+- Runner socket validation (direct `--serve-unix` client, `2 ms` each,
+  clean `{"event":"error",...}`): `stop` scalar, `[5]`, `[true]`, `[null]`,
+  `[{"a":1}]`, `[["a"]]` -> `stop must be an array of strings`; 17 entries
+  -> `stop must hold at most 16 strings`; 129-byte string ->
+  `stop strings must be at most 128 bytes`; 16 stops accepted; spaced JSON
+  (`json.dumps` defaults, tabs) and escaped/tricky strings (`"a,]"`,
+  `"["`, `q\"r`, `b\\c`, `ñ`) accepted; digit string `["5"]` accepted
+  (no false rejection).
+- `n_predict` validation: `0`/`-2`/`1.5` -> `400`
+  `n_predict must be -1 or an integer in 1..=4096`; `"abc"` -> `400`
+  `n_predict must be a number`; `max_tokens: 8` + `n_predict: 0` -> `200`
+  (`max_tokens` wins); `n_predict: 8192` clamps to the cap.
+
+### Reproducer (`Qwen2.5-7B-Instruct-1M-Q4_K_M.gguf`, `--kv-dtype q8k_q4v --ctx 16384 --max-tokens 4096`, greedy `"The capital of France is"`, `temperature: 0.0`)
+
+| Request | HTTP | Wall | Literal result | `finish_reason` | `completion_tokens` |
+|---|---|---|---:|---|---:|
+| `max_tokens: -1`, `stop: ["."]` non-stream | `200` | `0.116 s` | `"text":" Paris"` (no trailing `.`) | `stop` | `2` |
+| `max_tokens: -1`, `stop: ["."]`, `stream: true` | `200` | `0.048 s` | `text:" Paris"` delta -> `finish_reason:"stop"` chunk -> `data: [DONE]`; `0` `.` chunks | `stop` | `2` |
+| `n_predict: -1` (no `max_tokens`), `stop: ["."]` | `200` | `0.057 s` | `"text":" Paris"` | `stop` | `2` |
+| `max_tokens: 2`, `stop: ["."]` (stop match at the cap) | `200` | `0.051 s` | `"text":" Paris"` (stream matches) | `stop` (not `length`) | `2` |
+
+Runner `generated_text` behind the non-stream case: ` Paris.`
+(`generated_tokens: 2`, `generated_ids: 12095, 13`, `decode_ms: 15.568`) —
+the loop broke on the `.` token instead of generating the `4096`-token
+cap. Streaming non-stream byte parity: both trim to `" Paris"`.
+
+### Cross-arch early stop (`hl-server`, `kv-dtype f16`, `ctx 8192`)
+
+| Model | Request | HTTP | Wall | `finish_reason` | Literal output |
+|---|---|---|---:|---|---|
+| `Llama-3.2-1B-Instruct-Q4_K_M` | completions `stop: ["."]`, `max_tokens: 512` | `200` | `0.115 s` | `stop` (`2` tok) | `" Paris"`; stream `0.016 s`, `[DONE]` |
+| `gemma-4-12b-it-Q4_K_M` | chat `stream: true`, ES prompt (auto `gemma` stops `<turn\|>`/`<end_of_turn>`) | `200` | `0.727 s` | `stop` (`8` tok) | `La capital de España es **Madrid**.` (clean UTF-8, no `<turn\|>`/`<end_of_turn>` leak, `[DONE]`) |
+| `gemma-4-12b-it-Q4_K_M` | chat `stop: ["**"]`, ES prompt (stream) | `200` | `0.377 s` | `stop` (`6` tok) | `La capital de España es ` (no `**` leak; runner `generated_text` `La capital de España es **`, `generated_ids: 4967, 5279, 569, 33646, 1115, 5213`) |
+| `gemma-4-12b-it-Q4_K_M` | completions `stop: ["."]`, `stream: true` | `200` | `0.525 s` | `stop` | `0` `.` chunks, `[DONE]` |
+| `gemma-4-12b-it-Q4_K_M` | chat `14` user stops -> `200`; `15` -> `400` | `200`/`400` | — | — | `stop must hold at most 14 strings with the gemma template` |
+| `Qwen3.5-9B-Q4_K_M` | completions `stop: ["."]`, `max_tokens: 512` | `200` | `0.293 s` | `stop` (`2` tok) | `" Paris"`; stream `0.224 s`, `[DONE]` |
+
+### Zero regression
+
+| Check | Result |
+|---|---|
+| `stop: []` / omitted `stop` (7B server + direct runner socket) | byte-identical legacy decode: `4` tokens `" Paris. It is"`, `finish: length` at `max_tokens: 4` |
+| `max_tokens: 2` without `stop` | `finish_reason: "length"`, `" Paris."`, `2` tokens (runner finish trusted, unchanged) |
+| `n_predict` validation | `0`/`-2`/`1.5` -> `400` `n_predict must be -1 or an integer in 1..=4096`; `"abc"` -> `400` `n_predict must be a number`; `n_predict: 8192` clamps + early-stops; `max_tokens: 8` + `n_predict: 0` -> `200` (`max_tokens` wins) |
+| `gemma-4-12b` chat without explicit stops | still ends at EOS `106` with `finish_reason: "stop"`, `8` tokens, `[DONE]` |
+| `Qwen3-30B-A3B` 40/8 `P1` 64 tok `f16` (dual GPU `--device 0 --split-device 1 --split-layer 40`) | `64/64` exact `generated_ids` vs baseline binary built from `main @ 7c6dc51` (`diff` IDENTICAL). Throughput in this session: new `6.6`/`6.3` tok/s vs baseline `5.9` tok/s on the same host (both GPUs shared with desktop/ComfyUI; the documented `81–82 tok/s` band did not reproduce here, A/B parity within noise: new `decode_ms 9695–10158` vs baseline `10840`). |
+| Single-GPU decode sanity | `Llama-3.2-1B` live server decode `444.29 tok/s`; `Qwen3.5-9B` `86.47 tok/s` (both above the documented `~290`/`~51` baselines) |
+| Teardown | every server ended with `hl-server stopped` after `SIGTERM`; `pgrep -af 'hl-server\|hl-runner'` -> zero orphans; `hl/.helios` removed |
+
+---
+
 # Pure Helios (`.hl`) Phase 36 — Diagnose & Fix `q4_0` KV Recall on `Qwen2.5-7B-Instruct-1M`
 
 `--kv-dtype q4_0` (20 B / 32) fails verbatim `NEEDLE` recall on

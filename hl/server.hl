@@ -473,32 +473,333 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
     });
 }
 
-fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
-    let max_tokens = cap;
-    if max_tokens > cap {
-        max_tokens = cap;
+fn is_json_space(c: Text) -> Boolean {
+    if c == " " || c == "\t" || c == "\n" || c == "\r" {
+        return true;
     }
-    match std::json::get(body, "max_tokens") {
-        case Ok(_): {
-            match std::json::get_number(body, "max_tokens") {
-                case Ok(v): {
-                    if v != std::math::floor(v) {
-                        return Error("max_tokens must be -1 or an integer in 1..=" + std::text::from_int(cap));
-                    }
-                    if v == -1.0 {
-                        max_tokens = cap;
-                    } else if v < 1.0 {
-                        return Error("max_tokens must be -1 or an integer in 1..=" + std::text::from_int(cap));
-                    } else if v > std::math::to_real(cap) {
-                        max_tokens = cap;
-                    } else {
-                        max_tokens = std::math::to_int(v);
-                    }
+    return false;
+}
+
+// Counts the elements of a JSON array when every element is a JSON string;
+// returns -1 for any other shape (non-array, scalar/number/bool/null/object/
+// nested-array element). JSON whitespace between tokens is tolerated.
+fn stop_array_count(raw: Text) -> Integer {
+    let n = std::text::length(raw);
+    let i = 0;
+    while i < n && is_json_space(std::text::slice(raw, i, i + 1)) {
+        i = i + 1;
+    }
+    if i >= n {
+        return -1;
+    }
+    if std::text::slice(raw, i, i + 1) != "[" {
+        return -1;
+    }
+    i = i + 1;
+    let count = 0;
+    let more = true;
+    while more {
+        while i < n && is_json_space(std::text::slice(raw, i, i + 1)) {
+            i = i + 1;
+        }
+        if i >= n {
+            return -1;
+        }
+        let c0 = std::text::slice(raw, i, i + 1);
+        if c0 == "]" {
+            i = i + 1;
+            more = false;
+        } else if c0 == "\"" {
+            i = i + 1;
+            let closed = false;
+            while i < n && !closed {
+                let s = std::text::slice(raw, i, i + 1);
+                if s == "\\" {
+                    i = i + 2;
+                } else if s == "\"" {
+                    i = i + 1;
+                    closed = true;
+                } else {
+                    i = i + 1;
                 }
-                case Error(_): { return Error("max_tokens must be a number"); }
+            }
+            if !closed {
+                return -1;
+            }
+            count = count + 1;
+            let sep_ok = false;
+            while i < n && !sep_ok {
+                let s = std::text::slice(raw, i, i + 1);
+                if is_json_space(s) {
+                    i = i + 1;
+                } else if s == "," {
+                    i = i + 1;
+                    sep_ok = true;
+                } else if s == "]" {
+                    i = i + 1;
+                    sep_ok = true;
+                    more = false;
+                } else {
+                    return -1;
+                }
+            }
+            if !sep_ok {
+                return -1;
+            }
+        } else {
+            return -1;
+        }
+    }
+    while i < n && is_json_space(std::text::slice(raw, i, i + 1)) {
+        i = i + 1;
+    }
+    if i != n {
+        return -1;
+    }
+    return count;
+}
+
+fn json_skip_ws(t: Text, i: Integer) -> Integer {
+    let n = std::text::length(t);
+    let j = i;
+    while j < n && is_json_space(std::text::slice(t, j, j + 1)) {
+        j = j + 1;
+    }
+    return j;
+}
+
+fn json_skip_string(t: Text, i: Integer) -> Integer {
+    let n = std::text::length(t);
+    let j = i + 1;
+    let done = false;
+    while j < n && !done {
+        let q = -1;
+        match std::text::index_of_from(t, "\"", j) {
+            case Ok(v): { q = v; }
+            case Error(_): { }
+        }
+        let b = -1;
+        match std::text::index_of_from(t, "\\", j) {
+            case Ok(v): { b = v; }
+            case Error(_): { }
+        }
+        if q < 0 && b < 0 {
+            return n;
+        }
+        if b >= 0 && (q < 0 || b < q) {
+            j = b + 2;
+        } else {
+            return q + 1;
+        }
+    }
+    return j;
+}
+
+// Decodes the target-th element of a canonical JSON array of strings text.
+// Avoids dotted std::json paths, which can be shadowed by literal keys.
+fn json_array_string_at(raw: Text, target: Integer) -> Result<Text, Text> {
+    let n = std::text::length(raw);
+    let i = json_skip_ws(raw, 0);
+    let out = "";
+    let failed = false;
+    if i >= n || std::text::slice(raw, i, i + 1) != "[" {
+        failed = true;
+    } else {
+        i = i + 1;
+        let idx = 0;
+        let more = true;
+        while more && !failed {
+            i = json_skip_ws(raw, i);
+            if i >= n {
+                failed = true;
+            } else {
+                let c = std::text::slice(raw, i, i + 1);
+                if c == "]" {
+                    more = false;
+                    failed = idx <= target;
+                } else if c == "\"" {
+                    let ke = json_skip_string(raw, i);
+                    if idx == target {
+                        let token = std::text::slice(raw, i, ke);
+                        let probe = "{\"e\":" + token + "}";
+                        match std::json::get(probe, "e") {
+                            case Ok(v): { out = v; }
+                            case Error(_): { failed = true; }
+                        }
+                        more = false;
+                    } else {
+                        idx = idx + 1;
+                        i = json_skip_ws(raw, ke);
+                        if i < n && std::text::slice(raw, i, i + 1) == "," {
+                            i = i + 1;
+                        }
+                    }
+                } else {
+                    failed = true;
+                }
             }
         }
+    }
+    if failed {
+        return Error("stop must be an array of strings");
+    }
+    return Ok(out);
+}
+
+fn json_skip_value(t: Text, i: Integer) -> Integer {
+    let n = std::text::length(t);
+    let j = json_skip_ws(t, i);
+    if j >= n {
+        return n;
+    }
+    let c = std::text::slice(t, j, j + 1);
+    if c == "\"" {
+        return json_skip_string(t, j);
+    }
+    if c == "{" || c == "[" {
+        let depth = 0;
+        let k = j;
+        let done = false;
+        while k < n && !done {
+            let ch = std::text::slice(t, k, k + 1);
+            if ch == "\"" {
+                k = json_skip_string(t, k);
+            } else if ch == "{" || ch == "[" {
+                depth = depth + 1;
+                k = k + 1;
+            } else if ch == "}" || ch == "]" {
+                depth = depth - 1;
+                k = k + 1;
+                if depth == 0 {
+                    done = true;
+                }
+            } else {
+                k = k + 1;
+            }
+        }
+        return k;
+    }
+    let k2 = j;
+    let at_end = false;
+    while k2 < n && !at_end {
+        let ch = std::text::slice(t, k2, k2 + 1);
+        if ch == "," || ch == "}" || ch == "]" || is_json_space(ch) {
+            at_end = true;
+        } else {
+            k2 = k2 + 1;
+        }
+    }
+    return k2;
+}
+
+// First significant byte of the FIRST top-level member named `key` (the
+// runtime std::json::get resolves the first occurrence): `"` string, `[`
+// array, `{` object, `t`/`f` boolean, `n` null, `-`/digit number. Returns
+// "" when absent or when the document is not a JSON object. Bodies are
+// validated JSON before parse_opts runs.
+fn json_top_value_kind(body: Text, key: Text) -> Text {
+    let n = std::text::length(body);
+    let i = json_skip_ws(body, 0);
+    let kind = "";
+    if i < n && std::text::slice(body, i, i + 1) == "{" {
+        i = i + 1;
+        let scanning = true;
+        while scanning && i < n {
+            i = json_skip_ws(body, i);
+            if i >= n {
+                scanning = false;
+            } else {
+                let c = std::text::slice(body, i, i + 1);
+                if c == "}" {
+                    scanning = false;
+                } else if c == "," {
+                    i = i + 1;
+                } else if c == "\"" {
+                    let ks = i;
+                    let ke = json_skip_string(body, i);
+                    let raw_key = std::text::slice(body, ks, ke);
+                    let decoded = raw_key;
+                    let probe_doc = "{\"k\":" + raw_key + "}";
+                    match std::json::get(probe_doc, "k") {
+                        case Ok(v): { decoded = v; }
+                        case Error(_): { }
+                    }
+                    i = json_skip_ws(body, ke);
+                    if i < n && std::text::slice(body, i, i + 1) == ":" {
+                        i = i + 1;
+                    }
+                    i = json_skip_ws(body, i);
+                    if i >= n {
+                        scanning = false;
+                    } else if decoded == key {
+                        kind = std::text::slice(body, i, i + 1);
+                        scanning = false;
+                    } else {
+                        i = json_skip_value(body, i);
+                    }
+                } else {
+                    scanning = false;
+                }
+            }
+        }
+    }
+    return kind;
+}
+
+fn json_value_text(doc: Text, path: Text) -> Text {
+    let out = "";
+    match std::json::get(doc, path) {
+        case Ok(v): { out = v; }
         case Error(_): { }
+    }
+    return out;
+}
+
+fn parse_limit_field(body: Text, key: Text, cap: Integer) -> Result<Integer, Text> {
+    match std::json::get_number(body, key) {
+        case Ok(v): {
+            if v != std::math::floor(v) {
+                return Error(key + " must be -1 or an integer in 1..=" + std::text::from_int(cap));
+            }
+            if v == -1.0 {
+                return Ok(cap);
+            }
+            if v < 1.0 {
+                return Error(key + " must be -1 or an integer in 1..=" + std::text::from_int(cap));
+            }
+            if v > std::math::to_real(cap) {
+                return Ok(cap);
+            }
+            return Ok(std::math::to_int(v));
+        }
+        case Error(_): { return Error(key + " must be a number"); }
+    }
+}
+
+fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
+    let max_tokens = cap;
+    let has_max_tokens = false;
+    match std::json::get(body, "max_tokens") {
+        case Ok(_): { has_max_tokens = true; }
+        case Error(_): { }
+    }
+    if has_max_tokens {
+        match parse_limit_field(body, "max_tokens", cap) {
+            case Ok(v): { max_tokens = v; }
+            case Error(e): { return Error(e); }
+        }
+    } else {
+        let has_n_predict = false;
+        match std::json::get(body, "n_predict") {
+            case Ok(_): { has_n_predict = true; }
+            case Error(_): { }
+        }
+        if has_n_predict {
+            match parse_limit_field(body, "n_predict", cap) {
+                case Ok(v): { max_tokens = v; }
+                case Error(e): { return Error(e); }
+            }
+        }
     }
     let temperature = 1.0;
     match std::json::get(body, "temperature") {
@@ -526,28 +827,41 @@ fn parse_opts(body: Text, cap: Integer) -> Result<GenOptions, Text> {
         case Error(_): { }
     }
     let stops: List<Text> = [];
-    match std::json::get(body, "stop") {
-        case Ok(v): {
-            let trimmed = std::text::trim(v);
-            if std::text::starts_with(trimmed, "[") {
-                let si = 0;
-                let more = true;
-                while si < 16 && more {
-                    match std::json::get(body, "stop." + std::text::from_int(si)) {
-                        case Ok(s): {
-                            if s != "" && s != "null" {
-                                std::list::push(stops, s);
-                            }
-                        }
-                        case Error(_): { more = false; }
-                    }
-                    si = si + 1;
-                }
-            } else if trimmed != "" && trimmed != "null" {
-                std::list::push(stops, trimmed);
+    let stop_kind = json_top_value_kind(body, "stop");
+    if stop_kind == "\"" {
+        let s = json_value_text(body, "stop");
+        if s != "" {
+            if std::text::length(s) > 128 {
+                return Error("stop strings must be at most 128 bytes");
             }
+            std::list::push(stops, s);
         }
-        case Error(_): { }
+    } else if stop_kind == "[" {
+        let raw = json_value_text(body, "stop");
+        let count = stop_array_count(raw);
+        if count < 0 {
+            return Error("stop must be a string or an array of strings");
+        }
+        if count > 16 {
+            return Error("stop must hold at most 16 strings");
+        }
+        let si = 0;
+        while si < count {
+            let s = "";
+            match json_array_string_at(raw, si) {
+                case Ok(x): { s = x; }
+                case Error(_): { return Error("stop must be a string or an array of strings"); }
+            }
+            if std::text::length(s) > 128 {
+                return Error("stop strings must be at most 128 bytes");
+            }
+            if s != "" {
+                std::list::push(stops, s);
+            }
+            si = si + 1;
+        }
+    } else if stop_kind != "" && stop_kind != "n" {
+        return Error("stop must be a string or an array of strings");
     }
     return Ok(record GenOptions {
         max_tokens: max_tokens,
@@ -853,14 +1167,16 @@ fn extract_completion_prompt(body: Text) -> Result<Text, Text> {
 }
 
 fn with_gemma_stop(stops: List<Text>) -> List<Text> {
+    // The runner accepts at most 16 stops; reserve the two automatic gemma
+    // turn markers first so they are always present and never leak.
     let out: List<Text> = [];
+    std::list::push(out, "<turn|>");
+    std::list::push(out, "<end_of_turn>");
     let si = 0;
     while si < std::list::len(stops) {
         std::list::push(out, stops[si]);
         si = si + 1;
     }
-    std::list::push(out, "<turn|>");
-    std::list::push(out, "<end_of_turn>");
     return out;
 }
 
@@ -879,6 +1195,9 @@ fn build_chat_request(body: Text, cap: Integer, chat_template: Text, max_body_by
     }
     let stops = opts.stops;
     if chat_template == "gemma" {
+        if std::list::len(stops) > 14 {
+            return Error("stop must hold at most 14 strings with the gemma template");
+        }
         stops = with_gemma_stop(stops);
     }
     let tools_present = false;
@@ -940,6 +1259,9 @@ fn build_completion_request(body: Text, cap: Integer, chat_template: Text, max_b
     }
     let stops = opts.stops;
     if chat_template == "gemma" {
+        if std::list::len(stops) > 14 {
+            return Error("stop must hold at most 14 strings with the gemma template");
+        }
         stops = with_gemma_stop(stops);
     }
     let prompt = "";
@@ -1109,10 +1431,31 @@ fn runner_stop(sess: RunnerSession) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn runner_open_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<Text, Text> with net {
+fn stops_json(stops: List<Text>) -> Text {
+    if std::list::len(stops) == 0 {
+        return "";
+    }
+    let out = "\"stop\":[";
+    let si = 0;
+    while si < std::list::len(stops) {
+        if si > 0 {
+            out = out + ",";
+        }
+        out = out + "\"" + json_escape(stops[si]) + "\"";
+        si = si + 1;
+    }
+    return out + "]";
+}
+
+fn runner_open_request(sess: RunnerSession, prompt: Text, max_tokens: Integer, stops: List<Text>) -> Result<Text, Text> with net {
     let stream = std::socket::unix_connect(sess.sock_path)?;
+    let stop_field = stops_json(stops);
+    let extra = "";
+    if stop_field != "" {
+        extra = "," + stop_field;
+    }
     let req_line = "{\"prompt\":\"" + json_escape(prompt)
-        + "\",\"max_tokens\":" + std::text::from_int(max_tokens) + "}\n";
+        + "\",\"max_tokens\":" + std::text::from_int(max_tokens) + extra + "}\n";
     match std::socket::unix_write(stream, req_line) {
         case Ok(_): { return Ok(stream); }
         case Error(e): {
@@ -1251,7 +1594,7 @@ fn stream_finish(stream: Text) -> Boolean with net {
 
 fn stream_generation(server: Text, req_id: Text, runner: RunnerSession, req: GenRequest, model_id: Text, created: Integer, resp_id: Text, kind: Text) -> HandlerOutcome with net, time {
     let sock = "";
-    match runner_open_request(runner, req.prompt, req.max_tokens) {
+    match runner_open_request(runner, req.prompt, req.max_tokens, req.stops) {
         case Ok(s): { sock = s; }
         case Error(e): {
             return record HandlerOutcome {
@@ -1423,9 +1766,6 @@ fn stream_generation(server: Text, req_id: Text, runner: RunnerSession, req: Gen
     if finish == "" {
         finish = "stop";
     }
-    if result.completion_tokens >= req.max_tokens {
-        finish = "length";
-    }
     let extra = ",\"usage\":" + usage_json(result) + ",\"timings\":" + timings_json(result);
     if stream_open {
         if kind == "chat" {
@@ -1503,9 +1843,9 @@ fn stream_buffered_chat(server: Text, req_id: Text, model_id: Text, created: Int
     };
 }
 
-fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer) -> Result<EngineResult, Text> with net, time {
+fn runner_request(sess: RunnerSession, prompt: Text, max_tokens: Integer, stops: List<Text>) -> Result<EngineResult, Text> with net, time {
     let stream = "";
-    match runner_open_request(sess, prompt, max_tokens) {
+    match runner_open_request(sess, prompt, max_tokens, stops) {
         case Ok(s): { stream = s; }
         case Error(e): { return Error(e); }
     }
@@ -1872,7 +2212,7 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
         return stream_generation(server, req_id, runner, req, model_id, created, resp_id, "chat");
     }
     let result = empty_engine_result();
-    match runner_request(runner, req.prompt, req.max_tokens) {
+    match runner_request(runner, req.prompt, req.max_tokens, req.stops) {
         case Ok(r): { result = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -1903,9 +2243,6 @@ fn handle_chat(cfg: ServerConfig, runner: RunnerSession, body: Text, model_id: T
     let finish = result.finish;
     if finish == "" {
         finish = "stop";
-    }
-    if result.completion_tokens >= req.max_tokens {
-        finish = "length";
     }
     if tc.found {
         finish = "tool_calls";
@@ -1951,7 +2288,7 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
         return stream_generation(server, req_id, runner, req, model_id, created, resp_id, "completion");
     }
     let result = empty_engine_result();
-    match runner_request(runner, req.prompt, req.max_tokens) {
+    match runner_request(runner, req.prompt, req.max_tokens, req.stops) {
         case Ok(r): { result = r; }
         case Error(e): {
             return record HandlerOutcome {
@@ -1967,9 +2304,6 @@ fn handle_completions(cfg: ServerConfig, runner: RunnerSession, body: Text, mode
     let finish = result.finish;
     if finish == "" {
         finish = "stop";
-    }
-    if result.completion_tokens >= req.max_tokens {
-        finish = "length";
     }
     let payload = completion_response(model_id, created, resp_id, result, finish);
     return record HandlerOutcome {

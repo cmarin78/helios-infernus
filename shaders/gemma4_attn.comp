@@ -6,7 +6,8 @@
 //   id 1 KV_Q8  : 0 = f32/f16 layout, 1 = Q8_0 9-word blocks
 //                 (word 0 = f16 scale, words 1..8 = 32 signed int8),
 //                 2 = Q4_0 5-word blocks (word 0 = f16 scale, words 1..4 =
-//                 32 signed 4-bit nibbles).
+//                 32 signed 4-bit nibbles),
+//                 3 = mixed-precision K Q8_0 (9-word) + V Q4_0 (5-word).
 //
 // Bindings:
 //   0 q       (f32[q_dim])
@@ -189,7 +190,7 @@ void main() {
             uint len = re - k0;
             if (len > bk) { len = bk; }
 
-            if (KV_Q8 >= 2u) {
+            if (KV_Q8 == 2u) {
                 uint nb = len * blocks_head;
                 uint bi = lid;
                 while (bi < nb) {
@@ -487,7 +488,7 @@ void main() {
     for (uint t = lid; t < count; t += 128u) {
         uint page = (start + t) % p.stride;
         float dotv = 0.0;
-        if (KV_Q8 >= 2u) {
+        if (KV_Q8 == 2u) {
             uint blocks_page = p.kv_dim >> 5u;
             uint blocks_head = hd >> 5u;
             uint kbase = p.base + page * blocks_page * 5u + kv * blocks_head * 5u;

@@ -7,7 +7,8 @@
 //   id 2 KV_Q8   : 0 = f32/f16 layout, 1 = Q8_0 9-word blocks
 //                  (word 0 = f16 scale, words 1..8 = 32 signed int8),
 //                  2 = Q4_0 5-word blocks (word 0 = f16 scale, words 1..4 =
-//                  32 signed 4-bit nibbles).
+//                  32 signed 4-bit nibbles),
+//                  3 = mixed-precision K Q8_0 (9-word) + V Q4_0 (5-word).
 //
 // Bindings:
 //   0 qfull        (f32[n_head * 2 * head_dim], per head: q then gate)
@@ -187,12 +188,14 @@ void main() {
             gate[head * hd + lid] = 1.0 / (1.0 + exp(-g0));
             gate[head * hd + lid + hd2] = 1.0 / (1.0 + exp(-g1));
         } else {
-            if (KV_Q8 >= 2u) {
+            if (KV_Q8 != 0u) {
                 uint blocks_head = hd >> 5u;
                 uint blocks_page = p.kv_dim >> 5u;
                 uint warp0 = lid >> 5u;
                 uint lane0 = lid & 31u;
                 for (uint pass = 0u; pass < 2u; ++pass) {
+                    bool is_q4 = (pass == 0u) ? (KV_Q8 == 2u) : (KV_Q8 >= 2u);
+                    float denom = is_q4 ? 7.0 : 127.0;
                     for (uint base_blk = 0u; base_blk < blocks_head; base_blk += 4u) {
                         uint block = base_blk + warp0;
                         float x = 0.0;
@@ -212,25 +215,31 @@ void main() {
                             barrier();
                         }
                         float sf = unpackHalf2x16(
-                            packHalf2x16(vec2(red[warp0 * 32u] / 7.0, 0.0))
+                            packHalf2x16(vec2(red[warp0 * 32u] / denom, 0.0))
                         ).x;
                         int qi = 0;
                         if (sf > 0.0) {
                             qi = int(round(x / sf));
-                            if (qi > 7) { qi = 7; }
-                            if (qi < -8) { qi = -8; }
+                            if (is_q4) {
+                                if (qi > 7) { qi = 7; }
+                                if (qi < -8) { qi = -8; }
+                            } else {
+                                if (qi > 127) { qi = 127; }
+                                if (qi < -127) { qi = -127; }
+                            }
                         }
                         qsh[base_blk * 32u + lid] = qi;
                         barrier();
                         if (block < blocks_head) {
                             uint b_index = head * blocks_head + block;
-                            uint wbase = ((p.slot * p.capacity + page) * blocks_page + b_index) * 5u;
+                            uint wbase = ((p.slot * p.capacity + page) * blocks_page + b_index)
+                                * (is_q4 ? 5u : 9u);
                             if (lane0 == 0u) {
                                 uint sw = packHalf2x16(vec2(sf, 0.0));
                                 if (pass == 0u) { keys[wbase] = sw; }
                                 else { values[wbase] = sw; }
                             }
-                            if ((lane0 & 7u) == 0u) {
+                            if (is_q4 && (lane0 & 7u) == 0u) {
                                 uint idx = base_blk * 32u + lid;
                                 uint word = 0u;
                                 uint k = 0u;
@@ -240,55 +249,7 @@ void main() {
                                 }
                                 if (pass == 0u) { keys[wbase + 1u + (lane0 >> 3u)] = word; }
                                 else { values[wbase + 1u + (lane0 >> 3u)] = word; }
-                            }
-                        }
-                        barrier();
-                    }
-                }
-            } else if (KV_Q8 != 0u) {
-                uint blocks_head = hd >> 5u;
-                uint blocks_page = p.kv_dim >> 5u;
-                uint warp0 = lid >> 5u;
-                uint lane0 = lid & 31u;
-                for (uint pass = 0u; pass < 2u; ++pass) {
-                    for (uint base_blk = 0u; base_blk < blocks_head; base_blk += 4u) {
-                        uint block = base_blk + warp0;
-                        float x = 0.0;
-                        if (block < blocks_head) {
-                            uint d = block * 32u + lane0;
-                            x = (pass == 0u) ? tmp[d] : vbuf[kv_base + d];
-                        }
-                        red[warp0 * 32u + lane0] = abs(x);
-                        barrier();
-                        for (uint off = 16u; off > 0u; off >>= 1u) {
-                            if (lane0 < off) {
-                                red[warp0 * 32u + lane0] = max(
-                                    red[warp0 * 32u + lane0],
-                                    red[warp0 * 32u + lane0 + off]
-                                );
-                            }
-                            barrier();
-                        }
-                        float sf = unpackHalf2x16(
-                            packHalf2x16(vec2(red[warp0 * 32u] / 127.0, 0.0))
-                        ).x;
-                        int qi = 0;
-                        if (sf > 0.0) {
-                            qi = int(round(x / sf));
-                            if (qi > 127) { qi = 127; }
-                            if (qi < -127) { qi = -127; }
-                        }
-                        qsh[base_blk * 32u + lid] = qi;
-                        barrier();
-                        if (block < blocks_head) {
-                            uint b_index = head * blocks_head + block;
-                            uint wbase = ((p.slot * p.capacity + page) * blocks_page + b_index) * 9u;
-                            if (lane0 == 0u) {
-                                uint sw = packHalf2x16(vec2(sf, 0.0));
-                                if (pass == 0u) { keys[wbase] = sw; }
-                                else { values[wbase] = sw; }
-                            }
-                            if ((lane0 & 3u) == 0u) {
+                            } else if (!is_q4 && (lane0 & 3u) == 0u) {
                                 uint idx = base_blk * 32u + lid;
                                 uint word = (uint(qsh[idx]) & 0xffu)
                                     | ((uint(qsh[idx + 1u]) & 0xffu) << 8u)
@@ -381,7 +342,7 @@ void main() {
             uint len = re - k0;
             if (len > bk) { len = bk; }
 
-            if (KV_Q8 >= 2u) {
+            if (KV_Q8 == 2u) {
                 uint nb = len * blocks_head;
                 uint bi = lid;
                 while (bi < nb) {
@@ -649,7 +610,7 @@ void main() {
 
     for (uint t = lid; t < count; t += 128u) {
         float dotv = 0.0;
-        if (KV_Q8 >= 2u) {
+        if (KV_Q8 == 2u) {
             uint blocks_head = hd >> 5u;
             uint blocks_page = p.kv_dim >> 5u;
             uint kbase = ((p.slot * p.capacity + t) * blocks_page

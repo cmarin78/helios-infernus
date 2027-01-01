@@ -261,10 +261,10 @@ fn parse_args() -> Result<ServerConfig, Text> with sys, fs {
             i = i + 1;
             if i >= n { return Error("missing value for --kv-dtype"); }
             let v = std::list::get(argv, i);
-            if v == "f32" || v == "f16" || v == "q8_0" || v == "q4_0" {
+            if v == "f32" || v == "f16" || v == "q8_0" || v == "q4_0" || v == "q8k_q4v" {
                 kv_dtype = v;
             } else {
-                return Error("--kv-dtype must be f32, f16, q8_0 or q4_0: " + v);
+                return Error("--kv-dtype must be f32, f16, q8_0, q4_0 or q8k_q4v: " + v);
             }
         } else if a == "--max-tokens" {
             i = i + 1;

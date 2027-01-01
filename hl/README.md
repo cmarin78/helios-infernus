@@ -1,3 +1,211 @@
+# Pure Helios (`.hl`) Phase 40 — `gpt-oss` Architecture Support (`MXFP4` MoE + `gpt-oss-20b` Live E2E)
+
+`gpt-oss` (`general.architecture = "gpt-oss"`) is now accepted by
+`hl/gguf.hl` and executed end-to-end by a new dedicated pure-Vulkan 1.0 path
+in `hl/runner.hl` (the existing `qwen2`, `qwen3moe`, `qwen35`, `gemma4` and
+`llama` paths are untouched). Two new shaders implement the missing quant and
+gpt-oss kernels:
+
+| Shader | Role |
+|---|---|
+| `shaders/q5_0_matvec.comp` / `.spv` (10,276 B) | raw GGUF `Q5_0` (22 B / 32) matvec with bias/residual flags (`60` tensors on 20b: Q/K all layers + V on 12 layers) |
+| `shaders/moe_ffn_mxfp4.comp` / `.spv` (37,032 B) | specialization `MODE`: `0` indexed MXFP4 MoE gate/up + per-expert biases + `SWIGLU_OAI`; `1` indexed MXFP4 down + bias + routed weighted residual; `2` router (F32 logits + bias, deterministic top-k softmax); `3` causal GQA attention with per-head attention-sink logits, optional sliding window and f16 pair-major KV |
+
+`f16_matvec.comp` was **not** added: `gpt-oss-20b-UD-Q4_K_XL` has no F16
+dense tensors (only the `120b-F16` inspect-only model does; see Phase 41).
+
+All pre-existing `.comp` / `.spv` shaders are byte-unchanged.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | `GgufInfo.arch_gptoss`; parses `gpt-oss.{block_count, context_length, embedding_length, feed_forward_length, attention.head_count, attention.head_count_kv, attention.key_length, attention.value_length, attention.layer_norm_rms_epsilon, attention.sliding_window, rope.freq_base, rope.scaling.type/factor/original_context_length, expert_count, expert_used_count, expert_feed_forward_length}`; validates `head_dim = 64`, `key_length = value_length`, `yarn` scaling, `top_k <= n_experts`, `n_embd/n_ff/expert_ff % 32 == 0`; `gptoss_is_swa(g, layer) = layer % 2 == 0`. `--inspect-gguf` prints gpt-oss metadata fields. |
+| `hl/runner.hl` | New `go_*` path (`go_run`, `go_load`, `go_upload_layers`, `go_alloc_bufs`, `go_fill_rope_tables`, `go_record_forward`, `go_dispatch_matvec`, `go_dequant_embedding`, `go_prepare_token`, `go_run_token`, `go_free_state`). `run()` dispatches `arch_gptoss != 0` before the generic architecture/quant checks. gpt-oss requires `--kv-dtype f16` (f16 pair-major KV; any other KV dtype, `--split-device/-layer`, `--lookup`, `--draft`, `--expert-cache-slots`, `--kv-sinks/--kv-window`, and `--serve-unix` fail closed on gpt-oss). Tokenizer: `pre = "gpt-4o"` enables 1–3 digit grouping and atoms matching of `token_type == 3` CONTROL tokens (longest first); P1/P2 prompt IDs are hardcoded after verifying the tokenizer path via `--prompt-text`. |
+| `shaders/q5_0_matvec.comp` / `.spv` | New Vulkan 1.0 matvec over raw 22 B `Q5_0` blocks (`f16 d`, `u32 qh`, `qs[16]`), 8 rows/workgroup, shared-tree reduction, same 16 B push/5-binding ABI as `q8_0_matvec`. |
+| `shaders/moe_ffn_mxfp4.comp` / `.spv` | New gpt-oss kernels: MODE 0/1 reuse the Phase 39 E8M0 + doubled-E2M1 MXFP4 math with indexed expert rows; MODE 2 router; MODE 3 attention (sinks/window/f16 KV). `MODE` is spec id 0; 15-slot descriptor union (unused slots alias valid buffers). |
+| `hl/README.md` | This Phase 40 section. |
+
+`hl/server.hl`, `sourcelang`, `kronos`, `light-reasoning` and ComfyUI were not
+touched.
+
+## Exact `gpt-oss` quirks verified against `llama.cpp b12284` CUDA
+
+- **Architecture metadata (both local models):** `n_embd = 2880`,
+  `n_ff = 2880`, `head_count = 64`, `head_count_kv = 8`,
+  `head_dim = key_length = value_length = 64`, `n_experts = 32/128`,
+  `top_k = 4`, `expert_ff = 2880`, `sliding_window = 128`,
+  `context_length = 131072`, `rope.freq_base = 150000`,
+  `rope.scaling.type = yarn`, `factor = 32`, `original_context_length = 4096`,
+  `rms_epsilon = 1e-5`.
+- **Attention sinks:** `blk.<i>.attn_sinks.weight` `[64]` is a per-head logit
+  appended to the softmax denominator with zero V contribution. Our online
+  softmax initializes `m = sink[h]`, `l = 1.0`, `acc = 0`; the sink is never
+  multiplied by any V row.
+- **Sliding window alternation:** `load_swa_pattern(2, false)` => even layers
+  `0,2,…,22` are sliding-window (`128` tokens), odd layers `1,3,…,23` are full
+  attention. Confirmed from b12284 `load_tensors: layer N ... is_swa = 1/0`.
+- **Biases:** `attn_q/k/v.bias` added to the projections (matvec `flags = 1`);
+  `attn_output.bias` added together with the residual (`flags = 3`);
+  `ffn_gate_inp.bias` added to router logits; `ffn_gate/up_exps.bias[e, r]`
+  added before `SWIGLU_OAI`; `ffn_down_exps.bias[e, r]` added before the
+  per-expert route weight (`y = residual + Σ_slot w_slot * (dot + bias)`).
+- **MoE routing:** top-4 of raw biased router logits (descending, ties keep
+  lower expert index), then softmax over the selected 4 logits (same as
+  llama.cpp `LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT`). Expert weight
+  layout is expert-major `((e * rows_per_expert + r) * blocks * 17)`.
+- **`SWIGLU_OAI` (gpt-oss variant):** `x = min(gate, 7)`,
+  `y = clamp(up, -7, 7)`, `out = (x / (1 + exp(-1.702 * x))) * (y + 1)`.
+- **YaRN RoPE:** `freq_scale = 1/32`, `theta_extrap = pos * 150000^(-2i/64)` in
+  NeoX pair layout `(i, i+32)`; `beta_fast = 32`, `beta_slow = 1` defaults;
+  truncated correction dims `corr_low = floor(8.093) = 8`,
+  `corr_high = ceil(17.397) = 18`; `ramp = 1 - clamp((i - low)/(high - low),
+  0, 1)`; final `cos/sin *= mscale = 1 + 0.1 * ln(32) = 1.34657`.
+- **Attention scale:** `1 / sqrt(64) = 0.125`.
+- **Dense quant mix (20b):** `Q5_0` 60 tensors (Q/K all 24 layers + V on 12
+  layers), `Q8_0` 14 (`V` on the other 12 layers, `token_embd.weight`,
+  `output.weight`), `Q4_K` 14 `attn_output.weight`, `Q6_K` 10
+  `attn_output.weight`; expert weights `MXFP4` 72 tensors. `token_embd` has no
+  sqrt(n_embd) scaling (unlike gemma4).
+- **`Q5_0` block:** 22 B (`f16 d`, `u32 qh`, `qs[16]`):
+  `x0 = (qs[j] & 0xf | ((qh >> j) & 1) << 4) - 16`,
+  `x1 = (qs[j] >> 4 | ((qh >> (j+16)) & 1) << 4) - 16`;
+  `y[j] = x0*d`, `y[j+16] = x1*d`.
+- **MXFP4 experts:** unchanged from Phase 39 (`17 B / 32`, E8M0 half scale,
+  doubled E2M1 LUT), wrapped with indexed expert-row offsets.
+
+## Verification evidence
+
+- **Allowlist:** modified/added files are exactly
+  `hl/gguf.hl`, `hl/runner.hl`, `hl/README.md`,
+  `shaders/q5_0_matvec.{comp,spv}`, `shaders/moe_ffn_mxfp4.{comp,spv}`;
+  `hl/.helios` removed; the main worktree was not modified.
+- **Shaders:** `glslangValidator -V --target-env vulkan1.0` +
+  `spirv-val --target-env vulkan1.0` PASS on both new shaders
+  (`q5_0_matvec.spv` 10,276 B, `moe_ffn_mxfp4.spv` 37,032 B).
+- **Check/build:** `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`
+  -> `ok: hl/runner.hl (314 functions, 0 diagnostics)`;
+  `helios build hl/runner.hl -o target/hl-runner` -> PASS.
+- **`--inspect-gguf` (resolve symlinks with `readlink -f`):**
+  - `gpt-oss-20b-UD-Q4_K_XL.gguf` (blob
+    `.../blobs/10fe673de12c20b74b8d670a9fdf0fd36b43b0a86ffc04daeb175c0a2b98c4f9`,
+    11,872,347,328 B): `architecture: gpt-oss`, `24` layers,
+    `expert_count: 32`, `used: 4`, `459` tensors, `11,859,338,496` tensor bytes,
+    histogram `F32 289 / 36,731,136 B`, `Q5_0 60 / 231,137,280 B`,
+    `Q8_0 14 / 1,249,459,200 B`, `Q4_K 14 / 92,897,280 B`,
+    `Q6_K 10 / 96,768,000 B`, `MXFP4 72 / 10,152,345,600 B`;
+    `inspect_ms: 72.116`.
+  - `gpt-oss-120b-F16.gguf` (blob
+    `.../blobs/f7/f7c8b3cdb2bacb3cef00372f4fa3070f250a2d8838cec29653b9b9db8238a583`,
+    65,369,017,728 B): `architecture: gpt-oss`, `36` layers,
+    `expert_count: 128`, `used: 4`, `687` tensors, `65,355,994,368` tensor bytes,
+    histogram `F32 433 / 214,357,248 B`, `F16 146 / 4,227,563,520 B`,
+    `MXFP4 108 / 60,914,073,600 B`; `inspect_ms: 78.62`.
+- **Live E2E parity vs `llama.cpp b12284` CUDA (RTX 4060 Ti, greedy, 32 tokens):**
+  CUDA libs loaded from `bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64`
+  (`llama-completion` with `-no-cnv`, `llama-server` `/completion`, and
+  `llama-bench -ngl 99`).
+
+| Prompt | Prompt IDs | `helios` tokens | `helios` prefill tok/s (per-token) | `helios` decode tok/s | `helios` decode ms | `llama.cpp` same-prompt prompt tok/s | `llama.cpp` same-prompt decode tok/s | Exact IDs |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `P1` (`The capital of France is`) | 5 | 32 | 94.93 | 96.76 | 330.731 | 121.44 | 94.27 | **32/32 exact** |
+| `P2` (`fn fibonacci(n: u64) -> u64 {`) | 11 | 32 | 94.59 | 98.29 | 325.573 | 213.35 | 94.31 | **32/32 exact** |
+
+- `llama.cpp b12284` CUDA `llama-bench` baseline (same model, `-ngl 99`,
+  `-p 64 -n 32 -r 2`): `pp64 = 1285.71 ± 41.51 tok/s`,
+  `tg32 = 102.97 ± 0.23 tok/s`.
+- **Ratios:** `helios` decode vs `llama-bench tg32` = **0.94× / 0.95×** (P1
+  `96.76/102.97 = 0.94×`, P2 `98.29/102.97 = 0.95×`); vs same-prompt
+  `llama-server` decode = **1.03× / 1.04×** (P1 `96.76/94.27`, P2
+  `98.29/94.31`). `helios` prefill here is token-by-token (no batched prefill
+  in this path), so it is not comparable to llama.cpp batched `pp64`
+  (`94.93/1285.71 = 0.074×`, `94.59/1285.71 = 0.074×`).
+- **Peak GPU MiB (nvidia-smi 50 ms sampling):** `helios` **10,837 MiB**
+  (both P1/P2); `llama-server` same prompt/config **11,015 MiB**
+  (server context 512 / 4 slots; helios context capacity 48/64).
+- **KV:** `kv_mib: 2.25` (P1, capacity 48) and `3` (P2, capacity 64)
+  = `24 layers * 2 (K+V) * 512 f16 * capacity`; `vram_weights_bytes =
+  11,282,232,576`; `load_ms` ≈ `10069 ms` (P1) / `8094 ms` (P2) for the
+  11.28 GB GPU upload.
+- **Prompt tokenizer path (`--prompt-text`)** produces the same
+  `prompt_ids` for P1 (`976, 9029, 328, 10128, 382`) and P2
+  (`13682, 165916, 2406, 25, 337, 2220, 8, 2747, 337, 2220, 354`).
+- **Generated text** matches the llama.cpp completion byte-for-byte:
+  P1 ` Paris."\n\nSure! Here's a simple example of a Python program that uses
+  the \`requests\` library to fetch a webpage and then uses the \`BeautifulSoup\``;
+  P2 ` ... }\n\nfn main() {...}`.
+- **Zero regression (final binary):**
+  - `Llama-3.2-1B-Instruct-Q4_K_M` `P1` 16 tok `f16`:
+      `12366, 13, 578, 6864, 315, 9822, 374, 12366, 13, 578, 6864, 315, 9822, 374, 12366, 13`
+      (**16/16 exact**, `286.72 tok/s`).
+  - `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` `40/8` `--device 0 --split-device 1
+    --split-layer 40` `P1` 64 tok `f16`: **64/64 `generated_ids` identical**
+    to a baseline binary built from `main @ b55213d` (`diff` of IDs identical,
+    `84.08 tok/s`).
+- **Teardown:** zero orphan `hl-runner` / `llama-server` processes; all
+  temporary probes removed.
+
+## Commands
+
+```sh
+for s in q5_0_matvec moe_ffn_mxfp4; do
+  glslangValidator -V --target-env vulkan1.0 shaders/$s.comp -o shaders/$s.spv
+  spirv-val --target-env vulkan1.0 shaders/$s.spv
+done
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-20b-GGUF/snapshots/*/gpt-oss-20b-UD-Q4_K_XL.gguf)
+M120=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)
+
+./target/hl-runner --inspect-gguf "$M20"
+./target/hl-runner --inspect-gguf "$M120"
+
+# Live E2E (RTX 4060 Ti, single GPU, f16 KV)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" \
+  --device 0 --kv-dtype f16 --prompt P1 --max-tokens 32
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" \
+  --device 0 --kv-dtype f16 --prompt P2 --max-tokens 32
+
+# llama.cpp b12284 CUDA reference
+CRT=/home/cmarin78/Documents/Projects/Antigravity/synap/bin/cudart-llama-b12284-bin-ubuntu-cuda-12.8-x64
+LD_LIBRARY_PATH=$CRT:$HOME/Documents/Projects/Antigravity/synap/bin/llama-b12284 \
+  $HOME/Documents/Projects/Antigravity/synap/bin/llama-b12284/llama-bench \
+  -m "$M20" -ngl 99 -p 64 -n 32 -r 2
+```
+
+## Honest limits / Phase 41 (`gpt-oss-120b`, 65.37 GB)
+
+- This phase implements single-GPU, f16-KV, token-by-token prefill/decode
+  CLI inference for `gpt-oss-20b-UD-Q4_K_XL`; `--serve-unix`, `--lookup`,
+  `--draft`, `--split-device`, `--expert-cache-slots` and non-f16 KV fail
+  closed on gpt-oss. There is no batched prefill yet, so prefill tok/s is
+  per-token decode speed.
+- The tokenizer matches the P1/P2 prompts exactly and atoms the 21 CONTROL
+  tokens plus 1–3 digit grouping; full o200k case-aware unicode
+  pretokenization is not implemented, so arbitrary mixed-case/unicode prompt
+  text may differ from llama.cpp.
+- `moe_ffn_mxfp4.comp` carries the router (MODE 2) and attention-sinks kernel
+  (MODE 3) alongside the MXFP4 MoE (MODE 0/1) to keep the shader allowlist
+  unchanged (no new attention shader file); pre-existing shaders were not
+  modified.
+- **`gpt-oss-120b-F16.gguf` is inspect-only in Phase 40.** Inference fails
+  closed (F16 dense weights / non-Q8_0 token_embd). Phase 41 needs:
+  1. `shaders/f16_matvec.comp` / `.spv` (or equivalent F16 dense path) for the
+     `146` F16 tensors (`Q/K/V/O` 36 layers each + `token_embd.weight` +
+     `output.weight`, 4.23 GB) and F16 host embedding dequantization;
+  2. expert cache / LRU (or sharded host-backed weights): MXFP4 experts alone
+     are `60.91 GB` (`108` tensors) + `4.23 GB` F16 dense, exceeding 16 GB
+     VRAM; `top_k = 4` of `128` experts means ~`1.9 GB` active expert traffic
+     per token across 36 layers, and the current loader uploads every expert
+     tensor to VRAM;
+  3. gpt-oss expert-slot indexing in `moe_ffn_mxfp4` (route id → cache slot)
+     mirroring the `qwen3moe` tiered LRU, plus optional dual-GPU split and
+     batched prefill;
+  4. a gpt-oss harmony chat template path if `--serve-unix` is enabled later.
+
+---
+
 # Pure Helios (`.hl`) Phase 39 — Pure Vulkan 1.0 Dequant/Matvec Shaders for `IQ4_NL`, `MXFP4`, `IQ3_S`
 
 Three new pure Vulkan 1.0 compute shaders implement the matvec

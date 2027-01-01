@@ -27,6 +27,7 @@ struct GgufInfo {
     arch_qwen35: Integer,
     arch_gemma4: Integer,
     arch_llama: Integer,
+    arch_gptoss: Integer,
     context_length: Integer,
     rope_scaling_type: Text,
     rope_scaling_factor_bits: Integer,
@@ -618,37 +619,37 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         } else if key == "split.tensors.count" {
             split_tensors_count = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.block_count" || key == "qwen3moe.block_count" || key == "qwen35.block_count" || key == "gemma4.block_count" || key == "llama.block_count" || key == "qwen4exp.block_count" || key == "deepseek41.block_count" {
+        } else if key == "qwen2.block_count" || key == "qwen3moe.block_count" || key == "qwen35.block_count" || key == "gemma4.block_count" || key == "llama.block_count" || key == "gpt-oss.block_count" || key == "qwen4exp.block_count" || key == "deepseek41.block_count" {
             n_layer = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.embedding_length" || key == "qwen3moe.embedding_length" || key == "qwen35.embedding_length" || key == "gemma4.embedding_length" || key == "llama.embedding_length" || key == "qwen4exp.embedding_length" || key == "deepseek41.embedding_length" {
+        } else if key == "qwen2.embedding_length" || key == "qwen3moe.embedding_length" || key == "qwen35.embedding_length" || key == "gemma4.embedding_length" || key == "llama.embedding_length" || key == "gpt-oss.embedding_length" || key == "qwen4exp.embedding_length" || key == "deepseek41.embedding_length" {
             n_embd = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.feed_forward_length" || key == "qwen3moe.feed_forward_length" || key == "qwen35.feed_forward_length" || key == "gemma4.feed_forward_length" || key == "llama.feed_forward_length" || key == "qwen4exp.feed_forward_length" || key == "deepseek41.feed_forward_length" {
+        } else if key == "qwen2.feed_forward_length" || key == "qwen3moe.feed_forward_length" || key == "qwen35.feed_forward_length" || key == "gemma4.feed_forward_length" || key == "llama.feed_forward_length" || key == "gpt-oss.feed_forward_length" || key == "qwen4exp.feed_forward_length" || key == "deepseek41.feed_forward_length" {
             n_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count" || key == "qwen3moe.attention.head_count" || key == "qwen35.attention.head_count" || key == "gemma4.attention.head_count" || key == "llama.attention.head_count" || key == "qwen4exp.attention.head_count" || key == "deepseek41.attention.head_count" {
+        } else if key == "qwen2.attention.head_count" || key == "qwen3moe.attention.head_count" || key == "qwen35.attention.head_count" || key == "gemma4.attention.head_count" || key == "llama.attention.head_count" || key == "gpt-oss.attention.head_count" || key == "qwen4exp.attention.head_count" || key == "deepseek41.attention.head_count" {
             n_head = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.head_count_kv" || key == "qwen3moe.attention.head_count_kv" || key == "qwen35.attention.head_count_kv" || key == "llama.attention.head_count_kv" || key == "qwen4exp.attention.head_count_kv" || key == "deepseek41.attention.head_count_kv" {
+        } else if key == "qwen2.attention.head_count_kv" || key == "qwen3moe.attention.head_count_kv" || key == "qwen35.attention.head_count_kv" || key == "llama.attention.head_count_kv" || key == "gpt-oss.attention.head_count_kv" || key == "qwen4exp.attention.head_count_kv" || key == "deepseek41.attention.head_count_kv" {
             n_head_kv = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "llama.context_length" || key == "qwen2.context_length" || key == "qwen3moe.context_length" || key == "qwen35.context_length" || key == "gemma4.context_length" || key == "qwen4exp.context_length" || key == "deepseek41.context_length" {
+        } else if key == "llama.context_length" || key == "qwen2.context_length" || key == "qwen3moe.context_length" || key == "qwen35.context_length" || key == "gemma4.context_length" || key == "gpt-oss.context_length" || key == "qwen4exp.context_length" || key == "deepseek41.context_length" {
             context_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "llama.rope.scaling.type" {
+        } else if key == "llama.rope.scaling.type" || key == "gpt-oss.rope.scaling.type" {
             rope_scaling_type = meta_string(mm, pos, vtype, file_len)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "llama.rope.scaling.factor" {
+        } else if key == "llama.rope.scaling.factor" || key == "gpt-oss.rope.scaling.factor" {
             if vtype != 6 {
                 return Error("gguf: llama.rope.scaling.factor is not f32");
             }
             rope_scaling_factor_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
-        } else if key == "llama.rope.scaling.original_context_length" {
+        } else if key == "llama.rope.scaling.original_context_length" || key == "gpt-oss.rope.scaling.original_context_length" {
             rope_scaling_orig_ctx = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "llama.attention.sliding_window" {
+        } else if key == "llama.attention.sliding_window" || key == "gpt-oss.attention.sliding_window" {
             swa_window = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "tokenizer.ggml.model" {
@@ -711,19 +712,19 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
             }
             final_logit_softcap_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
-        } else if key == "gemma4.expert_count" || key == "qwen4exp.expert_count" || key == "deepseek41.expert_count" {
+        } else if key == "gemma4.expert_count" || key == "gpt-oss.expert_count" || key == "qwen4exp.expert_count" || key == "deepseek41.expert_count" {
             n_experts = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "gemma4.expert_used_count" || key == "qwen4exp.expert_used_count" || key == "deepseek41.expert_used_count" {
+        } else if key == "gemma4.expert_used_count" || key == "gpt-oss.expert_used_count" || key == "qwen4exp.expert_used_count" || key == "deepseek41.expert_used_count" {
             top_k = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "gemma4.expert_feed_forward_length" || key == "qwen4exp.expert_feed_forward_length" || key == "deepseek41.expert_feed_forward_length" {
+        } else if key == "gemma4.expert_feed_forward_length" || key == "gpt-oss.expert_feed_forward_length" || key == "qwen4exp.expert_feed_forward_length" || key == "deepseek41.expert_feed_forward_length" {
             expert_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen3moe.attention.key_length" || key == "qwen35.attention.key_length" || key == "llama.attention.key_length" || key == "qwen4exp.attention.key_length" || key == "deepseek41.attention.key_length" {
+        } else if key == "qwen3moe.attention.key_length" || key == "qwen35.attention.key_length" || key == "llama.attention.key_length" || key == "gpt-oss.attention.key_length" || key == "qwen4exp.attention.key_length" || key == "deepseek41.attention.key_length" {
             key_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen3moe.attention.value_length" || key == "qwen35.attention.value_length" || key == "llama.attention.value_length" || key == "qwen4exp.attention.value_length" || key == "deepseek41.attention.value_length" {
+        } else if key == "qwen3moe.attention.value_length" || key == "qwen35.attention.value_length" || key == "llama.attention.value_length" || key == "gpt-oss.attention.value_length" || key == "qwen4exp.attention.value_length" || key == "deepseek41.attention.value_length" {
             value_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "qwen35.rope.dimension_count" || key == "llama.rope.dimension_count" || key == "qwen4exp.rope.dimension_count" || key == "deepseek41.rope.dimension_count" {
@@ -762,13 +763,13 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         } else if key == "qwen3moe.expert_feed_forward_length" {
             expert_ff = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
-        } else if key == "qwen2.attention.layer_norm_rms_epsilon" || key == "qwen3moe.attention.layer_norm_rms_epsilon" || key == "qwen35.attention.layer_norm_rms_epsilon" || key == "gemma4.attention.layer_norm_rms_epsilon" || key == "llama.attention.layer_norm_rms_epsilon" || key == "qwen4exp.attention.layer_norm_rms_epsilon" || key == "deepseek41.attention.layer_norm_rms_epsilon" {
+        } else if key == "qwen2.attention.layer_norm_rms_epsilon" || key == "qwen3moe.attention.layer_norm_rms_epsilon" || key == "qwen35.attention.layer_norm_rms_epsilon" || key == "gemma4.attention.layer_norm_rms_epsilon" || key == "llama.attention.layer_norm_rms_epsilon" || key == "gpt-oss.attention.layer_norm_rms_epsilon" || key == "qwen4exp.attention.layer_norm_rms_epsilon" || key == "deepseek41.attention.layer_norm_rms_epsilon" {
             if vtype != 6 {
                 return Error("gguf: rms epsilon is not f32");
             }
             eps_bits = std::bytes::read_u32_le(mm, pos)?;
             pos = pos + 4;
-        } else if key == "qwen2.rope.freq_base" || key == "qwen3moe.rope.freq_base" || key == "qwen35.rope.freq_base" || key == "gemma4.rope.freq_base" || key == "llama.rope.freq_base" || key == "qwen4exp.rope.freq_base" || key == "deepseek41.rope.freq_base" {
+        } else if key == "qwen2.rope.freq_base" || key == "qwen3moe.rope.freq_base" || key == "qwen35.rope.freq_base" || key == "gemma4.rope.freq_base" || key == "llama.rope.freq_base" || key == "gpt-oss.rope.freq_base" || key == "qwen4exp.rope.freq_base" || key == "deepseek41.rope.freq_base" {
             if vtype != 6 {
                 return Error("gguf: rope.freq_base is not f32");
             }
@@ -835,6 +836,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
     let arch_qwen35 = 0;
     let arch_gemma4 = 0;
     let arch_llama = 0;
+    let arch_gptoss = 0;
     if arch == "qwen2" {
         arch_moe = 0;
     } else if arch == "qwen3moe" {
@@ -848,6 +850,9 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
     } else if arch == "llama" {
         arch_moe = 0;
         arch_llama = 1;
+    } else if arch == "gpt-oss" {
+        arch_moe = 0;
+        arch_gptoss = 1;
     } else if arch == "qwen4exp" {
         arch_moe = 0;
         arch_qwen4exp = 1;
@@ -857,7 +862,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         arch_deepseek41 = 1;
         arch_supported = 0;
     } else {
-        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35, gemma4, llama, qwen4exp or deepseek41)");
+        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35, gemma4, llama, gpt-oss, qwen4exp or deepseek41)");
     }
     if n_layer <= 0 || n_embd <= 0 || n_head <= 0 {
         return Error("gguf: missing model metadata");
@@ -953,7 +958,37 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         if n_head_kv <= 0 || n_head_kv > n_head || n_head % n_head_kv != 0 {
             return Error("gguf: invalid head_count / head_count_kv");
         }
-        if arch_qwen35 != 0 {
+        if arch_gptoss != 0 {
+            if key_length <= 0 || value_length != key_length {
+                return Error("gguf: gpt-oss key/value_length must be equal and positive");
+            }
+            if key_length != 64 {
+                return Error("gguf: gpt-oss head_dim must be 64");
+            }
+            if n_embd % 32 != 0 || n_ff % 32 != 0 || expert_ff % 32 != 0 {
+                return Error("gguf: gpt-oss kernels require n_embd, n_ff and expert_ff multiples of 32");
+            }
+            if n_experts <= 0 || n_experts > 256 {
+                return Error("gguf: gpt-oss expert_count is out of range");
+            }
+            if top_k <= 0 || top_k > 16 || top_k > n_experts {
+                return Error("gguf: gpt-oss expert_used_count is out of range");
+            }
+            if expert_ff <= 0 {
+                return Error("gguf: gpt-oss expert_feed_forward_length is missing");
+            }
+            if swa_window <= 0 {
+                return Error("gguf: gpt-oss attention.sliding_window is missing");
+            }
+            if rope_scaling_type != "yarn" {
+                return Error("gguf: gpt-oss requires yarn rope scaling");
+            }
+            if rope_scaling_factor_bits < 0 || rope_scaling_orig_ctx <= 0 {
+                return Error("gguf: gpt-oss yarn scaling requires factor and original_context_length");
+            }
+            head_dim = key_length;
+            rope_dim_count = head_dim;
+        } else if arch_qwen35 != 0 {
             if key_length <= 0 || value_length != key_length {
                 return Error("gguf: qwen35 key/value_length must be equal and positive");
             }
@@ -1139,6 +1174,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         arch_qwen35: arch_qwen35,
         arch_gemma4: arch_gemma4,
         arch_llama: arch_llama,
+        arch_gptoss: arch_gptoss,
         context_length: context_length,
         rope_scaling_type: rope_scaling_type,
         rope_scaling_factor_bits: rope_scaling_factor_bits,
@@ -1451,6 +1487,7 @@ fn with_shards(g: GgufInfo, merged_tensor_count: Integer, names: List<Text>, rel
         arch_qwen35: g.arch_qwen35,
         arch_gemma4: g.arch_gemma4,
         arch_llama: g.arch_llama,
+        arch_gptoss: g.arch_gptoss,
         context_length: g.context_length,
         rope_scaling_type: g.rope_scaling_type,
         rope_scaling_factor_bits: g.rope_scaling_factor_bits,
@@ -1702,6 +1739,16 @@ fn attn_slot(g: GgufInfo, layer: Integer) -> Integer {
 
 fn linear_slot(g: GgufInfo, layer: Integer) -> Integer {
     return layer - layer / g.full_attn_interval;
+}
+
+// gpt-oss alternates sliding-window and full attention by layer parity:
+// even layers are SWA (window 128), odd layers are full (llama.cpp
+// load_swa_pattern(2, false): is_swa = layer % 2 < 1).
+fn gptoss_is_swa(g: GgufInfo, layer: Integer) -> Boolean {
+    if g.arch_gptoss == 0 {
+        return false;
+    }
+    return layer % 2 == 0;
 }
 
 fn gemma4_is_swa(g: GgufInfo, layer: Integer) -> Boolean {

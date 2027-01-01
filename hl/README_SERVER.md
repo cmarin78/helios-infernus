@@ -48,11 +48,11 @@ passes `HELIOS_GPU_BACKEND=vulkan` to the runner invocation.
 | `--port` | `18090` | Listener port, fail-closed in `1..=65535`. |
 | `--model` | `/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf` | GGUF model path passed to the runner. File must exist at startup. |
 | `--runner` | `target/hl-runner` | Path to the compiled runner binary. File must exist at startup. |
-| `--kv-dtype` | `f32` | KV cache dtype for the runner: `f32`, `f16` or `q8_0`. `q8_0` is supported on dense `qwen2` and `llama` models (`Qwen2.5-7B`/`14B`, Llama 3.x, Mistral 7B/Nemo/Small/Devstral llama-arch GGUFs); `qwen35`, `gemma4`, `qwen3moe` and non-32-divisible head/kv dims fail closed in the runner. |
+| `--kv-dtype` | `f32` | KV cache dtype forwarded verbatim to the resident runner: `f32`, `f16`, `q8_0` or `q4_0`. Any other value fails closed before listening. `q8_0` is supported on `qwen2`, `llama`, `qwen35`, `gemma4` and `qwen3moe` (non-32-divisible head/kv dims fail closed in the runner). `q4_0` is accepted by the server and enforced by the runner (Phase 35A; see `hl/README.md`). |
 | `--max-tokens` | `2048` | Server cap on request `max_tokens` (`1..=8192`). Requests with `max_tokens: -1` (or omitted) use the cap; requests above the cap are clamped to the cap instead of returning `400`. |
 | `--max-body-bytes` | `8388608` (8 MiB) | HTTP request body ceiling in bytes (`1..=33554432`, max 32 MiB). Oversized bodies return `400` JSON. |
 | `--max-prompt-bytes` | `4194304` (4 MiB) | Rendered prompt ceiling in bytes (`1..=16777216`, max 16 MiB). Must be `<= --max-body-bytes`. Oversized prompts return `400` JSON. |
-| `--ctx` | `8192` | Resident context capacity (`16..=65536`). Passed to the resident runner. |
+| `--ctx` | `8192` | Resident context capacity (`16..=524288`, max 512K). Passed to the resident runner. |
 | `--device` | `0` | Vulkan device id for the main model (`>= 0`). Passed to the resident runner. |
 | `--split-device` | `-1` *(off)* | Second Vulkan device id for `qwen3moe` layer split (`>= 0`, must differ from `--device`). Forwarded as `--split-device` to the resident runner. Rejected when combined with `--draft`. |
 | `--split-layer` | `-1` *(runner auto)* | Number of model layers placed on `--device` (`>= 1` when provided; requires `--split-device`). Forwarded as `--split-layer` only when `>= 1`; when omitted the runner auto-balances from free VRAM. |
@@ -85,7 +85,7 @@ server exits before listening and prints the runner error tail.
 The resident runner supports `qwen2` (Qwen2.5 dense), `qwen3moe` (dual-GPU MoE
 split), `qwen35` (DeltaNet + full attention hybrid), `gemma4` (SWA/MoE) and
 `llama` (dense GQA + SwiGLU, Meta Llama 3.1/3.2/3.3, Mistral 7B/CodeLlama and
-llama-arch Mistral Nemo/Small/Devstral conversions, with `f32`/`f16`/`q8_0` KV,
+llama-arch Mistral Nemo/Small/Devstral conversions, with `f32`/`f16`/`q8_0`/`q4_0` KV,
 `--lookup`, tied-embedding output fallback, `q_dim != n_embd` split-QKV path,
 and both GPT-2 `llama-bpe`/`tekken` and SentencePiece tokenizers). Mistral
 Nemo/Small/Devstral use the `gpt2`/`tekken` pre-type through the generic GPT-2
@@ -215,14 +215,16 @@ M=/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/Qwen2.5-7
   --ctx 8192
 ```
 
-### Long-context prompt/body ceilings (Synap, 200k–500k tokens)
+### Long-context prompt/body ceilings (Synap, 256k–500k tokens)
 
 The default ceilings (`8 MiB` body / `4 MiB` prompt) already admit long
 Synap prompts; raise them explicitly when sending multi-hundred-thousand
 token payloads (for example a ~500k-token UTF-8 prompt is roughly 2–4 MiB
-of prompt bytes plus JSON framing). The resident KV context is still
-bounded by `--ctx` (`16..=65536`), so choose `--ctx` for the model/KV
-budget you can afford and allow prefill time accordingly:
+of prompt bytes plus JSON framing). The resident KV context is validated
+fail-closed in `--ctx` (`16..=524288`, max 512K), matching the Phase 33A
+runner-verified `262144`/`393216`/`500000` contexts (`hl/README.md`).
+Choose `--ctx` for the model/KV budget you can afford and allow prefill
+time accordingly:
 
 ```bash
 # Long-context Synap-compatible launch (32 MiB body / 16 MiB prompt)
@@ -234,6 +236,32 @@ budget you can afford and allow prefill time accordingly:
   --kv-dtype f16 \
   --max-tokens 1024 \
   --ctx 16384 \
+  --max-body-bytes 33554432 \
+  --max-prompt-bytes 16777216
+
+# 256K context, Synap-ready (Qwen3.5-9B, q4_0 KV, single GPU)
+Q35=/home/cmarin78/Documents/Projects/pi/models/Qwen3.5-9B-Q4_K_M.gguf
+
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --model "$Q35" \
+  --runner target/hl-runner \
+  --kv-dtype q4_0 \
+  --max-tokens 1024 \
+  --ctx 262144 \
+  --max-body-bytes 33554432 \
+  --max-prompt-bytes 16777216
+
+# 500K context, Synap-ready (Qwen3.5-9B, q4_0 KV, single GPU)
+./target/hl-server \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --model "$Q35" \
+  --runner target/hl-runner \
+  --kv-dtype q4_0 \
+  --max-tokens 1024 \
+  --ctx 500000 \
   --max-body-bytes 33554432 \
   --max-prompt-bytes 16777216
 ```
@@ -842,9 +870,10 @@ SentencePiece-style BPE path (space → `▁`, newline-run split, ranked merges,
   `tokenizer.ggml.token_type` (`<|turn>`, `<turn|>`, `<|channel>`,
   `<channel|>`, `<|think|>`, `<tool_call|>`, …), BOS `2`, EOS `106`
   (`<turn|>`). `gemma4` `--prompt-text`, `--prompt-file` and `--serve-unix`
-  are live-verified (Phase 32, see the tables above). `--lookup`, `--draft`,
-  `--kv-dtype q8_0` and `--kv-sinks`/`--kv-window` remain fail-closed for
-  `gemma4`; `--kv-dtype f16` is unchanged.
+  are live-verified (Phase 32, see the tables above). `--lookup`, `--draft`
+  and `--kv-sinks`/`--kv-window` remain fail-closed for `gemma4`;
+  `--kv-dtype f16`/`q8_0` are supported (Phase 33A) and
+  `q4_0` support is enforced by the runner (Phase 35A).
 - **Gemma 4 template note:** `gemma4` has no `<start_of_turn>` /
   `<end_of_turn>` vocabulary tokens; its native chat format is
   `<|turn>role\n…<turn|>` with a `<|channel>thought\n<channel|>` prefill.
@@ -1040,6 +1069,25 @@ Live E2E on `target/hl-server` + `target/hl-runner` built with
   over-ceiling values and prompt > body before listening.
 - `GET /stats` adds `max_body_bytes` and `max_prompt_bytes`; all existing
   keys are preserved.
+
+## Phase 35B — `--kv-dtype q4_0` wired into `hl-server`
+
+`hl/server.hl` accepts `--kv-dtype q4_0` alongside `f32`, `f16` and
+`q8_0`. The value is validated fail-closed before the listener opens (any
+value outside `f32|f16|q8_0|q4_0` exits `1`) and forwarded verbatim as
+`--kv-dtype <value>` in the resident `hl-runner` spawn argv; `GET /stats`
+reports the active value as `"kv_dtype": "q4_0"`. All existing routes,
+UI, SSE streaming, chat templates and `--max-body-bytes` /
+`--max-prompt-bytes` ceilings are unchanged.
+
+`--ctx` is now validated in `16..=524288` (512K) instead of
+`16..=65536`, so server launches for the Phase 33A / Phase 35A
+`262144`–`500000` long-context range pass startup validation. Live
+`q4_0` long-context E2E is tracked with Phase 35A; the Phase 35B
+regression covers `--kv-dtype f16` and `--kv-dtype q8_0` on
+`Llama-3.2-1B-Instruct-Q4_K_M.gguf` (HTTP 200 SSE streaming, accurate
+`/stats.kv_dtype`, clean `SIGTERM` teardown with zero orphan
+`hl-server`/`hl-runner` processes).
 
 ## Real-world eval (`benches/real_world_eval.py`)
 

@@ -1,0 +1,115 @@
+// Q5_0 quantized matvec: y[r] = dot(W[r], x) + optional bias[r] + optional residual[r].
+//
+// Weight layout uploaded to the device: raw GGUF Q5_0 blocks (22 bytes per
+// 32-element block, zero repack, tail padded to a 4-byte boundary):
+//   bytes 0..1   : f16 block scale d
+//   bytes 2..5   : u32 qh (5th bit of each quant)
+//   bytes 6..21  : qs[16] (low nibble = elements 0..15, high nibble = 16..31)
+// Dequant matches dequantize_row_q5_0:
+//   x0 = ((qs[j] & 0x0f) | (((qh >> j) & 1) << 4)) - 16
+//   x1 = ((qs[j] >>   4) | (((qh >> (j + 16)) & 1) << 4)) - 16
+//   y[j] = x0 * d, y[j + 16] = x1 * d
+//
+// Thread mapping: one 256-invocation workgroup computes 8 rows (one 32-lane
+// warp per row). Within a warp, blk_sub = lane >> 2 selects one of 8
+// consecutive blocks and k = lane & 3 selects a 4-byte qs word of that block;
+// each lane decodes 4 low + 4 high elements and accumulates two vec4 dots.
+// The 32 lane partials are reduced with a shared-memory tree (Vulkan 1.0,
+// no subgroup ops).
+//
+// Bindings:
+//   0 weights  (raw GGUF Q5_0 bytes viewed as u32 words, tail padded to 4 B)
+//   1 x        (f32[cols] viewed as vec4)
+//   2 y        (f32[rows])
+//   3 bias     (f32[rows], only read when flags & 1)
+//   4 residual (f32[rows], only read when flags & 2)
+//
+// Push constants: rows, cols, flags (bit 0 = add bias, bit 1 = add residual), pad.
+// Host dispatch grid: ceil(rows / 8) workgroups of 256 invocations.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) readonly buffer Weights { uint words[]; };
+layout(std430, binding = 1) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+layout(std430, binding = 3) readonly buffer Bias { float bias[]; };
+layout(std430, binding = 4) readonly buffer Residual { float residual[]; };
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint flags;
+    uint pad;
+} p;
+
+shared float partial[256];
+
+uint load_u32(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) {
+        return words[wi];
+    }
+    return (words[wi] >> sh) | (words[wi + 1u] << (32u - sh));
+}
+
+float q5_val(uint nibble, uint bit) {
+    return float(int((nibble & 15u) | ((bit & 1u) << 4u)) - 16);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+    uint row = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 8u + warp;
+    float acc = 0.0;
+    if (row < p.rows) {
+        uint blocks = p.cols >> 5u;
+        uint row_base = row * blocks * 22u;
+        uint blk_sub = lane >> 2u;
+        uint k = lane & 3u;
+        for (uint b = blk_sub; b < blocks; b += 8u) {
+            uint base = row_base + b * 22u;
+            float d = unpackHalf2x16(load_u32(base)).x;
+            uint qh = load_u32(base + 2u);
+            uint qw = load_u32(base + 6u + k * 4u);
+            uint sh = k * 4u;
+            uint lb = (qh >> sh) & 15u;
+            uint hb = (qh >> (16u + sh)) & 15u;
+            vec4 wlo = vec4(
+                q5_val(qw & 15u, lb & 1u),
+                q5_val((qw >> 8u) & 15u, (lb >> 1u) & 1u),
+                q5_val((qw >> 16u) & 15u, (lb >> 2u) & 1u),
+                q5_val(qw >> 24u, (lb >> 3u) & 1u)
+            ) * d;
+            vec4 whi = vec4(
+                q5_val((qw >> 4u) & 15u, hb & 1u),
+                q5_val((qw >> 12u) & 15u, (hb >> 1u) & 1u),
+                q5_val((qw >> 20u) & 15u, (hb >> 2u) & 1u),
+                q5_val((qw >> 28u) & 15u, (hb >> 3u) & 1u)
+            ) * d;
+            uint xb = b * 8u + k;
+            acc += dot(wlo, x4[xb]) + dot(whi, x4[xb + 4u]);
+        }
+    }
+
+    partial[lid] = acc;
+    barrier();
+    if (lane < 16u) partial[lid] += partial[lid + 16u];
+    barrier();
+    if (lane < 8u) partial[lid] += partial[lid + 8u];
+    barrier();
+    if (lane < 4u) partial[lid] += partial[lid + 4u];
+    barrier();
+    if (lane < 2u) partial[lid] += partial[lid + 2u];
+    barrier();
+    if (lane < 1u) partial[lid] += partial[lid + 1u];
+    barrier();
+    if (lane == 0u && row < p.rows) {
+        float out_acc = partial[lid];
+        if ((p.flags & 1u) != 0u) out_acc += bias[row];
+        if ((p.flags & 2u) != 0u) out_acc += residual[row];
+        y[row] = out_acc;
+    }
+}

@@ -1,0 +1,483 @@
+// gpt-oss GPU kernels (Vulkan 1.0, zero host reads in the forward pass):
+//
+//   MODE 0 : indexed MXFP4 MoE gate/up + per-expert biases + gpt-oss
+//            SWIGLU_OAI (alpha = 1.702, limit = 7.0):
+//              x = min(gate, 7); y = clamp(up, -7, 7)
+//              out = (x / (1 + exp(-1.702 * x))) * (y + 1)
+//            hidden[slot * expert_ff + r]
+//   MODE 1 : indexed MXFP4 MoE down + per-expert bias, weighted by route_w
+//            and added to the residual: y[r] = residual[r] +
+//            sum_slot w[slot] * (dot(W_down[e, r], hidden[slot]) + bias[e, r])
+//   MODE 2 : router logits (F32 row-major weights + bias), deterministic
+//            top-k (ties keep lower index), softmax over the selected top-k
+//   MODE 3 : causal GQA attention with per-head attention-sink logits and
+//            optional sliding window; f16 pair-major KV layout shared with
+//            batch_rope_kv.spv (KV_F16=1)
+//
+// MODE 0/1 reuse the Phase 39 MXFP4 E8M0 + doubled E2M1 LUT math exactly.
+//
+// Bindings (all modes share this 15-slot descriptor layout; unused slots may
+// alias any valid buffer):
+//   0  W_a      u32   MODE0/1 MXFP4 gate/down words, MODE2 router F32 words
+//   1  W_b      u32   MODE0 MXFP4 up words
+//   2  X        vec4  MODE0/2 normalized activation, MODE1 hidden
+//   3  RouteIdx u32   MODE0/1 expert ids, MODE2 output
+//   4  Out      f32   MODE0 hidden, MODE1 output y
+//   5  BiasA    f32   MODE0 gate bias / MODE1 down bias / MODE2 router bias
+//   6  BiasB    f32   MODE0 up bias
+//   7  RouteW   f32   MODE1 input weights, MODE2 output weights
+//   8  Residual f32   MODE1 residual (aliases Out)
+//   9  AQ       f32   MODE3 query
+//   10 AKeys    u32   MODE3 f16 pair-major keys
+//   11 AValues  u32   MODE3 f16 pair-major values
+//   12 ASinks   f32   MODE3 per-head attention sink logits
+//   13 AOut     f32   MODE3 attention output
+//   14 AParams  u32   MODE3 [pos, pad, pad, pad]
+//
+// Push constants (32 B):
+//   MODE0/1: a = rows_per_expert, b = cols, c = top_k, d = expert_ff, e..h = 0
+//   MODE2  : a = n_embd, b = n_experts, c = top_k, d..h = 0
+//   MODE3  : a = n_head, b = n_head_kv, c = head_dim, d = kv_dim,
+//            e = scale (f32 bits), f = window (0 = full), g/h = 0
+//
+// Grid: MODE0 ceil(top_k * rows_per_expert / 8), MODE1 ceil(rows_per_expert / 8),
+//       MODE2 [1,1,1], MODE3 [n_head,1,1]; local_size_x = 256.
+#version 450
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint MODE = 0u;
+
+layout(std430, binding = 0) readonly buffer W_a { uint wa[]; };
+layout(std430, binding = 1) readonly buffer W_b { uint wb[]; };
+layout(std430, binding = 2) readonly buffer X { vec4 x4[]; };
+layout(std430, binding = 3) buffer RouteIdx { uint route_idx[]; };
+layout(std430, binding = 4) buffer Out { float outv[]; };
+layout(std430, binding = 5) readonly buffer BiasA { float bias_a[]; };
+layout(std430, binding = 6) readonly buffer BiasB { float bias_b[]; };
+layout(std430, binding = 7) buffer RouteW { float route_w[]; };
+layout(std430, binding = 8) buffer Residual { float residual[]; };
+layout(std430, binding = 9) readonly buffer AQ { float aq[]; };
+layout(std430, binding = 10) readonly buffer AKeys { uint akeys[]; };
+layout(std430, binding = 11) readonly buffer AValues { uint avalues[]; };
+layout(std430, binding = 12) readonly buffer ASinks { float asinks[]; };
+layout(std430, binding = 13) writeonly buffer AOut { float aout[]; };
+layout(std430, binding = 14) readonly buffer AParams { uint aparams[]; };
+
+layout(push_constant) uniform Params {
+    uint a;
+    uint b;
+    uint c;
+    uint d;
+    uint e;
+    uint f;
+    uint g;
+    uint h;
+} p;
+
+// E2M1 values doubled (kvalues_fp4 in ggml-common.h); the E8M0 half-scale
+// cancels the doubling.
+const float KVALUES_MXFP4[16] = float[16](
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+    0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0
+);
+
+shared float s_lut[16];
+shared float partial[256];
+shared float partial2[256];
+shared float s_logits[256];
+shared uint s_sel_idx[16];
+shared float s_sel_val[16];
+
+shared float a_q[64];
+shared float a_scores[128];
+shared float a_acc[64];
+shared float a_red[256];
+shared float a_m[1];
+shared float a_l[1];
+
+uint wa_load_u32(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) {
+        return wa[wi];
+    }
+    return (wa[wi] >> sh) | (wa[wi + 1u] << (32u - sh));
+}
+
+uint wa_load_u8(uint byte_off) {
+    return (wa[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+uint wb_load_u32(uint byte_off) {
+    uint wi = byte_off >> 2u;
+    uint sh = (byte_off & 3u) * 8u;
+    if (sh == 0u) {
+        return wb[wi];
+    }
+    return (wb[wi] >> sh) | (wb[wi + 1u] << (32u - sh));
+}
+
+uint wb_load_u8(uint byte_off) {
+    return (wb[byte_off >> 2u] >> ((byte_off & 3u) * 8u)) & 0xffu;
+}
+
+float e8m0_half(uint e) {
+    uint bits;
+    if (e < 2u) {
+        bits = 0x00200000u << e;
+    } else {
+        bits = (e - 1u) << 23u;
+    }
+    return uintBitsToFloat(bits);
+}
+
+vec4 mx_low(uint qw) {
+    return vec4(
+        s_lut[qw & 0xfu],
+        s_lut[(qw >> 8u) & 0xfu],
+        s_lut[(qw >> 16u) & 0xfu],
+        s_lut[(qw >> 24u) & 0xfu]
+    );
+}
+
+vec4 mx_high(uint qw) {
+    return vec4(
+        s_lut[(qw >> 4u) & 0xfu],
+        s_lut[(qw >> 12u) & 0xfu],
+        s_lut[(qw >> 20u) & 0xfu],
+        s_lut[(qw >> 28u) & 0xfu]
+    );
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint lane = lid & 31u;
+    uint warp = lid >> 5u;
+
+    if (lid == 0u) {
+        s_lut[0] = KVALUES_MXFP4[0];
+        s_lut[1] = KVALUES_MXFP4[1];
+        s_lut[2] = KVALUES_MXFP4[2];
+        s_lut[3] = KVALUES_MXFP4[3];
+        s_lut[4] = KVALUES_MXFP4[4];
+        s_lut[5] = KVALUES_MXFP4[5];
+        s_lut[6] = KVALUES_MXFP4[6];
+        s_lut[7] = KVALUES_MXFP4[7];
+        s_lut[8] = KVALUES_MXFP4[8];
+        s_lut[9] = KVALUES_MXFP4[9];
+        s_lut[10] = KVALUES_MXFP4[10];
+        s_lut[11] = KVALUES_MXFP4[11];
+        s_lut[12] = KVALUES_MXFP4[12];
+        s_lut[13] = KVALUES_MXFP4[13];
+        s_lut[14] = KVALUES_MXFP4[14];
+        s_lut[15] = KVALUES_MXFP4[15];
+    }
+    barrier();
+
+    if (MODE == 0u) {
+        uint rows_per_expert = p.a;
+        uint cols = p.b;
+        uint top_k = p.c;
+        uint rows_total = top_k * rows_per_expert;
+        uint row = gl_WorkGroupID.x * 8u + warp;
+        float acc_g = 0.0;
+        float acc_u = 0.0;
+        if (row < rows_total) {
+            uint kslot = row / rows_per_expert;
+            uint r = row - kslot * rows_per_expert;
+            uint e = route_idx[kslot];
+            uint blocks = cols >> 5u;
+            uint row_base = (e * rows_per_expert + r) * blocks * 17u;
+            uint blk_sub = lane >> 2u;
+            uint k4 = lane & 3u;
+            for (uint b = blk_sub; b < blocks; b += 8u) {
+                uint base = row_base + b * 17u;
+                float dg = e8m0_half(wa_load_u8(base));
+                uint qg = wa_load_u32(base + 1u + k4 * 4u);
+                float du = e8m0_half(wb_load_u8(base));
+                uint qu = wb_load_u32(base + 1u + k4 * 4u);
+                uint xb = b * 8u + k4;
+                vec4 xl = x4[xb];
+                vec4 xh = x4[xb + 4u];
+                acc_g += dg * (dot(mx_low(qg), xl) + dot(mx_high(qg), xh));
+                acc_u += du * (dot(mx_low(qu), xl) + dot(mx_high(qu), xh));
+            }
+        }
+        partial[lid] = acc_g;
+        partial2[lid] = acc_u;
+        barrier();
+        if (lane < 16u) {
+            partial[lid] += partial[lid + 16u];
+            partial2[lid] += partial2[lid + 16u];
+        }
+        barrier();
+        if (lane < 8u) {
+            partial[lid] += partial[lid + 8u];
+            partial2[lid] += partial2[lid + 8u];
+        }
+        barrier();
+        if (lane < 4u) {
+            partial[lid] += partial[lid + 4u];
+            partial2[lid] += partial2[lid + 4u];
+        }
+        barrier();
+        if (lane < 2u) {
+            partial[lid] += partial[lid + 2u];
+            partial2[lid] += partial2[lid + 2u];
+        }
+        barrier();
+        if (lane < 1u) {
+            partial[lid] += partial[lid + 1u];
+            partial2[lid] += partial2[lid + 1u];
+        }
+        barrier();
+        if (lane == 0u && row < rows_total) {
+            uint kslot = row / rows_per_expert;
+            uint r = row - kslot * rows_per_expert;
+            uint e = route_idx[kslot];
+            float gate = partial[lid] + bias_a[e * rows_per_expert + r];
+            float up = partial2[lid] + bias_b[e * rows_per_expert + r];
+            float gx = min(gate, 7.0);
+            float uy = clamp(up, -7.0, 7.0);
+            float act = (gx / (1.0 + exp(-1.702 * gx))) * (uy + 1.0);
+            outv[row] = act;
+        }
+        return;
+    }
+
+    if (MODE == 1u) {
+        uint rows_per_expert = p.a;
+        uint cols = p.b;
+        uint top_k = p.c;
+        uint exp_ff = p.d;
+        uint row = gl_WorkGroupID.x * 8u + warp;
+        float acc = 0.0;
+        if (row < rows_per_expert) {
+            uint blocks = cols >> 5u;
+            uint blk_sub = lane >> 2u;
+            uint k4 = lane & 3u;
+            uint hstride4 = exp_ff >> 2u;
+            for (uint s = 0u; s < top_k; ++s) {
+                uint e = route_idx[s];
+                float w = route_w[s];
+                uint row_base = (e * rows_per_expert + row) * blocks * 17u;
+                float ag = 0.0;
+                for (uint b = blk_sub; b < blocks; b += 8u) {
+                    uint base = row_base + b * 17u;
+                    float d = e8m0_half(wa_load_u8(base));
+                    uint qw = wa_load_u32(base + 1u + k4 * 4u);
+                    uint xb = s * hstride4 + b * 8u + k4;
+                    ag += d * (dot(mx_low(qw), x4[xb]) + dot(mx_high(qw), x4[xb + 4u]));
+                }
+                acc += w * ag;
+            }
+        }
+        partial[lid] = acc;
+        barrier();
+        if (lane < 16u) partial[lid] += partial[lid + 16u];
+        barrier();
+        if (lane < 8u) partial[lid] += partial[lid + 8u];
+        barrier();
+        if (lane < 4u) partial[lid] += partial[lid + 4u];
+        barrier();
+        if (lane < 2u) partial[lid] += partial[lid + 2u];
+        barrier();
+        if (lane < 1u) partial[lid] += partial[lid + 1u];
+        barrier();
+        if (lane == 0u && row < rows_per_expert) {
+            float bias_sum = 0.0;
+            for (uint s = 0u; s < top_k; ++s) {
+                uint e = route_idx[s];
+                bias_sum += route_w[s] * bias_a[e * rows_per_expert + row];
+            }
+            outv[row] = residual[row] + partial[lid] + bias_sum;
+        }
+        return;
+    }
+
+    if (MODE == 2u) {
+        uint n_embd = p.a;
+        uint n_experts = p.b;
+        uint top_k = p.c;
+        uint n4 = n_embd >> 2u;
+        uint tpe = 1u;
+        if (n_experts <= 32u) {
+            tpe = 8u;
+        } else if (n_experts <= 64u) {
+            tpe = 4u;
+        } else if (n_experts <= 128u) {
+            tpe = 2u;
+        }
+        uint e = lid / tpe;
+        uint sub = lid - e * tpe;
+        float acc = 0.0;
+        if (e < n_experts) {
+            uint row_base = e * n_embd;
+            for (uint i = sub; i < n4; i += tpe) {
+                uint base = row_base + i * 4u;
+                vec4 wv = vec4(
+                    uintBitsToFloat(wa[base]),
+                    uintBitsToFloat(wa[base + 1u]),
+                    uintBitsToFloat(wa[base + 2u]),
+                    uintBitsToFloat(wa[base + 3u])
+                );
+                acc += dot(wv, x4[i]);
+            }
+        }
+        partial[lid] = acc;
+        barrier();
+        if (sub == 0u && e < n_experts) {
+            float s = 0.0;
+            for (uint j = 0u; j < tpe; ++j) {
+                s += partial[lid + j];
+            }
+            s_logits[e] = s + bias_a[e];
+        }
+        barrier();
+        if (lid == 0u) {
+            for (uint k = 0u; k < top_k; ++k) {
+                float bv = -3.0e38;
+                uint bi = 0u;
+                for (uint i = 0u; i < n_experts; ++i) {
+                    float v = s_logits[i];
+                    if (v > bv) {
+                        bv = v;
+                        bi = i;
+                    }
+                }
+                s_sel_idx[k] = bi;
+                s_sel_val[k] = bv;
+                s_logits[bi] = -3.0e38;
+            }
+            float mx = s_sel_val[0];
+            for (uint k = 1u; k < top_k; ++k) {
+                if (s_sel_val[k] > mx) {
+                    mx = s_sel_val[k];
+                }
+            }
+            float sum = 0.0;
+            for (uint k = 0u; k < top_k; ++k) {
+                float ex = exp(s_sel_val[k] - mx);
+                route_w[k] = ex;
+                sum += ex;
+            }
+            for (uint k = 0u; k < top_k; ++k) {
+                route_idx[k] = s_sel_idx[k];
+                route_w[k] = route_w[k] / sum;
+            }
+        }
+        barrier();
+        return;
+    }
+
+    // MODE == 3: causal GQA attention with attention-sink logits and optional
+    // sliding window, reading the f16 pair-major KV layout written by
+    // batch_rope_kv.spv.
+    uint n_head = p.a;
+    uint n_head_kv = p.b;
+    uint hd = p.c;
+    uint kv_dim = p.d;
+    float scale = uintBitsToFloat(p.e);
+    uint window = p.f;
+    uint head = gl_WorkGroupID.x;
+    if (head >= n_head) {
+        return;
+    }
+    uint group = n_head / n_head_kv;
+    uint kv = head / group;
+    uint qbase = head * hd;
+    uint half_dim = hd >> 1u;
+    uint pos = aparams[0];
+    uint start = 0u;
+    if (window != 0u && pos + 1u > window) {
+        start = pos + 1u - window;
+    }
+    uint end = pos;
+    uint kv_words_page = kv_dim >> 1u;
+
+    if (lid < hd) {
+        a_q[lid] = aq[qbase + lid];
+        a_acc[lid] = 0.0;
+    }
+    if (lid == 0u) {
+        a_m[0] = asinks[head];
+        a_l[0] = 1.0;
+    }
+    barrier();
+
+    uint tile = start;
+    while (tile <= end) {
+        uint len = end - tile + 1u;
+        if (len > 128u) {
+            len = 128u;
+        }
+        if (lid < len) {
+            uint t = tile + lid;
+            uint kbase = t * kv_words_page + kv * half_dim;
+            float dotv = 0.0;
+            for (uint i = 0u; i < half_dim; ++i) {
+                vec2 kk = unpackHalf2x16(akeys[kbase + i]);
+                dotv += a_q[i] * kk.x + a_q[i + half_dim] * kk.y;
+            }
+            a_scores[lid] = dotv * scale;
+        }
+        barrier();
+
+        float tmax = -3.0e38;
+        if (lid < len) {
+            tmax = a_scores[lid];
+        }
+        a_red[lid] = tmax;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                a_red[lid] = max(a_red[lid], a_red[lid + off]);
+            }
+            barrier();
+        }
+        float new_m = max(a_m[0], a_red[0]);
+        float w = 0.0;
+        if (lid < len) {
+            w = exp(a_scores[lid] - new_m);
+            a_scores[lid] = w;
+        }
+        a_red[lid] = (lid < len) ? w : 0.0;
+        barrier();
+        for (uint off = 128u; off > 0u; off >>= 1u) {
+            if (lid < off) {
+                a_red[lid] += a_red[lid + off];
+            }
+            barrier();
+        }
+        float tile_sum = a_red[0];
+        float alpha = exp(a_m[0] - new_m);
+        if (lid < hd) {
+            a_acc[lid] *= alpha;
+        }
+        if (lid == 0u) {
+            a_l[0] = a_l[0] * alpha + tile_sum;
+            a_m[0] = new_m;
+        }
+        barrier();
+        if (lid < half_dim) {
+            float acc_a = a_acc[lid];
+            float acc_b = a_acc[lid + half_dim];
+            for (uint u = 0u; u < len; ++u) {
+                uint t = tile + u;
+                uint vbase = t * kv_words_page + kv * half_dim;
+                vec2 vv = unpackHalf2x16(avalues[vbase + lid]);
+                float wu = a_scores[u];
+                acc_a += wu * vv.x;
+                acc_b += wu * vv.y;
+            }
+            a_acc[lid] = acc_a;
+            a_acc[lid + half_dim] = acc_b;
+        }
+        barrier();
+        tile = tile + len;
+    }
+
+    if (lid < hd) {
+        aout[qbase + lid] = a_acc[lid] / a_l[0];
+    }
+}

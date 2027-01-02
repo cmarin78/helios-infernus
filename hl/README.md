@@ -1,3 +1,164 @@
+# Pure Helios (`.hl`) Phase 45 — Pure Vulkan 1.0 Matvec Shaders for `IQ2_XXS`, `IQ2_S`, `IQ3_XXS` + Read-Only `--inspect-gguf` for `muse-glimmer`, `hy_v4_flash`, `nemochonk`
+
+Three new pure Vulkan 1.0 compute shaders implement
+`y[r] = dot(W[r], x) + bias[r] + residual[r]` directly over raw GGUF
+`IQ2_XXS`, `IQ2_S` and `IQ3_XXS` blocks, with **zero repack, zero per-block
+padding, byte-safe word extraction and Workgroup LUTs** (same
+descriptor/push-constant/reduction contract as Phase 39). `--test-new-quants`
+now validates all six Phase 39+45 quants on the RTX 4060 Ti against exact
+FP64 CPU references (synthetic edges/extremes + real tensor slices), and
+`--inspect-gguf` parses `muse-glimmer`, `hy_v4_flash` and `nemochonk`
+metadata/histograms read-only (inference still fails closed before any
+upload).
+
+| Shader | GGUF type | Block bytes | Block elems | Bytes / 32 elems | Tables inside shader |
+|---|---:|---:|---:|---:|---|
+| `shaders/iq2_xxs_matvec.comp` / `.spv` | `IQ2_XXS` (16) | 66 | 256 | 8.25 | `iq2xxs_grid[256]`, `ksigns_iq2xs[128]` |
+| `shaders/iq2_s_matvec.comp` / `.spv` | `IQ2_S` (22) | 82 | 256 | 10.25 | `iq2s_grid[1024]` |
+| `shaders/iq3_xxs_matvec.comp` / `.spv` | `IQ3_XXS` (18) | 98 | 256 | 12.25 | `iq3xxs_grid[256]`, `ksigns_iq2xs[128]` |
+
+Bindings `0..4` (weights `uint` view, `x` `vec4`, `y`, `bias`, `residual`),
+16 B push constants (`rows`, `cols`, `flags`, `pad`), 256 invocations /
+workgroup (8 rows, one 32-lane warp per row, shared-memory tree reduction) and
+host grid `ceil(rows / 8)` are identical to `iq3_s_matvec.comp`.
+
+LUT storage (verified with `spirv-dis`): `iq2_xxs_matvec` uses
+`Workgroup` `s_grid[512]` (`iq2xxs_grid` as 256 uint64) and `s_ksigns[128]`;
+`iq2_s_matvec` uses `Workgroup` `s_grid[2048]` (`iq2s_grid` as 1024 uint64);
+`iq3_xxs_matvec` uses `Workgroup` `s_grid[256]` and `s_ksigns[128]`. Each
+table is copied once per workgroup from a constant-case extractor
+(`grid_pair`/`grid4`/`ksigns4`) with constant indices; no `Private` array
+copy exists in any of the three modules.
+
+## Verified GGML block layouts (`ggml-common.h` / `ggml-quants.c` @ local llama.cpp tree)
+
+- **`IQ2_XXS` (16), 66 B / 256 elems** — `block_iq2_xxs`: `f16 d` (`0..1`),
+  `uint16_t qs[32]` (`2..65`). For each 32-element sub-block `s = 0..7`
+  (chunk `2 + 8*s`): bytes `0..3` are the 4 grid indices (`l = 0..3`) into
+  `iq2xxs_grid[256]`; bytes `4..7` are a little-endian `uint32` holding
+  `4 × 7`-bit sign indices in bits `0..27` (`(w >> 7*l) & 127` ->
+  `ksigns_iq2xs[128]`) and the 4-bit scale in bits `28..31`.
+  `db = d * (0.5 + scale) * 0.25`;
+  `elem[s*32 + l*8 + j] = db * grid[idx_l].byte[j] * sign(signs, j)` for
+  `j = 0..7` (matches `dequantize_row_iq2_xxs`).
+- **`IQ2_S` (22), 82 B / 256 elems** — `block_iq2_s`: `f16 d` (`0..1`),
+  `qs[32]` grid low bytes (`2..33`), `signs[32]` raw sign masks (`34..65`),
+  `qh[8]` (`66..73`), `scales[8]` (`74..81`). For each sub-block `s` and
+  `l = 0..3`: `idx = qs[4s+l] | ((qh[s] << (8 - 2l)) & 0x300)` into
+  `iq2s_grid[1024]`, sign mask = `signs[4s+l]`, scale nibble = low nibble of
+  `scales[s]` for `l in {0,1}` and high nibble for `l in {2,3}`;
+  `db = d * (0.5 + nibble) * 0.25`; same byte/sign mapping as above (matches
+  `dequantize_row_iq2_s`).
+- **`IQ3_XXS` (18), 98 B / 256 elems** — `block_iq3_xxs`: `f16 d` (`0..1`),
+  `qs[96]` (`2..97`): bytes `2..65` are grid indices (8 per sub-block `s`,
+  two per `l = 0..3`), bytes `66..97` are 4-byte little-endian scale/sign
+  words per sub-block: bits `0..27` = `4 × 7`-bit sign indices into
+  `ksigns_iq2xs[128]`, bits `28..31` = scale nibble;
+  `db = d * (0.5 + nibble) * 0.5`; `grid1/grid2` from `iq3xxs_grid[256]`
+  (uint32 = 4 bytes), `elem[l*8+j] = db * grid1.byte[j] * sign(bit j)`,
+  `elem[l*8+4+j] = db * grid2.byte[j] * sign(bit j+4)` (matches
+  `dequantize_row_iq3_xxs`).
+- `ksigns_iq2xs[i] = i | (parity(i) << 7)`; the shaders and the HL reference
+  both carry the literal 128-entry `ggml-common.h` table.
+
+## What changed
+
+| File | Change |
+|---|---|
+| `shaders/iq2_xxs_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 66 B `IQ2_XXS` blocks; `iq2xxs_grid` + `ksigns_iq2xs` in Workgroup storage; 8 rows/workgroup. |
+| `shaders/iq2_s_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 82 B `IQ2_S` blocks; 1024-entry `iq2s_grid` in Workgroup storage (8 KiB); 8 rows/workgroup. |
+| `shaders/iq3_xxs_matvec.comp` / `.spv` | New Vulkan 1.0 compute matvec over raw 98 B `IQ3_XXS` blocks; `iq3xxs_grid` + `ksigns_iq2xs` in Workgroup storage; 8 rows/workgroup. |
+| `hl/runner.hl` | `NqTables`/`NqShaders` extended with the three quants and their grids/`ksigns`; FP64 CPU references `nq_ref_iq2xxs`, `nq_ref_iq2s`, `nq_ref_iq3xxs`; synthetic edge/extreme builders; `nq_row_bytes`; real slices from `Muse-Glimmer-1.5-30B-UD-IQ2_XXS.gguf` (`IQ2_XXS` `blk.12.ffn_gate.weight` 8×6656, `IQ2_S` `blk.0.attn_gate.weight` 8×6656, `IQ3_XXS` `blk.0.attn_output.weight` 8×4096); bandwidth benchmarks for all six quants; `--inspect-gguf` prints dims for inspect-only architectures and uses `gguf::parse_file_meta`; inference fail-closed message lists the new inspect-only architectures. |
+| `hl/gguf.hl` | `GgufInfo` adds `arch_inspect` and `head_count_layers`; parses `muse-glimmer.*`, `hy_v4_flash.*`, `nemochonk.*` metadata keys (array-valued `head_count` recorded per layer, array-valued `feed_forward_length`/`head_count_kv`/`expert_feed_forward_length` skipped for `nemochonk`); recognizes `muse-glimmer`, `hy_v4_flash` and `nemochonk` as inspect-only (`arch_supported = 0`); head-count validation relaxed for inspect-only archs; new `parse_file_meta` maps one shard at a time (following symlinks) and frees it immediately for `--inspect-gguf` (metadata only, `shard_mms = 0`), avoiding the 64 GiB live-mapping ceiling on the 91.9 GB symlinked Hy4 pair while keeping the oversized-shard `open_ro` window path for regular files. |
+| `hl/README.md` | This Phase 45 section. |
+
+All pre-existing `.comp` / `.spv` shaders are byte-unchanged. `hl/server.hl`
+and every other file were not touched. No commits/pushes were made.
+
+## `--test-new-quants` — GPU parity and bandwidth (RTX 4060 Ti, device 0)
+
+| Quant | Type ID | Block bytes / elems | Max rel err vs FP64 CPU ref (synthetic + real) | Real slice | GB/s (2560×7168, 128 replays) | Verdict |
+|---|---:|---:|---:|---|---:|---|
+| `IQ4_NL` | 20 | 18 / 32 | `4.97e-8` (real `2.24e-8`) | Qwen `blk.0.ffn_down_exps` 16×640 | 323.34 | PASS |
+| `MXFP4` | 39 | 17 / 32 | `1.40e-6` (real `6.87e-8`) | gpt-oss `blk.0.ffn_down_exps` 8×2880 | 314.53 | PASS |
+| `IQ3_S` | 21 | 110 / 256 | `6.45e-8` (real `3.29e-8`) | Qwen `blk.17.ffn_gate_exps` 8×2560 | 193.36 | PASS |
+| `IQ2_XXS` | 16 | 66 / 256 | `6.29e-8` (real `6.29e-8`) | Muse `blk.12.ffn_gate` 8×6656 | 129.51 | PASS |
+| `IQ2_S` | 22 | 82 / 256 | `6.77e-8` (real `6.77e-8`) | Muse `blk.0.attn_gate` 8×6656 | 142.34 | PASS |
+| `IQ3_XXS` | 18 | 98 / 256 | `2.24e-8` (real `2.24e-8`) | Muse `blk.0.attn_output` 8×4096 | 185.57 | PASS |
+
+```
+$ HELIOS_GPU_BACKEND=vulkan ./target/hl-runner --test-new-quants --device 0
+gpu_device: NVIDIA GeForce RTX 4060 Ti
+test_new_quants: IQ2_XXS synthetic_edges rows=6 cols=1024 max_abs_err=0.00000004899129635305144 rel_err=0.00000003720266125198999 tol=0.001 PASS
+test_new_quants: IQ2_XXS synthetic_extremes rows=2 cols=256 max_abs_err=0.00000005135198399841556 rel_err=0.000000022749660897111295 tol=0.001 PASS
+test_new_quants: IQ2_S synthetic_edges rows=6 cols=1024 max_abs_err=0.000000008767528925091028 rel_err=0.000000008767528925091028 tol=0.001 PASS
+test_new_quants: IQ2_S synthetic_extremes rows=2 cols=256 max_abs_err=0.00000001283527240047988 rel_err=0.00000001283527240047988 tol=0.001 PASS
+test_new_quants: IQ3_XXS synthetic_edges rows=6 cols=1024 max_abs_err=0.000000052426912588998675 rel_err=0.000000010362847012611684 tol=0.001 PASS
+test_new_quants: IQ3_XXS synthetic_extremes rows=2 cols=256 max_abs_err=0.00000012716412101099195 rel_err=0.000000015325347086639322 tol=0.001 PASS
+test_new_quants: IQ2_XXS real muse tensor=blk.12.ffn_gate.weight rows=8 cols=6656 max_abs_err=0.00000006292338317059887 rel_err=0.00000006292338317059887 tol=0.001 PASS
+test_new_quants: IQ2_S real muse tensor=blk.0.attn_gate.weight rows=8 cols=6656 max_abs_err=0.00000006772138783084358 rel_err=0.00000006772138783084358 tol=0.001 PASS
+test_new_quants: IQ3_XXS real muse tensor=blk.0.attn_output.weight rows=8 cols=4096 max_abs_err=0.00000002238059870762754 rel_err=0.00000002238059870762754 tol=0.001 PASS
+test_new_quants: IQ2_XXS bandwidth rows=2560 cols=7168 repeats=128 weight_bytes=605552640 ms=4.675802 GB/s=129.50775931059528
+test_new_quants: IQ2_S bandwidth rows=2560 cols=7168 repeats=128 weight_bytes=752353280 ms=5.285452 GB/s=142.34417037558944
+test_new_quants: IQ3_XXS bandwidth rows=2560 cols=7168 repeats=128 weight_bytes=899153920 ms=4.845439 GB/s=185.56707039341535
+test_new_quants: ALL PASS
+```
+
+## `--inspect-gguf` — read-only recognition (no inference)
+
+```
+architecture: muse-glimmer
+block_count: 52 / embedding_length: 6656 / feed_forward_length: 19968 / head_count: 32 / head_count_kv: 2 / head_dim: 128
+context_length: 1048576 / expert_count: -1 / expert_used_count: -1 / shard_count: 1
+quant_histogram: F32 313 5617664 | Q3_K 1 577857280 | Q4_K 80 536739840 | IQ2_XXS 16 330350592 | IQ3_XXS 160 3303186432 | IQ3_S 73 3781789440 | IQ2_S 88 2191900672
+```
+`Muse-Glimmer-1.5-30B-INT4-Q4_K`: `architecture: muse-glimmer`, same dims,
+`F32 313 5617664`, `Q4_K 418 15667531776`, `merged_tensors: 731`.
+`Hy4.1-flash-IQ2_M` (entry shard `00001-of-00002`): `architecture:
+hy_v4_flash`, `block_count: 42`, `embedding_length: 3072`,
+`feed_forward_length: 13824`, `head_count: -1` with per-layer
+`head_count_layers` (12 layers at 32, 30 layers at 64), `head_count_kv: 1`,
+`head_dim: 576`, `context_length: 1048576`, `expert_count: 512`,
+`expert_used_count: 16`, `shard_count: 2`, `split_tensors_count: 1380`,
+`merged_tensors: 1380`; histogram `F32 724`, `Q8_0 531`, `IQ2_XXS 34`,
+`IQ3_XXS 13`, `IQ4_NL 1`, `IQ3_S 17`, `IQ2_S 59`, `BF16 1`
+(`91,895,853,204` tensor bytes). `nemochonk`
+(`NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL`, entry shard) also inspects:
+`block_count: 40`, `embedding_length: 3072`, `head_count: 16`, `head_dim:
+256`, `expert_count: 512`, `expert_used_count: 10`, `shard_count: 2`,
+`MXFP4 56 / BF16 394 / F32 598`.
+
+Normal inference on these architectures still fails closed:
+`hl-runner: unsupported architecture for inference: <arch> (only
+--inspect-gguf is supported for
+qwen4exp/deepseek41/muse-glimmer/hy_v4_flash/nemochonk)`.
+
+## Commands
+
+```sh
+glslangValidator -V --target-env vulkan1.0 shaders/iq2_xxs_matvec.comp -o shaders/iq2_xxs_matvec.spv
+glslangValidator -V --target-env vulkan1.0 shaders/iq2_s_matvec.comp -o shaders/iq2_s_matvec.spv
+glslangValidator -V --target-env vulkan1.0 shaders/iq3_xxs_matvec.comp -o shaders/iq3_xxs_matvec.spv
+spirv-val --target-env vulkan1.0 shaders/iq2_xxs_matvec.spv
+spirv-val --target-env vulkan1.0 shaders/iq2_s_matvec.spv
+spirv-val --target-env vulkan1.0 shaders/iq3_xxs_matvec.spv
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner --test-new-quants --device 0
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner --inspect-gguf <model.gguf>
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$LLAMA" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 16
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --kv-dtype f16 --expert-cache-slots 28 --prompt P1 --max-tokens 16
+```
+
+Smoke non-regression: `Llama-3.2-1B-Instruct-Q4_K_M` P1 16 tok yields
+`generated_ids: 12366, 13, 578, 6864, 315, 9822, 374, ...` (16/16 exact,
+`302.74 tok/s`); `gpt-oss-20b-UD-Q4_K_XL` P1 16 tok yields
+`generated_ids: 12650, 3692, 279, 62915, 0, 44257, 261, 4705, 4994, 328, 261,
+26534, 2193, 484, 8844, 290`, byte-identical to the baseline `8cd079a`
+binary on the same flags.
+
+---
+
 # Pure Helios (`.hl`) Phase 44 — `auto → direct` Default + `gpt-oss` Dual-GPU Layer Split with per-Shard LRU (`RTX 4060 Ti` + `RX 6700 XT`)
 
 `hl/runner.hl` now resolves `--expert-cache-write auto` (and the default

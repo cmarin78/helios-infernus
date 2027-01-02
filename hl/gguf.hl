@@ -1550,7 +1550,7 @@ fn with_shards(g: GgufInfo, merged_tensor_count: Integer, names: List<Text>, rel
 }
 
 fn parse_file(path: Text) -> Result<GgufInfo, Text> with fs {
-    let mm0 = std::bytes::from_mmap(path)?;
+    let mm0 = std::bytes::from_mmap_follow(path)?;
     let g0 = match parse_entry(mm0) {
         case Ok(g): { g }
         case Error(e): {
@@ -1598,7 +1598,7 @@ fn parse_file(path: Text) -> Result<GgufInfo, Text> with fs {
             free_mh_list(handles);
             return Error("gguf: missing shard " + std::text::from_int(s + 1) + " of " + std::text::from_int(n_shards) + ": " + sp);
         }
-        let mmi = std::bytes::from_mmap(sp);
+        let mmi = std::bytes::from_mmap_follow(sp);
         match mmi {
             case Ok(h): {
                 let fsize = match std::bytes::len(h) {

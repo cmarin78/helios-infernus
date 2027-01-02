@@ -74,6 +74,8 @@ struct GgufInfo {
     arch_name: Text,
     arch_qwen4exp: Integer,
     arch_deepseek41: Integer,
+    arch_inspect: Integer,
+    head_count_layers: List<Integer>,
     arch_supported: Integer,
     split_no: Integer,
     split_count: Integer,
@@ -563,6 +565,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
     let ple_dim = 0;
     let n_head_kv_layers: List<Integer> = [];
     let swa_pattern: List<Integer> = [];
+    let head_count_layers: List<Integer> = [];
     let arch = "";
     let token_offsets: List<Integer> = [];
     let context_length = 0;
@@ -651,6 +654,56 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "llama.attention.sliding_window" || key == "gpt-oss.attention.sliding_window" {
             swa_window = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.block_count" || key == "hy_v4_flash.block_count" || key == "nemochonk.block_count" {
+            n_layer = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.embedding_length" || key == "hy_v4_flash.embedding_length" || key == "nemochonk.embedding_length" {
+            n_embd = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.feed_forward_length" || key == "hy_v4_flash.feed_forward_length" || key == "nemochonk.feed_forward_length" {
+            if vtype == 9 {
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            } else {
+                n_ff = meta_int(mm, pos, vtype)?;
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            }
+        } else if key == "muse-glimmer.attention.head_count" || key == "hy_v4_flash.attention.head_count" || key == "nemochonk.attention.head_count" {
+            if vtype == 9 {
+                head_count_layers = parse_int_array(mm, pos, vtype, file_len)?;
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            } else {
+                n_head = meta_int(mm, pos, vtype)?;
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            }
+        } else if key == "muse-glimmer.attention.head_count_kv" || key == "hy_v4_flash.attention.head_count_kv" || key == "nemochonk.attention.head_count_kv" {
+            if vtype == 9 {
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            } else {
+                n_head_kv = meta_int(mm, pos, vtype)?;
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            }
+        } else if key == "muse-glimmer.context_length" || key == "hy_v4_flash.context_length" || key == "nemochonk.context_length" {
+            context_length = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.expert_count" || key == "hy_v4_flash.expert_count" || key == "nemochonk.expert_count" {
+            n_experts = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.expert_used_count" || key == "hy_v4_flash.expert_used_count" || key == "nemochonk.expert_used_count" {
+            top_k = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.expert_feed_forward_length" || key == "hy_v4_flash.expert_feed_forward_length" || key == "nemochonk.expert_feed_forward_length" {
+            if vtype == 9 {
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            } else {
+                expert_ff = meta_int(mm, pos, vtype)?;
+                pos = skip_value(mm, pos, vtype, file_len)?;
+            }
+        } else if key == "muse-glimmer.attention.key_length" || key == "hy_v4_flash.attention.key_length" || key == "nemochonk.attention.key_length" {
+            key_length = meta_int(mm, pos, vtype)?;
+            pos = skip_value(mm, pos, vtype, file_len)?;
+        } else if key == "muse-glimmer.attention.value_length" || key == "hy_v4_flash.attention.value_length" || key == "nemochonk.attention.value_length" {
+            value_length = meta_int(mm, pos, vtype)?;
             pos = skip_value(mm, pos, vtype, file_len)?;
         } else if key == "tokenizer.ggml.model" {
             tok_model = meta_string(mm, pos, vtype, file_len)?;
@@ -832,6 +885,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
     let arch_supported = 1;
     let arch_qwen4exp = 0;
     let arch_deepseek41 = 0;
+    let arch_inspect = 0;
     let arch_moe = 0;
     let arch_qwen35 = 0;
     let arch_gemma4 = 0;
@@ -861,13 +915,17 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         arch_moe = 0;
         arch_deepseek41 = 1;
         arch_supported = 0;
+    } else if arch == "muse-glimmer" || arch == "hy_v4_flash" || arch == "nemochonk" {
+        arch_moe = 0;
+        arch_inspect = 1;
+        arch_supported = 0;
     } else {
-        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35, gemma4, llama, gpt-oss, qwen4exp or deepseek41)");
+        return Error("gguf: unsupported architecture (expected qwen2, qwen3moe, qwen35, gemma4, llama, gpt-oss, qwen4exp, deepseek41, muse-glimmer, hy_v4_flash or nemochonk)");
     }
-    if n_layer <= 0 || n_embd <= 0 || n_head <= 0 {
+    if n_layer <= 0 || n_embd <= 0 {
         return Error("gguf: missing model metadata");
     }
-    if arch_supported != 0 && n_ff <= 0 {
+    if arch_supported != 0 && (n_head <= 0 || n_ff <= 0) {
         return Error("gguf: missing model metadata");
     }
     let head_dim = 0;
@@ -955,8 +1013,10 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         n_head_kv = max_kvh;
         has_qk_norm = 1;
     } else {
-        if n_head_kv <= 0 || n_head_kv > n_head || n_head % n_head_kv != 0 {
-            return Error("gguf: invalid head_count / head_count_kv");
+        if arch_inspect == 0 {
+            if n_head_kv <= 0 || n_head_kv > n_head || n_head % n_head_kv != 0 {
+                return Error("gguf: invalid head_count / head_count_kv");
+            }
         }
         if arch_gptoss != 0 {
             if key_length <= 0 || value_length != key_length {
@@ -1055,7 +1115,7 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
                     return Error("gguf: llama3 rope scaling requires rope.scaling.original_context_length");
                 }
             }
-        } else if arch_qwen4exp != 0 || arch_deepseek41 != 0 {
+        } else if arch_qwen4exp != 0 || arch_deepseek41 != 0 || arch_inspect != 0 {
             // inspect-only architectures: forward passes are not implemented yet.
             // Record generic dimensions for inspection; the runner fails closed
             // before any weight upload.
@@ -1221,6 +1281,8 @@ fn parse_entry(mm: Integer) -> Result<GgufInfo, Text> {
         arch_name: arch,
         arch_qwen4exp: arch_qwen4exp,
         arch_deepseek41: arch_deepseek41,
+        arch_inspect: arch_inspect,
+        head_count_layers: head_count_layers,
         arch_supported: arch_supported,
         split_no: split_no,
         split_count: split_count,
@@ -1534,6 +1596,8 @@ fn with_shards(g: GgufInfo, merged_tensor_count: Integer, names: List<Text>, rel
         arch_name: g.arch_name,
         arch_qwen4exp: g.arch_qwen4exp,
         arch_deepseek41: g.arch_deepseek41,
+        arch_inspect: g.arch_inspect,
+        head_count_layers: g.head_count_layers,
         arch_supported: g.arch_supported,
         split_no: g.split_no,
         split_count: g.split_count,
@@ -1547,6 +1611,169 @@ fn with_shards(g: GgufInfo, merged_tensor_count: Integer, names: List<Text>, rel
         shard_mms: shard_mms,
         shard_mmap_handles: shard_mmap_handles
     };
+}
+
+// Metadata-only parse for --inspect-gguf: maps one shard at a time
+// (following symlinks) and frees it immediately, so symlinked HF snapshots
+// whose shards together exceed the std::bytes live-mapping limit can be
+// inspected. Returns GgufInfo with shard_mms = 0 / shard_mmap_handles = ""
+// entries (metadata and tensor directory only; no data reads).
+fn parse_file_meta(path: Text) -> Result<GgufInfo, Text> with fs {
+    let mm0 = std::bytes::from_mmap_follow(path)?;
+    let g0 = match parse_entry(mm0) {
+        case Ok(g): { g }
+        case Error(e): {
+            match std::bytes::free(mm0) { case Ok(_): { } case Error(_): { } }
+            return Error(e);
+        }
+    };
+    let len0 = match std::bytes::len(mm0) {
+        case Ok(v): { v }
+        case Error(e): {
+            match std::bytes::free(mm0) { case Ok(_): { } case Error(_): { } }
+            return Error(e);
+        }
+    };
+    let n_shards = g0.split_count;
+    if n_shards <= 1 {
+        match std::bytes::free(mm0) { case Ok(_): { } case Error(_): { } }
+        let paths: List<Text> = [path];
+        let mms: List<Integer> = [0];
+        let handles: List<Text> = [""];
+        return Ok(with_shards(g0, g0.tensor_count, g0.names, g0.rel_offsets, g0.byte_sizes, g0.cols, g0.rows, g0.types, 1, paths, g0.shard_ids, g0.data_offsets, [len0], g0.shard_tensor_counts, mms, handles, g0.split_tensors_count));
+    }
+    match std::bytes::free(mm0) { case Ok(_): { } case Error(_): { } }
+    let suffix = "-00001-of-" + pad5(n_shards) + ".gguf";
+    if !std::text::ends_with(path, suffix) {
+        return Error("gguf: multi-shard entry file must match *-00001-of-0000N.gguf (split.count = " + std::text::from_int(n_shards) + "): " + path);
+    }
+    let prefix = std::text::slice(path, 0, std::text::length(path) - std::text::length(suffix));
+    let shard_paths: List<Text> = [];
+    let si = 0;
+    while si < n_shards {
+        std::list::push(shard_paths, prefix + "-" + pad5(si + 1) + "-of-" + pad5(n_shards) + ".gguf");
+        si = si + 1;
+    }
+    let data_offsets: List<Integer> = [g0.data_offset];
+    let file_sizes: List<Integer> = [len0];
+    let tensor_counts: List<Integer> = [g0.tensor_count];
+    let names = g0.names;
+    let rel_offsets = g0.rel_offsets;
+    let byte_sizes = g0.byte_sizes;
+    let cols = g0.cols;
+    let rows = g0.rows;
+    let types = g0.types;
+    let shard_ids: List<Integer> = std::list::repeat(std::list::len(names), 0);
+    let expected_total = g0.split_tensors_count;
+    let s = 1;
+    while s < n_shards {
+        let sp = shard_paths[s];
+        if !std::filesystem::exists(sp) {
+            return Error("gguf: missing shard " + std::text::from_int(s + 1) + " of " + std::text::from_int(n_shards) + ": " + sp);
+        }
+        let mmi = std::bytes::from_mmap_follow(sp);
+        match mmi {
+            case Ok(h): {
+                let fsize = match std::bytes::len(h) {
+                    case Ok(v): { v }
+                    case Error(e): {
+                        match std::bytes::free(h) { case Ok(_): { } case Error(_): { } }
+                        return Error(e);
+                    }
+                };
+                let sm_res = parse_shard_meta(h, fsize, fsize);
+                match std::bytes::free(h) { case Ok(_): { } case Error(_): { } }
+                match sm_res {
+                    case Ok(sm): {
+                        match check_shard_agreement(g0, sm, s, n_shards, expected_total) {
+                            case Ok(_): { }
+                            case Error(e): {
+                                return Error(e);
+                            }
+                        }
+                        merge_tensor_lists(names, rel_offsets, byte_sizes, cols, rows, types, shard_ids, sm, s);
+                        std::list::push(data_offsets, sm.data_offset);
+                        std::list::push(file_sizes, sm.file_size);
+                        std::list::push(tensor_counts, sm.tensor_count);
+                        if expected_total < 0 {
+                            expected_total = sm.split_tensors_count;
+                        }
+                    }
+                    case Error(e): {
+                        return Error(e);
+                    }
+                }
+            }
+            case Error(e): {
+                if !std::text::contains(e, "byte limit") {
+                    return Error("gguf: shard mmap failed: " + e);
+                }
+                let mh_res = std::mmap::open_ro(sp);
+                match mh_res {
+                    case Ok(mh): {
+                        let size_res = std::mmap::size(mh);
+                        match size_res {
+                            case Ok(fsize): {
+                                let sm_res = parse_shard_window(mh, fsize);
+                                match std::mmap::close(mh) { case Ok(_): { } case Error(_): { } }
+                                match sm_res {
+                                    case Ok(sm): {
+                                        match check_shard_agreement(g0, sm, s, n_shards, expected_total) {
+                                            case Ok(_): { }
+                                            case Error(e2): {
+                                                return Error(e2);
+                                            }
+                                        }
+                                        merge_tensor_lists(names, rel_offsets, byte_sizes, cols, rows, types, shard_ids, sm, s);
+                                        std::list::push(data_offsets, sm.data_offset);
+                                        std::list::push(file_sizes, sm.file_size);
+                                        std::list::push(tensor_counts, sm.tensor_count);
+                                        if expected_total < 0 {
+                                            expected_total = sm.split_tensors_count;
+                                        }
+                                    }
+                                    case Error(e2): {
+                                        return Error(e2);
+                                    }
+                                }
+                            }
+                            case Error(e2): {
+                                match std::mmap::close(mh) { case Ok(_): { } case Error(_): { } }
+                                return Error(e2);
+                            }
+                        }
+                    }
+                    case Error(e2): {
+                        return Error(e2);
+                    }
+                }
+            }
+        }
+        s = s + 1;
+    }
+    let seen = std::map::new();
+    let mi = 0;
+    let n_merged = std::list::len(names);
+    while mi < n_merged {
+        let nm = names[mi];
+        if std::map::has(seen, nm) {
+            return Error("gguf: duplicate tensor name across shards: " + nm);
+        }
+        seen = std::map::insert(seen, nm, 0.0);
+        mi = mi + 1;
+    }
+    let merged = std::list::len(names);
+    if expected_total >= 0 && merged != expected_total {
+        return Error("gguf: merged tensor count " + std::text::from_int(merged) + " does not match split.tensors.count " + std::text::from_int(expected_total));
+    }
+    let mms: List<Integer> = std::list::repeat(n_shards, 0);
+    let handles: List<Text> = [];
+    let hi = 0;
+    while hi < n_shards {
+        std::list::push(handles, "");
+        hi = hi + 1;
+    }
+    return Ok(with_shards(g0, merged, names, rel_offsets, byte_sizes, cols, rows, types, n_shards, shard_paths, shard_ids, data_offsets, file_sizes, tensor_counts, mms, handles, expected_total));
 }
 
 fn parse_file(path: Text) -> Result<GgufInfo, Text> with fs {

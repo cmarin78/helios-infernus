@@ -9564,7 +9564,9 @@ struct GoState {
     cache_cmds: List<Integer>,
     cache_route_host: Integer,
     cache_total_bytes: Integer,
-    cache_vram_bytes: Integer
+    cache_vram_bytes: Integer,
+    layer_start: Integer,
+    has_head: Integer
 }
 
 struct GoLoaded {
@@ -9603,6 +9605,118 @@ fn go_dev_bytes(gtype: Integer, cols: Integer, rows: Integer) -> Integer {
         return t;
     }
     return quant_dev_bytes(gtype, cols, rows);
+}
+
+fn go_mib_text(bytes: Integer) -> Text {
+    return std::text::from_int(bytes / 1048576);
+}
+
+// Estimated device footprint of one gpt-oss layer for split auto-balancing:
+// non-expert tensors stay resident, the three MXFP4 expert stacks take
+// either `slots` expert rows (LRU cache) or all `n_experts` rows.
+fn go_layer_bytes(g: gguf::GgufInfo, layer: Integer, slots: Integer) -> Integer {
+    let prefix = std::text::concat("blk.", std::text::concat(std::text::from_int(layer), "."));
+    let gate_eb = g.expert_ff * (g.n_embd / 32) * 17;
+    let down_eb = g.n_embd * (g.expert_ff / 32) * 17;
+    let per_expert = gate_eb * 2 + down_eb;
+    let expert_bytes = per_expert * g.n_experts;
+    if slots > 0 {
+        expert_bytes = per_expert * slots;
+    }
+    let total = expert_bytes;
+    let n = std::list::len(g.names);
+    let i = 0;
+    while i < n {
+        let nm = g.names[i];
+        if std::text::starts_with(nm, prefix) {
+            if nm != std::text::concat(prefix, "ffn_gate_exps.weight") && nm != std::text::concat(prefix, "ffn_up_exps.weight") && nm != std::text::concat(prefix, "ffn_down_exps.weight") {
+                // Uploaded layout can be larger than the GGUF byte size (Q8_0
+                // 36 B/block vs 34, Q5_0/MXFP4 4-byte padding); keep the max.
+                let dev_b = g.byte_sizes[i];
+                let calc_b = go_dev_bytes(g.types[i], g.cols[i], g.rows[i]);
+                if calc_b > dev_b {
+                    dev_b = calc_b;
+                }
+                total = total + dev_b;
+            }
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+// Shared per-shard buffers that do not scale with the layer count.
+fn go_fixed_shard_bytes(g: gguf::GgufInfo, positions: Integer) -> Integer {
+    let table_bytes = positions * (g.head_dim / 2) * 4;
+    let total = g.n_embd * 4 * 2 + g.q_dim * 4 * 2 + g.kv_dim * 4 * 2
+        + g.vocab * 4 + 4 + g.top_k * 4 * 3
+        + g.top_k * g.expert_ff * 4 + table_bytes * 2 + 4194304;
+    return total;
+}
+
+fn go_head_bytes(g: gguf::GgufInfo) -> Integer {
+    let i_out = gguf::find_tensor(g.names, "output.weight");
+    let out_b = 0;
+    if i_out >= 0 {
+        out_b = go_dev_bytes(g.types[i_out], g.cols[i_out], g.rows[i_out]);
+    }
+    let i_on = gguf::find_tensor(g.names, "output_norm.weight");
+    let on_b = 0;
+    if i_on >= 0 {
+        on_b = g.byte_sizes[i_on];
+    }
+    return out_b + on_b;
+}
+
+// Phase 44 auto split: keep a 512 MiB safe headroom on both GPUs and place
+// as many prefix layers as fit on `device` (the faster primary card), with
+// the tail layers plus the output head on `split_device`. Returns Error when
+// no split satisfies both budgets instead of oversubscribing.
+fn go_auto_split_layer(g: gguf::GgufInfo, slots: Integer, capacity: Integer, positions: Integer, free0: Integer, free1: Integer) -> Result<Integer, Text> {
+    let n = g.n_layer;
+    if n < 2 {
+        return Error("runner: gpt-oss split needs at least two layers");
+    }
+    let fallback = (n * 5) / 8;
+    if fallback < 1 {
+        fallback = 1;
+    }
+    if fallback >= n {
+        fallback = n - 1;
+    }
+    if free0 <= 0 || free1 <= 0 {
+        return Ok(fallback);
+    }
+    let headroom = 536870912;
+    let fixed = go_fixed_shard_bytes(g, positions);
+    let head = go_head_bytes(g);
+    let usable0 = free0 - headroom - fixed;
+    // need1 below includes the output-head bytes; subtract them only there.
+    let usable1 = free1 - headroom - fixed;
+    if usable0 <= 0 || usable1 <= 0 {
+        return Error("--split-layer auto: insufficient free VRAM after 512 MiB headroom (dev0 free " + go_mib_text(free0) + " MiB, dev1 free " + go_mib_text(free1) + " MiB)");
+    }
+    let kv_layer = capacity * g.kv_dim * 4;
+    let prefix: List<Integer> = std::list::repeat(n + 1, 0);
+    let li = 0;
+    while li < n {
+        std::list::set(prefix, li + 1, prefix[li] + go_layer_bytes(g, li, slots) + kv_layer);
+        li = li + 1;
+    }
+    let best = -1;
+    let s = 1;
+    while s < n {
+        let need0 = prefix[s];
+        let need1 = prefix[n] - prefix[s] + head;
+        if need0 <= usable0 && need1 <= usable1 {
+            best = s;
+        }
+        s = s + 1;
+    }
+    if best < 0 {
+        return Error("--split-layer auto: no split fits free VRAM (dev0 usable " + go_mib_text(usable0) + " MiB, dev1 usable " + go_mib_text(usable1) + " MiB, model need " + go_mib_text(prefix[n] + head) + " MiB)");
+    }
+    return Ok(best);
 }
 
 fn upload_q5_0_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integer, name: Text, device: Integer) -> Result<Integer, Text> with sys, fs {
@@ -9652,7 +9766,7 @@ fn upload_mxfp4_matrix(mm: Integer, abs_off: Integer, cols: Integer, rows: Integ
     return Ok(handle);
 }
 
-fn go_upload_layers(mm: Integer, g: gguf::GgufInfo, device: Integer, slots: Integer) -> Result<GoLayer, Text> with sys, fs {
+fn go_upload_layers(mm: Integer, g: gguf::GgufInfo, device: Integer, slots: Integer, layer_start: Integer, layer_end: Integer) -> Result<GoLayer, Text> with sys, fs {
     let q_w: List<Integer> = [];
     let k_w: List<Integer> = [];
     let v_w: List<Integer> = [];
@@ -9696,8 +9810,8 @@ fn go_upload_layers(mm: Integer, g: gguf::GgufInfo, device: Integer, slots: Inte
         return Error("runner: gpt-oss MXFP4 expert slot stride must be 4-byte aligned");
     }
 
-    let layer = 0;
-    while layer < g.n_layer {
+    let layer = layer_start;
+    while layer < layer_end {
         let prefix = std::text::concat("blk.", std::text::from_int(layer));
 
         let nan = std::text::concat(prefix, ".attn_norm.weight");
@@ -10033,7 +10147,7 @@ fn go_fill_rope_tables(g: gguf::GgufInfo, positions: Integer, cos_table: Integer
     return Ok(true);
 }
 
-fn go_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, device: Integer) -> Result<GoBufs, Text> with sys, fs {
+fn go_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, device: Integer, n_local: Integer) -> Result<GoBufs, Text> with sys, fs {
     let push8 = std::bytes::new(8, 0)?;
     let push16 = std::bytes::new(16, 0)?;
     let push32 = std::bytes::new(32, 0)?;
@@ -10076,12 +10190,12 @@ fn go_alloc_bufs(g: gguf::GgufInfo, capacity: Integer, positions: Integer, devic
     let kv_keys_layers: List<Integer> = [];
     let kv_values_layers: List<Integer> = [];
     let li = 0;
-    while li < g.n_layer {
+    while li < n_local {
         std::list::push(kv_keys_layers, alloc_gpu_zero(mut_kv, device)?);
         std::list::push(kv_values_layers, alloc_gpu_zero(mut_kv, device)?);
         li = li + 1;
     }
-    let kv_bytes = g.n_layer * 2 * mut_kv;
+    let kv_bytes = n_local * 2 * mut_kv;
 
     return Ok(record GoBufs {
         push8: push8,
@@ -10182,7 +10296,7 @@ fn go_record_attn_layer(st: GoState, g: gguf::GgufInfo, cmd: Integer, layer: Int
     std::gpu::cmd_barrier(cmd)?;
 
     let window = 0;
-    if gguf::gptoss_is_swa(g, layer) {
+    if gguf::gptoss_is_swa(g, st.layer_start + layer) {
         window = st.swa_window;
     }
     push::u32_le(st.push32, 0, st.n_head)?;
@@ -10292,7 +10406,9 @@ fn go_record_forward(st: GoState, g: gguf::GgufInfo) -> Result<Integer, Text> wi
         go_record_moe_layer(st, cmd, layer)?;
         layer = layer + 1;
     }
-    go_record_head(st, cmd)?;
+    if st.has_head != 0 {
+        go_record_head(st, cmd)?;
+    }
     return Ok(cmd);
 }
 
@@ -10314,7 +10430,9 @@ fn go_record_cache_cmds(st: GoState, g: gguf::GgufInfo) -> Result<Boolean, Text>
     }
     let cl = std::gpu::cmd_begin(st.device)?;
     go_record_moe_layer(st, cl, n - 1)?;
-    go_record_head(st, cl)?;
+    if st.has_head != 0 {
+        go_record_head(st, cl)?;
+    }
     std::list::set(st.cache_cmds, n, cl);
     return Ok(true);
 }
@@ -10551,6 +10669,143 @@ fn go_cache_run_token(st: GoState, token_id: Integer, pos: Integer, want_index: 
     return Ok(idx);
 }
 
+// Phase 44 dual-GPU token step: run the prefix layers on st0, transfer the
+// f32 hidden state x_buf through the host (zero loss, same width), then run
+// the tail layers + head on st1 and read the argmax from st1.
+fn go_run_token_split(st0: GoState, cmd0: Integer, st1: GoState, cmd1: Integer, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs {
+    go_prepare_token(st0, token_id, pos)?;
+    std::gpu::buffer_write_bytes(st1.params_buf, 0, st0.params_host, 0, 16)?;
+    std::gpu::buffer_write_bytes(st1.rope_params_buf, 0, st0.rope_params_host, 0, 16)?;
+    std::gpu::cmd_submit_wait(cmd0)?;
+    std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    std::gpu::cmd_submit_wait(cmd1)?;
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st1.out_argmax, 0, st1.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st1.idx_host, 0)?;
+    }
+    return Ok(idx);
+}
+
+fn go_cache_run_token_split(st0: GoState, st1: GoState, token_id: Integer, pos: Integer, want_index: Boolean) -> Result<Integer, Text> with sys, fs, time {
+    std::list::set(st0.cache_stats, 5, st0.cache_stats[5] + 1);
+    std::list::set(st0.cache_stats, 3, st0.cache_stats[3] + 1);
+    std::list::set(st1.cache_stats, 5, st1.cache_stats[5] + 1);
+    std::list::set(st1.cache_stats, 3, st0.cache_stats[3]);
+    let tick = st0.cache_stats[3];
+    go_prepare_token(st0, token_id, pos)?;
+    std::gpu::buffer_write_bytes(st1.params_buf, 0, st0.params_host, 0, 16)?;
+    std::gpu::buffer_write_bytes(st1.rope_params_buf, 0, st0.rope_params_host, 0, 16)?;
+    std::gpu::cmd_submit_wait(st0.cache_cmds[0])?;
+    let layer = 0;
+    while layer < st0.n_layer {
+        go_cache_touch(st0, layer, tick)?;
+        std::gpu::cmd_submit_wait(st0.cache_cmds[layer + 1])?;
+        layer = layer + 1;
+    }
+    std::gpu::buffer_download_bytes_into(st0.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    std::gpu::buffer_write_bytes(st1.x_buf, 0, st0.x_host, 0, st0.n_embd * 4)?;
+    std::gpu::cmd_submit_wait(st1.cache_cmds[0])?;
+    layer = 0;
+    while layer < st1.n_layer {
+        go_cache_touch(st1, layer, tick)?;
+        std::gpu::cmd_submit_wait(st1.cache_cmds[layer + 1])?;
+        layer = layer + 1;
+    }
+    let idx = -1;
+    if want_index {
+        std::gpu::buffer_download_bytes_into(st1.out_argmax, 0, st1.idx_host, 0, 4)?;
+        idx = std::bytes::read_u32_le(st1.idx_host, 0)?;
+    }
+    return Ok(idx);
+}
+
+fn go_print_cache_stats(stats: List<Integer>, slots: Integer, vram_bytes: Integer, total_bytes: Integer, prefix: Text, pre_hits: Integer, pre_misses: Integer, pre_dma_ns: Integer, prompt_len: Integer) -> Result<Boolean, Text> {
+    let c_hits = stats[0];
+    let c_misses = stats[1];
+    let c_evictions = stats[2];
+    let c_dma_ns = stats[4];
+    let c_tokens = stats[5];
+    let c_upload_ns = stats[7];
+    let c_upload_calls = stats[9];
+    let c_batch_submits = stats[12];
+    let c_vram_bytes = vram_bytes;
+    let c_total_bytes = total_bytes;
+    let c_accesses = c_hits + c_misses;
+    let c_rate = 0.0;
+    if c_accesses > 0 {
+        c_rate = std::math::round((std::math::to_real(c_hits) / std::math::to_real(c_accesses)) * 10000.0) / 10000.0;
+    }
+    let c_vram_mib = std::math::round((std::math::to_real(c_vram_bytes) / 1048576.0) * 100.0) / 100.0;
+    let c_total_mib = std::math::round((std::math::to_real(c_total_bytes) / 1048576.0) * 100.0) / 100.0;
+    let c_saved_mib = std::math::round((std::math::to_real(c_total_bytes - c_vram_bytes) / 1048576.0) * 100.0) / 100.0;
+    let c_dma_ms = std::math::round((std::math::to_real(c_dma_ns) / 1000000.0) * 1000.0) / 1000.0;
+    let c_upload_ms = std::math::round((std::math::to_real(c_upload_ns) / 1000000.0) * 1000.0) / 1000.0;
+    let c_ms_per_miss = 0.0;
+    let c_upload_ms_per_miss = 0.0;
+    let c_upload_calls_per_miss = 0.0;
+    if c_misses > 0 {
+        c_ms_per_miss = std::math::round(((std::math::to_real(c_dma_ns) / 1000000.0) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
+        c_upload_ms_per_miss = std::math::round(((std::math::to_real(c_upload_ns) / 1000000.0) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
+        c_upload_calls_per_miss = std::math::round((std::math::to_real(c_upload_calls) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
+    }
+    let c_dma_pt = 0.0;
+    if c_tokens > 0 {
+        c_dma_pt = std::math::round((c_dma_ms / std::math::to_real(c_tokens)) * 1000.0) / 1000.0;
+    }
+    let c_dec_hits = c_hits - pre_hits;
+    let c_dec_misses = c_misses - pre_misses;
+    let c_dec_acc = c_dec_hits + c_dec_misses;
+    let c_dec_rate = 0.0;
+    if c_dec_acc > 0 {
+        c_dec_rate = std::math::round((std::math::to_real(c_dec_hits) / std::math::to_real(c_dec_acc)) * 10000.0) / 10000.0;
+    }
+    let c_dec_dma_ms = std::math::round((std::math::to_real(c_dma_ns - pre_dma_ns) / 1000000.0) * 1000.0) / 1000.0;
+    let c_dec_tokens = c_tokens - prompt_len;
+    let c_dec_dma_pt = 0.0;
+    if c_dec_tokens > 0 {
+        c_dec_dma_pt = std::math::round((c_dec_dma_ms / std::math::to_real(c_dec_tokens)) * 1000.0) / 1000.0;
+    }
+    print(std::text::concat(prefix, std::text::concat("expert_cache_slots: ", std::text::from_int(slots))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_vram_mib: ", std::text::from_real(c_vram_mib))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_total_expert_mib: ", std::text::from_real(c_total_mib))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_saved_mib: ", std::text::from_real(c_saved_mib))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_hits: ", std::text::from_int(c_hits))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_misses: ", std::text::from_int(c_misses))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_evictions: ", std::text::from_int(c_evictions))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_hit_rate: ", std::text::from_real(c_rate))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_tokens: ", std::text::from_int(c_tokens))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_dma_ms: ", std::text::from_real(c_dma_ms))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_dma_ms_per_tok: ", std::text::from_real(c_dma_pt))));
+    print(std::text::concat(prefix, "expert_cache_repack_ms: 0"));
+    print(std::text::concat(prefix, "expert_cache_repack_hits: 0"));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_upload_ms: ", std::text::from_real(c_upload_ms))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_upload_calls: ", std::text::from_int(c_upload_calls))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_batch_submits: ", std::text::from_int(c_batch_submits))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_ms_per_miss: ", std::text::from_real(c_ms_per_miss))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_upload_ms_per_miss: ", std::text::from_real(c_upload_ms_per_miss))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_upload_calls_per_miss: ", std::text::from_real(c_upload_calls_per_miss))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_prefill_hits: ", std::text::from_int(pre_hits))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_prefill_misses: ", std::text::from_int(pre_misses))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_decode_hits: ", std::text::from_int(c_dec_hits))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_decode_misses: ", std::text::from_int(c_dec_misses))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_decode_hit_rate: ", std::text::from_real(c_dec_rate))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_decode_dma_ms: ", std::text::from_real(c_dec_dma_ms))));
+    print(std::text::concat(prefix, std::text::concat("expert_cache_decode_dma_ms_per_tok: ", std::text::from_real(c_dec_dma_pt))));
+    print(std::text::concat(prefix, std::text::concat("vram_mib: ", std::text::from_real(c_vram_mib))));
+    print(std::text::concat(prefix, std::text::concat("saved_mib: ", std::text::from_real(c_saved_mib))));
+    print(std::text::concat(prefix, std::text::concat("hits: ", std::text::from_int(c_hits))));
+    print(std::text::concat(prefix, std::text::concat("misses: ", std::text::from_int(c_misses))));
+    print(std::text::concat(prefix, std::text::concat("evictions: ", std::text::from_int(c_evictions))));
+    print(std::text::concat(prefix, std::text::concat("hit_rate: ", std::text::from_real(c_rate))));
+    print(std::text::concat(prefix, std::text::concat("dma_ms: ", std::text::from_real(c_dma_ms))));
+    print(std::text::concat(prefix, std::text::concat("ms_per_miss: ", std::text::from_real(c_ms_per_miss))));
+    print(std::text::concat(prefix, std::text::concat("upload_calls: ", std::text::from_int(c_upload_calls))));
+    print(std::text::concat(prefix, std::text::concat("batch_submits: ", std::text::from_int(c_batch_submits))));
+    return Ok(true);
+}
+
 fn go_free_list(handles: List<Integer>) -> Result<Boolean, Text> with sys, fs {
     let n = std::list::len(handles);
     let i = 0;
@@ -10641,30 +10896,19 @@ fn go_free_state(st: GoState) -> Result<Boolean, Text> with sys, fs {
     std::bytes::free(st.push8)?;
     std::bytes::free(st.push16)?;
     std::bytes::free(st.push32)?;
-    std::bytes::free(st.mm)?;
     return Ok(true);
 }
 
-fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, slots: Integer, cache_write: Integer) -> Result<GoLoaded, Text> with sys, fs {
+fn go_load(model_path: Text, mm: Integer, label: Text, device: Integer, capacity: Integer, positions: Integer, slots: Integer, cache_write: Integer, layer_start: Integer, layer_end: Integer, with_head: Integer) -> Result<GoLoaded, Text> with sys, fs {
     let spv_dir = spv_dir_path();
-    let mm = std::bytes::from_mmap_follow(model_path)?;
     let g = gguf::parse(mm)?;
-    if slots > 0 {
-        if slots < g.top_k {
-            std::bytes::free(mm)?;
-            return Error(std::text::concat("--expert-cache-slots must be >= model top_k (", std::text::concat(std::text::from_int(g.top_k), ")")));
-        }
-        if slots > g.n_experts {
-            std::bytes::free(mm)?;
-            return Error(std::text::concat("--expert-cache-slots must be <= model n_experts (", std::text::concat(std::text::from_int(g.n_experts), ")")));
-        }
-    }
     print(std::text::concat(label, "gguf_magic: " + std::text::from_int(g.magic)));
     print(std::text::concat(label, "gguf_version: " + std::text::from_int(g.version)));
     print(std::text::concat(label, "gguf_tensors: " + std::text::from_int(g.tensor_count)));
     print(std::text::concat(label, "gguf_metadata_entries: " + std::text::from_int(g.metadata_count)));
     print(std::text::concat(label, "model_arch_gptoss: 1"));
     print(std::text::concat(label, "model_layers: " + std::text::from_int(g.n_layer)));
+    print(std::text::concat(label, "shard_layers: " + std::text::from_int(layer_end - layer_start)));
     print(std::text::concat(label, "model_n_embd: " + std::text::from_int(g.n_embd)));
     print(std::text::concat(label, "model_n_ff: " + std::text::from_int(g.n_ff)));
     print(std::text::concat(label, "model_n_head: " + std::text::from_int(g.n_head)));
@@ -10723,20 +10967,28 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
     let sh_attn = load_shader(spv_dir, "moe_ffn_mxfp4.spv", 32, [3], device)?;
     print(std::text::concat(label, "shaders_loaded: 12"));
 
-    let bf = go_alloc_bufs(g, capacity, positions, device)?;
-    let ld = go_upload_layers(mm, g, device, slots)?;
+    let n_local_layers = layer_end - layer_start;
+    let bf = go_alloc_bufs(g, capacity, positions, device, n_local_layers)?;
+    let ld = go_upload_layers(mm, g, device, slots, layer_start, layer_end)?;
     let out_w = 0;
     let out_q8 = 0;
     let out_f16 = 0;
-    if out_kind == 1 {
-        out_w = go_upload_f16_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], "output.weight", device)?;
-        out_f16 = 1;
-    } else {
-        out_w = upload_q8_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], device)?;
-        out_q8 = 1;
+    let out_norm = 0;
+    let out_f32_extra = 0;
+    let head_weight_bytes = 0;
+    if with_head != 0 {
+        if out_kind == 1 {
+            out_w = go_upload_f16_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], "output.weight", device)?;
+            out_f16 = 1;
+        } else {
+            out_w = upload_q8_matrix(mm, g.data_offset + g.rel_offsets[i_out], g.cols[i_out], g.rows[i_out], device)?;
+            out_q8 = 1;
+        }
+        out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
+        out_f32_extra = 1;
+        head_weight_bytes = go_dev_bytes(out_kind, g.cols[i_out], g.rows[i_out]) + g.byte_sizes[i_onorm];
     }
-    let out_norm = upload_f32_raw(mm, g.data_offset + g.rel_offsets[i_onorm], g.byte_sizes[i_onorm], device)?;
-    let weight_bytes = ld.weight_bytes + go_dev_bytes(out_kind, g.cols[i_out], g.rows[i_out]) + g.byte_sizes[i_onorm];
+    let weight_bytes = ld.weight_bytes + head_weight_bytes;
     print(std::text::concat(label, "vram_upload_ok: 1"));
     print(std::text::concat(label, "vram_weights_q5_0: " + std::text::from_int(ld.q5_count)));
     print(std::text::concat(label, "vram_weights_q8_0: " + std::text::from_int(ld.q8_count + out_q8)));
@@ -10744,7 +10996,7 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
     print(std::text::concat(label, "vram_weights_q6_k: " + std::text::from_int(ld.q6_count)));
     print(std::text::concat(label, "vram_weights_f16: " + std::text::from_int(ld.f16_count + out_f16)));
     print(std::text::concat(label, "vram_weights_mxfp4: " + std::text::from_int(ld.mx_count)));
-    print(std::text::concat(label, "vram_weights_f32: " + std::text::from_int(ld.f32_count + 1)));
+    print(std::text::concat(label, "vram_weights_f32: " + std::text::from_int(ld.f32_count + out_f32_extra)));
     print(std::text::concat(label, "vram_weights_bytes: " + std::text::from_int(weight_bytes)));
     print(std::text::concat(label, "kv_bytes_alloc: " + std::text::from_int(bf.kv_bytes)));
     let kv_mib = std::math::round((std::math::to_real(bf.kv_bytes) / 1048576.0) * 100.0) / 100.0;
@@ -10762,26 +11014,24 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
     let cache_write_mode = 0;
     if slots > 0 {
         if cache_write == 0 {
-            if expert_bytes_layer >= 4194304 {
-                cache_write_mode = 1;
-            } else {
-                cache_write_mode = 2;
-            }
+            // Phase 44: auto resolves to direct (measured fastest on both
+            // gpt-oss and qwen3moe); explicit batch/direct still overrides.
+            cache_write_mode = 2;
         } else {
             cache_write_mode = cache_write;
         }
-        cache_total_bytes = g.n_layer * g.n_experts * expert_bytes_layer;
-        cache_vram_bytes = g.n_layer * slots * expert_bytes_layer;
-        cache_s2e = std::list::repeat(g.n_layer * slots, -1);
-        cache_e2s = std::list::repeat(g.n_layer * g.n_experts, -1);
-        cache_tick = std::list::repeat(g.n_layer * slots, 0);
-        cache_cmds = std::list::repeat(g.n_layer + 1, 0);
+        cache_total_bytes = n_local_layers * g.n_experts * expert_bytes_layer;
+        cache_vram_bytes = n_local_layers * slots * expert_bytes_layer;
+        cache_s2e = std::list::repeat(n_local_layers * slots, -1);
+        cache_e2s = std::list::repeat(n_local_layers * g.n_experts, -1);
+        cache_tick = std::list::repeat(n_local_layers * slots, 0);
+        cache_cmds = std::list::repeat(n_local_layers + 1, 0);
         cache_route_host = std::bytes::new(g.top_k * 4, 0)?;
     }
 
     let st = record GoState {
         device: device,
-        n_layer: g.n_layer,
+        n_layer: n_local_layers,
         n_embd: g.n_embd,
         n_ff: g.n_ff,
         n_head: g.n_head,
@@ -10885,7 +11135,9 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
         cache_cmds: cache_cmds,
         cache_route_host: cache_route_host,
         cache_total_bytes: cache_total_bytes,
-        cache_vram_bytes: cache_vram_bytes
+        cache_vram_bytes: cache_vram_bytes,
+        layer_start: layer_start,
+        has_head: with_head
     };
     let fwd_cmd = 0;
     if slots > 0 {
@@ -10939,8 +11191,11 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     if args.draft_path != "" {
         return Error("--draft is not supported with gpt-oss models");
     }
-    if args.split_device >= 0 || args.split_layer > 0 {
-        return Error("--split-device/--split-layer are not supported with gpt-oss models");
+    if args.split_layer > 0 && args.split_device < 0 {
+        return Error("--split-layer requires --split-device");
+    }
+    if args.split_device >= 0 && args.split_device == device {
+        return Error("--split-device must differ from --device");
     }
     if args.expert_cache_host_mib > 0 {
         return Error("--expert-cache-host-mib is not supported with gpt-oss models (zero-repack mmap cache)");
@@ -11009,6 +11264,57 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     }
     let capacity = positions;
 
+    // Both shards share one read-only mmap: the runtime caps live mapped
+    // buffers (64 GiB default), so mapping the model twice would fail closed.
+    let shared_mm = std::bytes::from_mmap_follow(model_path)?;
+    let probe_res = gguf::parse(shared_mm);
+    let probe_g = match probe_res {
+        case Ok(p): { p }
+        case Error(e): {
+            std::bytes::free(shared_mm)?;
+            return Error(e);
+        }
+    };
+    let n_layer_total = probe_g.n_layer;
+    if slots > 0 {
+        if slots < probe_g.top_k {
+            std::bytes::free(shared_mm)?;
+            return Error(std::text::concat("--expert-cache-slots must be >= model top_k (", std::text::concat(std::text::from_int(probe_g.top_k), ")")));
+        }
+        if slots > probe_g.n_experts {
+            std::bytes::free(shared_mm)?;
+            return Error(std::text::concat("--expert-cache-slots must be <= model n_experts (", std::text::concat(std::text::from_int(probe_g.n_experts), ")")));
+        }
+    }
+    let split_device = args.split_device;
+    let split_layer = args.split_layer;
+    let is_split = 0;
+    let auto_vram_guard = 0;
+    let free0_bytes = 0;
+    let free1_bytes = 0;
+    if split_device >= 0 {
+        is_split = 1;
+        free0_bytes = device_free_vram(device);
+        free1_bytes = device_free_vram(split_device);
+        if split_layer == 0 {
+            let auto_res = go_auto_split_layer(probe_g, slots, capacity, positions, free0_bytes, free1_bytes);
+            split_layer = match auto_res {
+                case Ok(v): { v }
+                case Error(e): {
+                    std::bytes::free(shared_mm)?;
+                    return Error(e);
+                }
+            };
+            if free0_bytes > 0 && free1_bytes > 0 {
+                auto_vram_guard = 1;
+            }
+        }
+        if split_layer < 1 || split_layer >= n_layer_total {
+            std::bytes::free(shared_mm)?;
+            return Error(std::text::concat("--split-layer is out of range (1..", std::text::concat(std::text::from_int(n_layer_total - 1), ")")));
+        }
+    }
+
     print(std::text::concat("main_device: ", std::text::from_int(device)));
     let dinfo = std::gpu::device_info();
     let di = 0;
@@ -11018,11 +11324,42 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
         }
         di = di + 2;
     }
+    if is_split != 0 {
+        print(std::text::concat("split_device: ", std::text::from_int(split_device)));
+        print(std::text::concat("split_layer: ", std::text::from_int(split_layer)));
+        print(std::text::concat("split_dev0_layers: ", std::text::from_int(split_layer)));
+        print(std::text::concat("split_dev1_layers: ", std::text::from_int(n_layer_total - split_layer)));
+        let f0mib = -1;
+        if free0_bytes > 0 {
+            f0mib = free0_bytes / 1048576;
+        }
+        let f1mib = -1;
+        if free1_bytes > 0 {
+            f1mib = free1_bytes / 1048576;
+        }
+        print(std::text::concat("split_dev0_free_mib: ", std::text::from_int(f0mib)));
+        print(std::text::concat("split_dev1_free_mib: ", std::text::from_int(f1mib)));
+        if auto_vram_guard != 0 {
+            print("split_auto_vram_guard: 1");
+        }
+    }
     let t_start = std::datetime::monotonic_ns();
-    let loaded = go_load(model_path, "", device, capacity, positions, slots, args.expert_cache_write)?;
-    let st = loaded.st;
-    let g = loaded.g;
-    let fwd_cmd = loaded.fwd_cmd;
+    let lbl0 = "";
+    let n_dev0_layers = n_layer_total;
+    let head0 = 1;
+    if is_split != 0 {
+        lbl0 = "d0_";
+        n_dev0_layers = split_layer;
+        head0 = 0;
+    }
+    let loaded0 = go_load(model_path, shared_mm, lbl0, device, capacity, positions, slots, args.expert_cache_write, 0, n_dev0_layers, head0)?;
+    let st = loaded0.st;
+    let g = loaded0.g;
+    let fwd_cmd = loaded0.fwd_cmd;
+    let sh1 = loaded0;
+    if is_split != 0 {
+        sh1 = go_load(model_path, shared_mm, "d1_", split_device, capacity, positions, slots, args.expert_cache_write, split_layer, n_layer_total, 1)?;
+    }
     let t_load_end = std::datetime::monotonic_ns();
     let load_ms = std::math::round((std::math::to_real(t_load_end - t_start) / 1000000.0) * 1000.0) / 1000.0;
     if slots > 0 {
@@ -11080,10 +11417,18 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     while ppos < prompt_len {
         let want = ppos == prompt_len - 1;
         let produced = -1;
-        if slots > 0 {
-            produced = go_cache_run_token(st, prompt[ppos], ppos, want)?;
+        if is_split != 0 {
+            if slots > 0 {
+                produced = go_cache_run_token_split(st, sh1.st, prompt[ppos], ppos, want)?;
+            } else {
+                produced = go_run_token_split(st, fwd_cmd, sh1.st, sh1.fwd_cmd, prompt[ppos], ppos, want)?;
+            }
         } else {
-            produced = go_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+            if slots > 0 {
+                produced = go_cache_run_token(st, prompt[ppos], ppos, want)?;
+            } else {
+                produced = go_run_token(st, fwd_cmd, prompt[ppos], ppos, want)?;
+            }
         }
         if want {
             first_index = produced;
@@ -11095,6 +11440,17 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     let cache_pre_hits = st.cache_stats[0];
     let cache_pre_misses = st.cache_stats[1];
     let cache_pre_dma_ns = st.cache_stats[4];
+    let cache_pre_hits1 = 0;
+    let cache_pre_misses1 = 0;
+    let cache_pre_dma_ns1 = 0;
+    if is_split != 0 {
+        cache_pre_hits1 = sh1.st.cache_stats[0];
+        cache_pre_misses1 = sh1.st.cache_stats[1];
+        cache_pre_dma_ns1 = sh1.st.cache_stats[4];
+    }
+    let cache_pre_hits_all = cache_pre_hits + cache_pre_hits1;
+    let cache_pre_misses_all = cache_pre_misses + cache_pre_misses1;
+    let cache_pre_dma_ns_all = cache_pre_dma_ns + cache_pre_dma_ns1;
 
     let generated: List<Integer> = [];
     let gen_text = "";
@@ -11118,10 +11474,18 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
             step = step + 1;
             if step < max_tokens && running {
                 let next_index = -1;
-                if slots > 0 {
-                    next_index = go_cache_run_token(st, tok, pos, true)?;
+                if is_split != 0 {
+                    if slots > 0 {
+                        next_index = go_cache_run_token_split(st, sh1.st, tok, pos, true)?;
+                    } else {
+                        next_index = go_run_token_split(st, fwd_cmd, sh1.st, sh1.fwd_cmd, tok, pos, true)?;
+                    }
                 } else {
-                    next_index = go_run_token(st, fwd_cmd, tok, pos, true)?;
+                    if slots > 0 {
+                        next_index = go_cache_run_token(st, tok, pos, true)?;
+                    } else {
+                        next_index = go_run_token(st, fwd_cmd, tok, pos, true)?;
+                    }
                 }
                 current_index = next_index;
                 pos = pos + 1;
@@ -11159,93 +11523,36 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
     print(std::text::concat("tok_per_s: ", std::text::from_real(tok_per_s)));
 
     if slots > 0 {
-        let c_hits = st.cache_stats[0];
-        let c_misses = st.cache_stats[1];
-        let c_evictions = st.cache_stats[2];
-        let c_dma_ns = st.cache_stats[4];
-        let c_tokens = st.cache_stats[5];
-        let c_upload_ns = st.cache_stats[7];
-        let c_upload_calls = st.cache_stats[9];
-        let c_batch_submits = st.cache_stats[12];
-        let c_vram_bytes = st.cache_vram_bytes;
-        let c_total_bytes = st.cache_total_bytes;
-        let c_accesses = c_hits + c_misses;
-        let c_rate = 0.0;
-        if c_accesses > 0 {
-            c_rate = std::math::round((std::math::to_real(c_hits) / std::math::to_real(c_accesses)) * 10000.0) / 10000.0;
+        if is_split != 0 {
+            let agg: List<Integer> = std::list::repeat(16, 0);
+            let ai = 0;
+            while ai < 16 {
+                if ai == 3 || ai == 5 {
+                    std::list::set(agg, ai, st.cache_stats[ai]);
+                } else {
+                    std::list::set(agg, ai, st.cache_stats[ai] + sh1.st.cache_stats[ai]);
+                }
+                ai = ai + 1;
+            }
+            go_print_cache_stats(agg, slots, st.cache_vram_bytes + sh1.st.cache_vram_bytes, st.cache_total_bytes + sh1.st.cache_total_bytes, "", cache_pre_hits_all, cache_pre_misses_all, cache_pre_dma_ns_all, prompt_len)?;
+            go_print_cache_stats(st.cache_stats, slots, st.cache_vram_bytes, st.cache_total_bytes, "d0_", cache_pre_hits, cache_pre_misses, cache_pre_dma_ns, prompt_len)?;
+            go_print_cache_stats(sh1.st.cache_stats, slots, sh1.st.cache_vram_bytes, sh1.st.cache_total_bytes, "d1_", cache_pre_hits1, cache_pre_misses1, cache_pre_dma_ns1, prompt_len)?;
+        } else {
+            go_print_cache_stats(st.cache_stats, slots, st.cache_vram_bytes, st.cache_total_bytes, "", cache_pre_hits, cache_pre_misses, cache_pre_dma_ns, prompt_len)?;
         }
-        let c_vram_mib = std::math::round((std::math::to_real(c_vram_bytes) / 1048576.0) * 100.0) / 100.0;
-        let c_total_mib = std::math::round((std::math::to_real(c_total_bytes) / 1048576.0) * 100.0) / 100.0;
-        let c_saved_mib = std::math::round((std::math::to_real(c_total_bytes - c_vram_bytes) / 1048576.0) * 100.0) / 100.0;
-        let c_dma_ms = std::math::round((std::math::to_real(c_dma_ns) / 1000000.0) * 1000.0) / 1000.0;
-        let c_upload_ms = std::math::round((std::math::to_real(c_upload_ns) / 1000000.0) * 1000.0) / 1000.0;
-        let c_ms_per_miss = 0.0;
-        let c_upload_ms_per_miss = 0.0;
-        let c_upload_calls_per_miss = 0.0;
-        if c_misses > 0 {
-            c_ms_per_miss = std::math::round(((std::math::to_real(c_dma_ns) / 1000000.0) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
-            c_upload_ms_per_miss = std::math::round(((std::math::to_real(c_upload_ns) / 1000000.0) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
-            c_upload_calls_per_miss = std::math::round((std::math::to_real(c_upload_calls) / std::math::to_real(c_misses)) * 1000.0) / 1000.0;
-        }
-        let c_dma_pt = 0.0;
-        if c_tokens > 0 {
-            c_dma_pt = std::math::round((c_dma_ms / std::math::to_real(c_tokens)) * 1000.0) / 1000.0;
-        }
-        let c_dec_hits = c_hits - cache_pre_hits;
-        let c_dec_misses = c_misses - cache_pre_misses;
-        let c_dec_acc = c_dec_hits + c_dec_misses;
-        let c_dec_rate = 0.0;
-        if c_dec_acc > 0 {
-            c_dec_rate = std::math::round((std::math::to_real(c_dec_hits) / std::math::to_real(c_dec_acc)) * 10000.0) / 10000.0;
-        }
-        let c_dec_dma_ms = std::math::round((std::math::to_real(c_dma_ns - cache_pre_dma_ns) / 1000000.0) * 1000.0) / 1000.0;
-        let c_dec_tokens = c_tokens - prompt_len;
-        let c_dec_dma_pt = 0.0;
-        if c_dec_tokens > 0 {
-            c_dec_dma_pt = std::math::round((c_dec_dma_ms / std::math::to_real(c_dec_tokens)) * 1000.0) / 1000.0;
-        }
-        print(std::text::concat("expert_cache_slots: ", std::text::from_int(slots)));
-        print(std::text::concat("expert_cache_vram_mib: ", std::text::from_real(c_vram_mib)));
-        print(std::text::concat("expert_cache_total_expert_mib: ", std::text::from_real(c_total_mib)));
-        print(std::text::concat("expert_cache_saved_mib: ", std::text::from_real(c_saved_mib)));
-        print(std::text::concat("expert_cache_hits: ", std::text::from_int(c_hits)));
-        print(std::text::concat("expert_cache_misses: ", std::text::from_int(c_misses)));
-        print(std::text::concat("expert_cache_evictions: ", std::text::from_int(c_evictions)));
-        print(std::text::concat("expert_cache_hit_rate: ", std::text::from_real(c_rate)));
-        print(std::text::concat("expert_cache_tokens: ", std::text::from_int(c_tokens)));
-        print(std::text::concat("expert_cache_dma_ms: ", std::text::from_real(c_dma_ms)));
-        print(std::text::concat("expert_cache_dma_ms_per_tok: ", std::text::from_real(c_dma_pt)));
-        print("expert_cache_repack_ms: 0");
-        print("expert_cache_repack_hits: 0");
-        print(std::text::concat("expert_cache_upload_ms: ", std::text::from_real(c_upload_ms)));
-        print(std::text::concat("expert_cache_upload_calls: ", std::text::from_int(c_upload_calls)));
-        print(std::text::concat("expert_cache_batch_submits: ", std::text::from_int(c_batch_submits)));
-        print(std::text::concat("expert_cache_ms_per_miss: ", std::text::from_real(c_ms_per_miss)));
-        print(std::text::concat("expert_cache_upload_ms_per_miss: ", std::text::from_real(c_upload_ms_per_miss)));
-        print(std::text::concat("expert_cache_upload_calls_per_miss: ", std::text::from_real(c_upload_calls_per_miss)));
-        print(std::text::concat("expert_cache_prefill_hits: ", std::text::from_int(cache_pre_hits)));
-        print(std::text::concat("expert_cache_prefill_misses: ", std::text::from_int(cache_pre_misses)));
-        print(std::text::concat("expert_cache_decode_hits: ", std::text::from_int(c_dec_hits)));
-        print(std::text::concat("expert_cache_decode_misses: ", std::text::from_int(c_dec_misses)));
-        print(std::text::concat("expert_cache_decode_hit_rate: ", std::text::from_real(c_dec_rate)));
-        print(std::text::concat("expert_cache_decode_dma_ms: ", std::text::from_real(c_dec_dma_ms)));
-        print(std::text::concat("expert_cache_decode_dma_ms_per_tok: ", std::text::from_real(c_dec_dma_pt)));
-        print(std::text::concat("vram_mib: ", std::text::from_real(c_vram_mib)));
-        print(std::text::concat("saved_mib: ", std::text::from_real(c_saved_mib)));
-        print(std::text::concat("hits: ", std::text::from_int(c_hits)));
-        print(std::text::concat("misses: ", std::text::from_int(c_misses)));
-        print(std::text::concat("evictions: ", std::text::from_int(c_evictions)));
-        print(std::text::concat("hit_rate: ", std::text::from_real(c_rate)));
-        print(std::text::concat("dma_ms: ", std::text::from_real(c_dma_ms)));
-        print(std::text::concat("ms_per_miss: ", std::text::from_real(c_ms_per_miss)));
-        print(std::text::concat("upload_calls: ", std::text::from_int(c_upload_calls)));
-        print(std::text::concat("batch_submits: ", std::text::from_int(c_batch_submits)));
     }
 
+    if is_split != 0 {
+        if sh1.fwd_cmd != 0 {
+            std::gpu::cmd_free(sh1.fwd_cmd)?;
+        }
+        go_free_state(sh1.st)?;
+    }
     if fwd_cmd != 0 {
         std::gpu::cmd_free(fwd_cmd)?;
     }
     go_free_state(st)?;
+    std::bytes::free(shared_mm)?;
     return Ok("done");
 }
 
@@ -14895,11 +15202,9 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
         }
         let host_stride = gate_dev + gate_dev + down_max_dev;
         if cache_write == 0 {
-            if host_stride >= 4194304 {
-                cache_write_mode = 1;
-            } else {
-                cache_write_mode = 2;
-            }
+            // Phase 44: auto resolves to direct (measured fastest on both
+            // gpt-oss and qwen3moe); explicit batch/direct still overrides.
+            cache_write_mode = 2;
         } else {
             cache_write_mode = cache_write;
         }

@@ -1,3 +1,221 @@
+# Pure Helios (`.hl`) Phase 44 — `auto → direct` Default + `gpt-oss` Dual-GPU Layer Split with per-Shard LRU (`RTX 4060 Ti` + `RX 6700 XT`)
+
+`hl/runner.hl` now resolves `--expert-cache-write auto` (and the default
+unflagged launch) to `direct` on both models, and teaches the `gpt-oss`
+path the existing dual-GPU split pattern: `--split-device` / `--split-layer`
+(0 = auto, balanced from real free VRAM with a `>= 512 MiB` headroom on both
+cards), per-shard expert LRU with the same `--expert-cache-slots`, one shared
+read-only mmap, an exact f32 hidden-state handoff through the host, and
+aggregated + per-device cache telemetry. Greedy IDs stay byte-identical to
+`a141d39`/Phase 43 and llama.cpp b12284 on every configuration tested.
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | `go_load` and `load_shard` resolve `cache_write == 0` (`auto`) to `2` (`direct`); explicit `batch`/`direct` unchanged. `gpt-oss`: `go_load` takes `(layer_start, layer_end, with_head)` + shared `mm`; `go_upload_layers` / `go_alloc_bufs` are layer-range local; `GoState` gains `layer_start` / `has_head`; SWA layer parity uses the global layer index; headless shards skip `output.weight` / `output_norm`; `go_record_forward` / `go_record_cache_cmds` only append the output head on the head shard. New `go_layer_bytes` / `go_fixed_shard_bytes` / `go_head_bytes` / `go_auto_split_layer` budget the split from tensor byte sizes + `device_free_vram`. New `go_run_token_split` / `go_cache_run_token_split` run the prefix then transfer `x_buf` f32 via host into the tail + head shard. New `go_print_cache_stats` prints the aggregate stats with the original key names plus `d0_` / `d1_` prefixed per-GPU copies. `go_free_state` no longer frees `mm` (owned/freed once by `go_run`). |
+| `hl/README.md` | This Phase 44 section; Phase 43 `auto → batch` notes marked superseded. |
+
+All `.comp` / `.spv` shaders are byte-unchanged; `hl/server.hl`,
+`hl/gguf.hl`, `shlex`, `sourcelang`, `kronos`, `light-reasoning` and
+ComfyUI were not touched. No commits/pushes were made.
+
+## Design and measured runtime facts
+
+- **`auto → direct`:** `--expert-cache-write` (and no flag) now forces
+  `expert_cache_write: direct` and `batch_submits: 0` for both `gpt-oss`
+  (`go_load`) and `qwen3moe` (`load_shard`). `--expert-cache-write batch`
+  still selects the single batched `buffer_write_batch` path (`batch_submits: > 0`),
+  and `--expert-cache-write direct` remains explicit.
+- **Dual-GPU `gpt-oss` split:** `--device D --split-device S` splits the
+  layer list at `split_layer`: `st0` owns layers `[0, split_layer)`, token
+  embedding dequant and the host-side `x_buf` write; `st1` owns
+  `[split_layer, n_layer)` plus `output.weight` / `output_norm` / argmax.
+  Per token: `st0` runs its layers (cache cmds with per-layer `go_cache_touch`
+  when `slots > 0`), the `n_embd * 4 B` hidden vector is downloaded from
+  `st0.x_buf` and written into `st1.x_buf` (exact f32, same pattern as
+  `qwen3moe`/`gemma4`), then `st1` runs its layers + head; `idx` is read
+  from `st1.out_argmax`. Both shards use the same `--expert-cache-slots`.
+- **One shared mmap:** `go_run` maps the GGUF once with
+  `std::bytes::from_mmap_follow`, probes it for `n_layer`, and passes the
+  same handle to both shards; mapping the 65.37 GB model twice exceeded the
+  runtime's live-mapped ceiling (`130,738,035,456 > 68,719,476,736` bytes)
+  and failed closed before the fix.
+- **Auto split (`--split-layer 0`):** `percent = 5/8` fallback only when
+  VRAM cannot be read. With readable free VRAM: `headroom = 512 MiB` on
+  each card; `usable0 = free0 - headroom - fixed`, `usable1 = free1 -
+  headroom - fixed`; each candidate `s in 1..n-1` needs `prefix[s] <= usable0`
+  and `prefix[n] - prefix[s] + head <= usable1`; the largest feasible `s`
+  is chosen (prefix on the faster RTX 4060 Ti, tail + head on the RX 6700
+  XT). This is fit-based balancing (maximum feasible prefix on `device`,
+  same policy as the `qwen3moe` split), not a proportional layer count.
+  Layer bytes sum `max(GGUF byte_size, go_dev_bytes(...))` per non-expert
+  tensor (expert tensors sized as `slots` rows or all `n_experts` rows when
+  `slots == 0`), plus `capacity * kv_dim * 4` KV bytes per layer and the
+  shared-buffer estimate. If no split fits, `go_run` fails closed with the
+  usable/need MiB values. `split_auto_vram_guard: 1` is only printed when
+  both `device_free_vram` reads succeeded; otherwise the 5/8 fallback is
+  used silently with `-1` free readings. Each shard also prints
+  `shard_layers` alongside the global `model_layers`.
+- **Fail-closed:** `--split-device == --device`, `--split-layer` without
+  `--split-device`, `--split-layer < 1` or `>= n_layer` (for n=36 layers,
+  `36` fails; `0` means auto), slots `< top_k` or `> n_experts`, KV `!= f16`,
+  `--lookup`, `--draft`, `--expert-cache-host-mib > 0`, `--kv-sinks/window`,
+  `--serve-unix`, and an unsatisfiable auto-split (e.g. `slots 47` on this
+  host) all exit `1` with a message before loading.
+- **Telemetry:** split runs print `split_device`, `split_layer`,
+  `split_dev0_layers`, `split_dev1_layers`, `split_dev0_free_mib`,
+  `split_dev1_free_mib` and `split_auto_vram_guard: 1`. Cache stats print
+  the aggregate keys unchanged (`expert_cache_hits`, `expert_cache_hit_rate`,
+  `expert_cache_ms_per_miss`, `expert_cache_upload_ms`, `batch_submits`, …)
+  and the same keys prefixed `d0_` / `d1_` per GPU. `load_ms` is ms for
+  `gpt-oss`.
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M120=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)
+M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-20b-GGUF/snapshots/*/gpt-oss-20b-UD-Q4_K_XL.gguf)
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+
+# single-GPU 120b, s28, auto resolves direct (same throughput band as Phase 43 direct)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
+  --expert-cache-slots 28 --prompt P1 --max-tokens 16
+
+# dual-GPU 120b, max safe slots (auto split 24/12 at s46), direct
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --split-device 1 \
+  --split-layer 0 --kv-dtype f16 --expert-cache-slots 46 --prompt P1 --max-tokens 16
+
+# dual-GPU 120b, best short-prompt point (auto split 35/1 at s28)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --split-device 1 \
+  --split-layer 0 --kv-dtype f16 --expert-cache-slots 28 --prompt P1 --max-tokens 16
+
+# 20b dual-GPU parity (slots 0 and slots > 0)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --split-device 1 \
+  --split-layer 0 --kv-dtype f16 --prompt P1 --max-tokens 32
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --split-device 1 \
+  --split-layer 0 --kv-dtype f16 --expert-cache-slots 24 --prompt P1 --max-tokens 32
+```
+
+## Verification evidence (this host, `a141d39` + Phase 44 worktree)
+
+- **Check/build:**
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`
+    → `ok: hl/runner.hl (331 functions, 0 diagnostics)`
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`
+    → `built: target/hl-runner`
+- **Allowlist:** only `hl/runner.hl` and `hl/README.md` modified
+  (`hl/.helios` removed before delivery). `git diff --stat HEAD -- shaders/`
+  is empty. Zero orphan `hl-runner` processes after all runs.
+- **`auto → direct`:** `gpt-oss-120b` s28 P1 without the flag reports
+  `expert_cache_write_requested: auto`, `expert_cache_write: direct`,
+  `expert_cache_batch_submits: 0`, `batch_submits: 0`; `Qwen3-30B-A3B` s96
+  P2 reports `expert_cache_write_requested: auto`, `expert_cache_write:
+  direct`, `expert_cache_batch_submits: 0`.
+- **gpt-oss-20b exact IDs (32/32 greedy, vs `a141d39` baseline binary):**
+  - single `--device 0` P1/P2: 32/32 identical both; P1 `98.25 tok/s`,
+    peak GPU0 `10,838 MiB`, peak RSS `12,137 MiB`; P2 `97.25 tok/s`
+    (baseline `97.63 / 96.80 tok/s`; no regression).
+  - dual `--split-device 1 --split-layer 0` (auto `23/1`) `slots 0`:
+    P1 `73.07 tok/s`, peak GPU0 `9,791` / GPU1 `3,421` / RSS `12,158 MiB`,
+    32/32 exact; P2 `73.67 tok/s`, 32/32 exact.
+  - dual `slots 24` (auto `23/1`): P1 `13.71 tok/s`, hit `0.8304`,
+    `4.719 ms/miss` (`d0 4.556`, `d1 9.565`), peak GPU0 `7,473` / GPU1
+    `3,319` / RSS `9,174 MiB`, 32/32 exact; P2 `19.38 tok/s`, 32/32 exact.
+
+### `gpt-oss-120b` — Antes (Phase 43, single RTX 4060 Ti s28 direct) vs Después (this binary)
+
+Warm page cache (`dd bs=16M`) before every run; 16 greedy tokens for P1/P2,
+64 for `coding-269` (`266` gpt-oss prompt tokens, `/tmp/p30_coding_prompt.txt`).
+`peak GPU1` is `card1` sysfs `mem_info_vram_used` including the host's
+baseline ~`2.3–2.4 GiB` used by the user's desktop/ComfyUI workload.
+
+| mode | split_layer | prompt | hit rate total / decode | ms/miss | decode tok/s | peak GPU0 MiB | peak GPU1 MiB | peak RSS MiB | exact IDs |
+|---|---|---:|---|---:|---:|---:|---:|---:|---|
+| Antes: single s28 `direct` (Phase 43 log) | — | P1 | 0.5712 / 0.6792 | 4.097 | 4.20 | 15,926 | — | 19,082.4 | 16/16 |
+| Antes: single s28 `direct` (Phase 43 log) | — | P2 | 0.6416 / 0.7185 | 4.138 | 4.49 | 15,926 | — | 20,065.2 | 16/16 |
+| Antes: single s28 `direct` (Phase 43 log) | — | coding-269 | 0.7091 / 0.7298 | 4.076 | 4.57 | 15,948 | — | 46,443.4 | 64/64 |
+| Después: single s28 `auto→direct` | — | P1 | 0.5712 / 0.6792 | 4.215 | 3.94 | 15,926 | 2,402 | 19,085 | 16/16 |
+| Después: single s28 `auto→direct` | — | P2 | 0.6416 / 0.7185 | 4.211 | 4.48 | 15,926 | 2,393 | 20,067 | 16/16 |
+| Después: single s28 `auto→direct` | — | coding-269 | 0.7088 / 0.7295 | 4.043 | 4.53 | 15,948 | 2,433 | 46,414 | 64/64 |
+| Después: dual max safe slots `s46` (auto 24/12) | 24 | P1 | 0.5743 / 0.6833 | 8.113 (`d0 7.577`, `d1 9.503`) | 1.84 | 15,345 | 11,209 | 19,078 | 16/16 |
+| Después: dual max safe slots `s46` (auto 24/12) | 24 | P2 | 0.6520 / 0.7366 | 7.671 (`d0 6.882`, `d1 9.479`) | 2.23 | 15,345 | 11,213 | 20,061 | 16/16 |
+| Después: dual max safe slots `s46` (auto 24/12) | 24 | coding-269 | **0.8388 / 0.8555** | 6.087 (`d0 4.435`, `d1 9.362`) | 4.45 | 15,360 | 11,230 | 46,409 | 64/64 |
+| Después: dual best short prompt `s28` (auto 35/1) | 35 | P1 | 0.5712 / 0.6792 | 4.727 (`d0 4.613`, `d1 10.01`) | 4.07 | 14,600 | 3,930 | 19,088 | 16/16 |
+| Después: dual best short prompt `s28` (auto 35/1) | 35 | P2 | 0.6416 / 0.7185 | 4.526 | 4.85 | 14,596 | 3,947 | 20,071 | 16/16 |
+| Después: dual best short prompt `s28` (auto 35/1) | 35 | coding-269 | 0.7091 / 0.7299 | 4.170 (`d0 4.044`, `d1 9.418`) | 3.98 | 14,433 | 3,942 | 46,418 | 64/64 |
+
+- **Max safe dual slots:** `s46` auto-balances to `24/12` with both cards
+  at `>= 512 MiB` headroom according to the estimator; measured headroom
+  was `16,380 - 15,345 = 1,035 MiB` (GPU0) and `12,272 - 11,209 = 1,063 MiB`
+  (GPU1, including the baseline user usage counted inside `peak GPU1`).
+  `s47` fails closed: `--split-layer auto: no split fits free VRAM (dev0
+  usable 15404 MiB, dev1 usable 9339–9364 MiB, model need 24464 MiB)`.
+- **Dual optimum vs single on this host:** max-slot dual (`s46`) is slower
+  on short P1/P2 (`1.84`/`2.23` vs `3.94`/`4.48 tok/s`) but raises
+  `coding-269` hit rate from `0.7088/0.7295` to `0.8388/0.8555`, landing
+  within ~2% of single (`4.45` vs `4.53 tok/s`). The short-prompt dual
+  optimum is `s28` auto `35/1` (`4.07` P1, `4.85` P2, `3.98` coding) —
+  comparable to single (P2 slightly ahead, coding ~12% behind).
+- **Slot/split sweep (`P1`, 16 tokens, auto split unless noted, direct):**
+
+| slots | auto split dev0/dev1 | ms/miss | decode tok/s | hit rate total / decode | exact |
+|---:|---|---:|---:|---|---|
+| 28 | 35 / 1 | 4.727 | 4.07 | 0.5712 / 0.6792 | 16/16 |
+| 30 | 35 / 1 | 4.238 | 3.59 | 0.5722 / 0.6806 | 16/16 |
+| 32 | 33 / 3 | 4.615 | 3.26–3.38 | 0.5729 / 0.6815 | 16/16 |
+| 33 | 32 / 4 | 6.735 | 1.80 | 0.5740 / 0.6829 | 16/16 |
+| 36 | 29 / 7 | 7.148 | 1.84 | 0.5740 / 0.6829 | 16/16 |
+| 40 | 27 / 9 | 7.812 | 1.82 | 0.5743 / 0.6833 | 16/16 |
+| 45 | 24 / 12 | 8.446 | 1.67 | 0.5743 / 0.6833 | 16/16 |
+| 46 | 24 / 12 | 8.113 | 1.84 | 0.5743 / 0.6833 | 16/16 |
+| 47 | — | — | — | fail-closed: no split fits | — |
+
+- **Explicit split sweep (`slots 28`, P1, direct):** `35/1` `3.40 tok/s`
+  (`d0 4.318`, `d1 9.777`); `30/6` `1.66` (`d0 8.158`, `d1 9.537`); `27/9`
+  `1.66` (`d0 7.774`, `d1 9.857`); vs single `36/0` `3.94` (`4.215`).
+- **Determinism:** two identical dual `s32` P1 runs and two identical dual
+  `s46` P1 runs produced the exact same 16-token `generated_ids`
+  (`12650, 13, 279, 19936, 0, 1843, 481, 679, 1062, 945, 5359, 503, 1309,
+  6544, 14647, 11`). `s46` P1 repeats: `1.84` vs `1.83 tok/s`.
+- **Greedy ID parity:** `gpt-oss-120b` P1 16/16 and P2 16/16 identical to
+  the Phase 43 `a141d39` logs for every single and dual configuration above
+  (`s28/s30/s32/s36/s40/s45/s46`); `coding-269` 64/64 identical to
+  `/tmp/p43_runs/gpt120b_s28_coding_direct.log` in single, dual `s28` and
+  dual `s46`.
+
+## Hardware limits observed (honest notes)
+
+- **RX 6700 XT upload path is ~2.2–2.4× slower per miss than the RTX 4060
+  Ti:** `std::gpu::buffer_write_bytes` on the AMD card measures `9.4–9.8
+  ms` per `12.6 MiB` expert miss (~`1.3–1.4 GB/s`) vs `4.0–4.2 ms`
+  (~`3.1 GB/s`) on NVIDIA with warm page cache and `direct`. An external
+  1B-model keepalive on `--device 1` kept AMD clocks active and did not
+  change it (`9.59 ms/miss`), and `--expert-cache-write batch` was worse on
+  both (`d0 10.63`, `d1 10.80`, `10.664 ms/miss` aggregate), so this is an
+  upload-path limit, not a DPM artifact.
+- **RTX 4060 Ti drops memory clock when the AMD phase is long:** with
+  `d0` power sampled during dual runs, the 4060 Ti held `P0/9001 MHz` or
+  `P3/5001 MHz` while in single-GPU use, but fell to `P5` with memory clock
+  `810 MHz` when the RX 6700 XT owned ≥ ~4 layers with many misses (per-token
+  AMD phase ≳ 50–100 ms). Its upload cost degraded from `4.24` to `6.5–8.2
+  ms/miss`. Confirmed by an external GPU0 keepalive during the same `30/6`
+  split: `d0` returned to `4.235 ms/miss` while `d1` stayed `9.50` and
+  `tok/s` tripled (`1.66 → 3.65`). No keepalive command was added here
+  (kept simple, as requested); the `s46` coding run's high AMD hit rate
+  (`0.838`) keeps the gap short, so `d0` stays at `4.435 ms/miss`.
+- **ComfyUI/user workload on the RX 6700 XT:** the card had ~`2.3–2.4 GiB`
+  used during measurements (`free ≈ 9,694–9,924 MiB`); it was not touched.
+  Auto-split uses the live `device_free_vram` value at launch, so the chosen
+  split (`s46 → 24/12`) reflects that free VRAM with the requested
+  `>= 512 MiB` headroom on each card.
+- **Live mapped ceiling:** `std::bytes::from_mmap_follow` caps live mapped
+  bytes at 64 GiB by default; one 65.37 GB map fits, two do not, which is
+  why both shards share one mmap owned and freed once by `go_run`.
+
+---
+
 # Pure Helios (`.hl`) Phase 43 — Single-GPU LRU Fine-Tuning (`gpt-oss-120b` Max Slots + Adaptive Write Path + Semantic Hit Rate)
 
 `hl/runner.hl` now selects the expert-cache upload path per model and per
@@ -33,6 +251,9 @@ ComfyUI were not touched. No commits/pushes were made.
   `>= 4 MiB` selects `batch` (`gpt-oss` ≈ `12.6 MiB/miss`); `< 4 MiB` selects
   `direct` (`qwen3moe` ≈ `2.6–3.1 MiB/miss`). `--expert-cache-write batch`
   and `--expert-cache-write direct` force either path for clean A/B runs.
+  **Superseded in Phase 44:** `auto` now resolves to `direct` on both
+  models; the Phase 43 tables below remain the record of the then-current
+  `auto → batch` runs.
 - **Paired result on `helios` `b6e0c7de`:** on the exact current worktree
   (`a64a606` + runtime `b6e0c7de`) and with the model page cache fully warmed
   before every run (`dd bs=16M`), `direct` is faster than `batch` on
@@ -256,10 +477,10 @@ M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss
 MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
 ML=/home/cmarin78/Documents/Projects/pi/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf
 
-# gpt-oss-120b: max safe slots 28, default auto (resolves batch)
+# gpt-oss-120b: max safe slots 28, default auto (resolves direct since Phase 44)
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
   --expert-cache-slots 28 --prompt P1 --max-tokens 16
-# measured-fastest write path on b6e0c7de (direct; use --expert-cache-write auto for batch)
+# explicit direct (Phase 43 A/B; auto already resolves to direct since Phase 44)
 HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
   --expert-cache-slots 28 --expert-cache-write direct --prompt P1 --max-tokens 16
 # coding-269 (266 gpt-oss tokens, 64 generated)

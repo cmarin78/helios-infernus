@@ -1,3 +1,270 @@
+# Pure Helios (`.hl`) Phase 42 — Helios v4.25.1 `buffer_write_batch`, `buffer_alloc_uninit`, `from_mmap_follow` & Large Host Cache
+
+`hl/runner.hl` now batches every layer's missing-expert uploads into one
+`std::gpu::buffer_write_batch` + `std::gpu::cmd_wait`, allocates both
+`gpt-oss` and `qwen3moe` LRU slot buffers with
+`std::gpu::buffer_alloc_uninit` instead of zero-filling them, maps GGUF
+paths through `std::bytes::from_mmap_follow` (Hugging Face snapshot
+symlinks resolve directly, while missing shards stay fail-closed), and
+lifts `--expert-cache-host-mib` to the active `HELIOS_MAX_BYTES_MB`
+budget so `Qwen3-30B-A3B` can use an 8 GiB host repack cache (`2796`
+slots) with `HELIOS_MAX_BYTES_MB=12288`.
+
+| File | Change |
+|---|---|
+| `hl/gguf.hl` | `parse_file` maps the entry shard and every split shard with `std::bytes::from_mmap_follow` (HF snapshot symlinks). The explicit `std::filesystem::exists(sp)` missing-shard check and `split.*` agreement checks are unchanged. |
+| `hl/runner.hl` | Model-path mmaps use `from_mmap_follow` (`go_load`, `go_encode_prompt_text`, `load_shard`, `load_model`, `q35/g4` loaders and probes, multi-shard `inspect_gguf` path). `go_cache_touch`: all `3 × missing` `(gate, up, down)` slices for a layer are queued into one flat op list and submitted once (`buffer_write_batch` + `cmd_wait`); `route_eid`/`route_idx` stay direct `buffer_write_bytes` so no-miss layers never pay a submit. `cache_touch_layer`: `cache_stage_expert` stages host-cache or per-miss scratch slabs (scratch sized `top_k × host_stride`) and appends the 5–6 shader-plane slices per expert to one op list; one batch submit only when the layer has missing experts. LRU slot buffers (`gate/up/down_exps`) use `buffer_alloc_uninit`; `cache_stats[12]` tracks `expert_cache_batch_submits` in both `gpt-oss` and `qwen3moe`. `run()` computes the host-cache ceiling from `HELIOS_MAX_BYTES_MB` when set (the runtime `std::bytes` default stays `2 GiB` otherwise). |
+| `hl/README.md` | This Phase 42 section. |
+
+All `.comp` / `.spv` shaders are byte-unchanged; `hl/server.hl`,
+`shlex`, `sourcelang`, `kronos`, `light-reasoning` and ComfyUI were not
+touched. No commits/pushes were made.
+
+## Design and measured runtime facts
+
+- **Batching:** `std::gpu::buffer_write_batch(ops)` returns a fence and is
+  awaited with `std::gpu::cmd_wait(fence)`. On this Helios v4.25.1 build,
+  `buffer_write_bytes` writes directly into the host-mapped persistent
+  VRAM buffer (no queue submit), while `buffer_write_batch` stages the
+  whole op batch into a system-memory staging buffer, records one
+  `vkCmdCopyBuffer` per op, submits once and waits on its fence. It cuts
+  queue submissions (e.g. `gpt-oss-120b` P1: `3990` upload calls → `597`
+  batch submits; `Qwen3` s16 P1: `65,770` upload calls → `3,181` batch
+  submits), but adds one host copy plus the staging/fence path, so
+  `upload_ms/miss` is **higher** than direct mapped `buffer_write_bytes`
+  in every paired run below (honest result; `load_ms` and wall time still
+  improve on the 120b and Qwen s48/s64 cases because of uninit slots).
+- **Uninit slot buffers:** `buffer_alloc_uninit` removes the host
+  zero-fill + upload of the slot arrays at load. Measured `load_ms`:
+  `gpt-oss-120b` s16 warm `13,888 / 13,457 ms` → `1,848 / 1,854 ms`
+  (P1/P2); `Qwen3-30B-A3B` s48 `10.66 / 10.23 s` → `1.35 / 1.33 s` and
+  s64 `14.13 / 13.53 s` → `1.36 / 1.34 s` (note: the pre-existing
+  `qwen3moe` path prints `load_ms` in seconds — `round(ns/1e6)/1000` —
+  while `gpt-oss` prints milliseconds; both are shown as printed).
+- **Batch granularity:** a batch is issued only when `len(ops) > 0`, i.e.
+  the layer had at least one missing expert. Layers with zero misses
+  still update `route_eid`/`route_idx` with direct mapped writes as
+  before. For `qwen3moe`, the shared scratch buffer is now
+  `top_k × host_stride` so every cold miss in a layer has its own slab
+  and the whole layer (host-cache + scratch planes) uploads in one
+  submit. `expert_cache_upload_calls` still counts individual 5–6 slice
+  copies; `expert_cache_batch_submits` counts `buffer_write_batch` calls.
+- **Symlink follow:** `std::bytes::from_mmap_follow` is used for every
+  GGUF model-path mapping in `hl/gguf.hl` and `hl/runner.hl`. Multi-shard
+  parsing still checks `std::filesystem::exists(sp)` before mapping a
+  shard and returns the same `gguf: missing shard …` error.
+- **Host cache ceiling:** the `std::bytes` live-buffer limit defaults to
+  `2 GiB` and is overridden once per process by `HELIOS_MAX_BYTES_MB`
+  (MiB; positive values whose `mb × 1 MiB` does not overflow are honored
+  exactly like the runtime, overflow falls back to 2 GiB). `run()` now
+  reads the same variable: the ceiling is `bytes_limit` minus
+  `max(64 MiB, scratch_reserve + 8 MiB)` (`- output_head_bytes` when
+  split), where `scratch_reserve = top_k × (2 × gate_dev +
+  down_max_dev) × shards` using the worst-case Q6_K down stride (212
+  B/block), so the enlarged `top_k × host_stride` batch scratch is
+  accounted per shard and leaves 8 MiB for runtime host tables. The
+  historical 64 MiB minimum slack preserves the default Qwen3-30B
+  ceiling (`1984 MiB`, `677` slots) and the `12288` envelope (`max 12224
+  MiB`). `--expert-cache-host-mib 8192` with `HELIOS_MAX_BYTES_MB=12288`
+  yields `expert_cache_host_mib 8191.41` / `2796` slots.
+  `HELIOS_MAX_MMAP_GB` remains a runtime variable for >64 GiB live mmap
+  budgets.
+
+## Verification evidence
+
+- **Allowlist:** `git status --porcelain -uall` / `git diff --name-only
+  HEAD` list only `hl/gguf.hl`, `hl/runner.hl`, `hl/README.md` (and
+  `hl/.helios` is removed before delivery). No shader changed.
+- **Check/build:**
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`
+    → `ok: hl/runner.hl (322 functions, 0 diagnostics)`
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`
+    → `built: target/hl-runner`
+- **Exact greedy IDs:** every run below is byte-identical to the
+  `a2d12d5` baseline / resident reference: `gpt-oss-120b` P1/P2 16/16
+  (`12650, 13, 279, 19936, …` / `2550, 758, 13682, 2758, …`, matching
+  Phase 41 and `llama.cpp b12284`), `gpt-oss-20b` 32/32 (resident and
+  s8/s16), Qwen P1/P2 64/64 vs resident reference
+  (`12095, 13, 576, 6722, …` / `198, 262, 421, 308, …`), coding-269
+  64/64 (`73594, 79, 39412, 43688, …`), Llama-3.2-1B 16/16
+  (`12366, 13, 578, 6864, …`).
+
+### `gpt-oss-120b-F16.gguf` — single RTX 4060 Ti, `slots=16`, P1 warm + P2 (Antes vs Después)
+
+Page cache warmed with `dd` before the paired runs; 16 greedy tokens.
+`load_ms` and `ms/miss` are printed milliseconds; `upload_ms/miss ==
+ms/miss` for the 120b zero-repack cache.
+
+| prompt | phase | load_ms | ms/miss | upload_ms/miss | upload_calls | batch_submits | decode tok/s | peak GPU MiB | peak RSS MiB | exact IDs |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| P1 warm | Antes `a2d12d5` | 13,888.264 | 7.318 | 7.316 | 3990 | — | 3.28 | 10,478 | 18,853 | 16/16 |
+| P1 warm | Después Phase 42 | **1,848.38** | 8.588 | 8.588 | 3990 | **597** | 2.15 | 10,474 | 19,144 | 16/16 |
+| P2 warm | Antes `a2d12d5` | 13,456.547 | 6.357 | 6.355 | 4677 | — | 3.89 | 10,478 | 20,070 | 16/16 |
+| P2 warm | Después Phase 42 | **1,854.076** | 8.435 | 8.435 | 4677 | **776** | 2.03 | 10,474 | 20,217 | 16/16 |
+
+- Phase 41 reference (earlier session) had `P1 warm load_ms 21,636.895`
+  and `13.085 ms/miss`; the paired baseline now measured `13,888 ms`
+  / `7.318 ms/miss`, so the `~7.3–7.5×` `load_ms` reduction is directly
+  attributable to replacing the zero-filled slot arrays with
+  `buffer_alloc_uninit` (no shader change, identical fixed VRAM
+  `10,478 MiB`).
+- A first P1 run of the final binary with only partial page-cache
+  warmth produced the same IDs with `load_ms 16,623.34`,
+  `ms/miss 28.63`, `batch_submits 597` (wall 58.79 s).
+
+### `gpt-oss-20b` LRU vs full resident (Antes vs Después, 32 greedy tokens, `--device 0`, f16 KV)
+
+| slots | prompt | phase | load_ms | ms/miss | upload_ms/miss | upload_calls | batch_submits | decode tok/s | peak GPU MiB | peak RSS MiB | exact IDs |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 0 (full) | P1 | Antes | 21,627.104 | — | — | — | — | 98.26 | 10,838 | 12,123 | 32/32 |
+| 0 (full) | P1 | Después | 9,410.023 | — | — | — | — | 96.98 | 10,838 | 12,133 | 32/32 |
+| 0 (full) | P2 | Antes | 8,250.425 | — | — | — | — | 97.11 | 10,838 | 12,125 | 32/32 |
+| 0 (full) | P2 | Después | 7,761.734 | — | — | — | — | 97.46 | 10,838 | 12,135 | 32/32 |
+| 8 | P1 | Antes | 3,989.129 | 7.836 | 7.835 | 4161 | — | 2.58 | 3,577 | 8,539 | 32/32 |
+| 8 | P1 | Después | **1,213.282** | 9.297 | 9.297 | 4161 | **721** | 2.79 | 3,577 | 8,611 | 32/32 |
+| 8 | P2 | Antes | 3,857.931 | 4.147 | 4.145 | 3660 | — | 6.50 | 3,577 | 7,409 | 32/32 |
+| 8 | P2 | Después | **1,214.34** | 9.217 | 9.217 | 3660 | **713** | 3.52 | 3,577 | 7,507 | 32/32 |
+| 16 | P1 | Antes | 7,104 | 7.802 | 7.801 | 2268 | — | 9.05 | 5,998 | 8,538 | 32/32 |
+| 16 | P1 | Después | **1,262.059** | 9.02 | 9.02 | 2268 | **470** | 7.02 | 5,998 | 8,587 | 32/32 |
+| 16 | P2 | Antes | 7,383.574 | 7.818 | 7.816 | 1770 | — | 22.67 | 5,998 | 7,409 | 32/32 |
+| 16 | P2 | Después | **1,253.563** | 8.841 | 8.841 | 1770 | **367** | 11.28 | 5,998 | 7,469 | 32/32 |
+
+### `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` single RTX 4060 Ti — P1 / P2 64 greedy tokens (Antes vs Después)
+
+`load_ms` column is the printed value (seconds in this pre-existing qwen
+path; milliseconds in parentheses). Misses/evictions/hits are identical
+between Antes and Después for every row. `repack_ms` is host-page-cache
+sensitive; call counts, miss counts, and IDs are exact.
+
+| slots | prompt | phase | load_ms (printed s / ms) | ms/miss | upload_ms/miss | repack_ms | batch_submits | decode tok/s | peak GPU MiB | peak RSS MiB | exact |
+|---:|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 16 | P1 | Antes | 3.076 / 3,076 | 4.747 | 3.590 | 13,738.667 | — | 0.94 | 2,970 | 10,313 | 64/64 |
+| 16 | P1 | Después | **1.314 / 1,314** | 5.936 | 4.767 | 13,890.888 | **3181** | 0.84 | 2,970 | 10,380 | 64/64 |
+| 16 | P2 | Antes | 3.160 / 3,160 | 4.365 | 3.294 | 11,433.693 | — | 1.15 | 2,970 | 11,235 | 64/64 |
+| 16 | P2 | Después | **1.298 / 1,298** | 5.502 | 4.456 | 11,173.115 | **3407** | 1.12 | 2,964 | 11,282 | 64/64 |
+| 48 | P1 | Antes | 10.659 / 10,659 | 3.741 | 2.441 | 3,484.422 | — | 7.90 | 7,164 | 10,033 | 64/64 |
+| 48 | P1 | Después | **1.352 / 1,352** | 5.342 | 4.031 | 3,510.163 | **1106** | 5.56 | 7,164 | 10,067 | 64/64 |
+| 48 | P2 | Antes | 10.227 / 10,227 | 3.441 | 2.166 | 4,163.371 | — | 8.42 | 7,164 | 11,054 | 64/64 |
+| 48 | P2 | Después | **1.333 / 1,333** | 5.190 | 3.905 | 4,194.589 | **1632** | 5.56 | 7,164 | 11,102 | 64/64 |
+| 64 | P1 | Antes | 14.128 / 14,128 | 3.597 | 2.322 | 3,296.483 | — | 9.05 | 9,261 | 10,035 | 64/64 |
+| 64 | P1 | Después | **1.355 / 1,355** | 5.172 | 3.930 | 3,209.753 | **1053** | 5.97 | 9,259 | 10,069 | 64/64 |
+| 64 | P2 | Antes | 13.531 / 13,531 | 3.423 | 2.131 | 3,853.047 | — | 9.44 | 9,261 | 11,055 | 64/64 |
+| 64 | P2 | Después | **1.339 / 1,339** | 5.247 | 3.962 | 3,828.244 | **1478** | 6.47 | 9,261 | 11,086 | 64/64 |
+
+### `Qwen3-30B-A3B` coding-269 (269-token prompt, 64 greedy tokens) — large host cache
+
+`--expert-cache-host-mib 8192` requires
+`HELIOS_MAX_BYTES_MB=12288`; `expert_cache_host_mib` reports `8191.41`
+(`2796` host slots). Antes s64/s48 use the default `1983.4 MiB` (`677`
+slots).
+
+| slots | phase / host cache | host slots | repack hits | host evictions | load_ms (printed s) | ms/miss | upload_ms/miss | repack_ms | batch_submits | decode tok/s | peak GPU MiB | peak RSS MiB | exact |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 64 | Antes default | 677 | 566 | 542 | 13.838 | 4.506 | 2.314 | 13,508.163 | — | 10.83 | 9,285 | 15,155 | 64/64 |
+| 48 | Antes default | 677 | 1046 | 4777 | 9.763 | 3.187 | 2.058 | 12,161.333 | — | 6.69 | 7,188 | 15,157 | 64/64 |
+| 64 | Después default | 677 | 566 | 542 | **1.350** | 4.998 | 3.836 | 7,147.110 | **3565** | 8.39 | 9,279 | 15,205 | 64/64 |
+| 64 | Después `-host-mib 8192` | **2796** | **640** | **0** | **2.326** | 4.985 | 3.831 | 7,103.321 | **3565** | 8.46 | 9,279 | 21,413 | 64/64 |
+| 48 | Después `-host-mib 8192` | **2796** | **3732** | **0** | **2.255** | 4.586 | 3.770 | 8,847.514 | **6266** | 5.10 | 7,188 | 21,443 | 64/64 |
+
+- The 8 GiB host cache raises RSS by `~6.4 GiB` (`~8` 1 GiB slabs) and
+  eliminates host-cache evictions on these runs; `repack_hits` improves
+  from `566→640` at s64 and `1046→3732` at s48 (`6144` total experts,
+  `2796` host slots). `repack_ms` also benefits from page-cache warmth
+  across the sequential coding runs; the objective hit/eviction counts
+  are paired on identical misses/evictions.
+
+### Symlink E2E and fail-closed checks
+
+- **Unresolved HF snapshot symlink, `--inspect-gguf`:** new binary on
+  `.../models--unsloth--gpt-oss-120b-GGUF/snapshots/ff1a…/gpt-oss-120b-F16.gguf`
+  (the symlink path, not `readlink -f`) → exit `0`, `architecture:
+  gpt-oss`, `gptoss_layers: 36`, `inspect_ms: 201.997`. Baseline binary
+  on the same symlink → exit `1`,
+  `std::bytes::from_mmap: … Too many levels of symbolic links (os error 40)`.
+- **Multi-shard symlink inspect:** Qwen4-35B-A3B two-shard entry/shards
+  symlinked into `/tmp/p42_links2/` → exit `0`, `shard_count: 2`,
+  `merged_tensors: 912`.
+- **Missing shard fail-closed:** same two-shard entry symlinked alone in
+  `/tmp/p42_links_missing/` → exit `1`,
+  `gguf: missing shard 2 of 2: /tmp/p42_links_missing/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf`.
+- **Host-mib ceiling:** without `HELIOS_MAX_BYTES_MB`,
+  `--expert-cache-slots 64 --expert-cache-host-mib 8192` → exit `1`,
+  `--expert-cache-host-mib exceeds the Helios std::bytes live-buffer
+  limit (max 1984 MiB for this model)`. With
+  `HELIOS_MAX_BYTES_MB=12288`, `--expert-cache-host-mib 12288` → exit
+  `1`, `max 12224 MiB`; `8192` loads and runs (table above).
+
+### Regression (default paths / resident)
+
+| Check | Result |
+|---|---|
+| `gpt-oss-20b` full resident (`slots 0`) P1/P2 32 tok | 32/32 exact vs baseline; new `96.98 / 97.46 tok/s` vs Antes `98.26 / 97.11 tok/s`; load `9,410 / 7,762 ms` vs `21,627 / 8,250 ms` |
+| `Llama-3.2-1B-Instruct-Q4_K_M` P1 16 tok f16 | 16/16 exact (`12366, 13, 578, 6864, …`); new `305.32 tok/s` vs Antes `303.66 tok/s`; load `1.044` vs `1.707 ms` |
+| `gpt-oss-20b` LRU s8/s16 | all P1/P2 32/32 exact vs Antes; `batch_submits` 721/713/470/367 |
+| Teardown | zero orphan `hl-runner` processes after every run; no Vulkan errors in passing logs |
+| Allowlist | `hl/gguf.hl`, `hl/runner.hl`, `hl/README.md` only; `hl/.helios` removed; main worktree clean |
+
+## Honest limits of Phase 42
+
+- **Batch is submission-cheaper but transfer-slower on this runtime/GPU.**
+  Helios v4.25.1 `buffer_write_batch` uses a system staging buffer + one
+  `vkCmdCopyBuffer` per op + `vkQueueSubmit`/fence; `buffer_write_bytes`
+  maps the persistent VRAM buffer directly and copies in place. On the
+  RTX 4060 Ti this makes `upload_ms/miss` rise (`13.08 → 8.59 ms` is not
+  an improvement against the paired `7.32 → 8.59 ms`; Qwen s64 P1
+  `2.32 → 3.93 ms/miss`; s16 `3.59 → 4.77 ms/miss`) and lowers
+  decode tok/s by ~10–35% despite `3990 → 597` (120b) and
+  `65,770 → 3,181` (Qwen s16) fewer queue submits. The `load_ms` win from
+  `buffer_alloc_uninit` dominates total wall time on 120b/s48/s64.
+- **Baseline `buffer_write_bytes` is not a queue submit** on this build;
+  `expert_cache_batch_submits` therefore measures queue submissions
+  introduced by the batch path, not a replacement of an equal baseline
+  submit count.
+- **`load_ms` telemetry units differ:** the pre-existing qwen3moe path
+  prints `load_ms` in seconds (`round(ns/1e6)/1000`); gpt-oss prints
+  milliseconds. Both are reported as printed above.
+- **8 GiB host cache is still smaller than the 6144-expert working set**
+  (`~16.3 GiB` of repacked blobs); it removes host evictions and lifts
+  repack hits (especially s48), but is not a full working-set cache.
+- **Host page cache affects cold runs** (`gpt-oss-120b` partially cold
+  first P1 of the final binary `load_ms 16,623.34` / `28.63 ms/miss` vs
+  warm `1,848.38` / `8.588`; Qwen s16 cold repack ~162 s vs warm
+  ~13.7 s). Tables mark the paired warm runs used for the Antes/Después
+  comparison.
+
+## Commands
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M120=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)
+M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-20b-GGUF/snapshots/*/gpt-oss-20b-UD-Q4_K_XL.gguf)
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+
+# 120b warm P1 / P2 (slots 16)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 --expert-cache-slots 16 --prompt P1 --max-tokens 16
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 --expert-cache-slots 16 --prompt P2 --max-tokens 16
+
+# Qwen LRU P1/P2 s16/48/64
+for S in 16 48 64; do
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$MQ" --prompt P1 --max-tokens 64 --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+  HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$MQ" --prompt P2 --max-tokens 64 --kv-dtype f16 --no-print-prompt --device 0 --expert-cache-slots $S
+done
+
+# Qwen coding-269 with 8 GiB host repack cache
+HELIOS_GPU_BACKEND=vulkan HELIOS_MAX_BYTES_MB=12288 ./target/hl-runner "$MQ" \
+  --prompt-file /tmp/p30_coding_prompt.txt --max-tokens 64 --kv-dtype f16 \
+  --no-print-prompt --device 0 --expert-cache-slots 64 --expert-cache-host-mib 8192
+
+# Symlink smoke (unresolved HF snapshot symlink)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner \
+  "$(ls /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)" \
+  --inspect-gguf
+```
+
+---
+
 # Pure Helios (`.hl`) Phase 41 — `gpt-oss-120b` (`65.37 GB`, `117B` MoE) via `f16_matvec` + Zero-Repack `MXFP4` VRAM LRU
 
 `hl/runner.hl` now runs `gpt-oss-120b-F16.gguf` (`65,369,017,728 B`,

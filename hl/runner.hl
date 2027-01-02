@@ -146,6 +146,7 @@ struct State {
     ff_mode: List<Integer>,
     down_kind: List<Integer>,
     expert_cache_slots: Integer,
+    cache_write_mode: Integer,
     cache_gate_off: List<Integer>,
     cache_up_off: List<Integer>,
     cache_down_off: List<Integer>,
@@ -233,6 +234,7 @@ struct MoeData {
     k_kind: List<Integer>,
     v_kind: List<Integer>,
     expert_cache_slots: Integer,
+    cache_write_mode: Integer,
     cache_gate_off: List<Integer>,
     cache_up_off: List<Integer>,
     cache_down_off: List<Integer>,
@@ -372,6 +374,7 @@ struct ModelArgs {
     no_prefix_cache: Boolean,
     expert_cache_slots: Integer,
     expert_cache_host_mib: Integer,
+    expert_cache_write: Integer,
     inspect_gguf: Boolean,
     test_new_quants: Boolean,
     test_qwen_path: Text,
@@ -3202,10 +3205,18 @@ fn cache_touch_layer(st: State, layer: Integer, tick: Integer) -> Result<Boolean
 
     if std::list::len(ops) > 0 {
         let u0 = std::datetime::monotonic_ns();
-        let fence = std::gpu::buffer_write_batch(ops)?;
-        std::gpu::cmd_wait(fence)?;
+        if st.cache_write_mode == 2 {
+            let oi = 0;
+            while oi + 4 < std::list::len(ops) {
+                std::gpu::buffer_write_bytes(ops[oi], ops[oi + 1], ops[oi + 2], ops[oi + 3], ops[oi + 4])?;
+                oi = oi + 5;
+            }
+        } else {
+            let fence = std::gpu::buffer_write_batch(ops)?;
+            std::gpu::cmd_wait(fence)?;
+            std::list::set(st.cache_stats, 12, st.cache_stats[12] + 1);
+        }
         let u1 = std::datetime::monotonic_ns();
-        std::list::set(st.cache_stats, 12, st.cache_stats[12] + 1);
         std::list::set(st.cache_stats, 7, st.cache_stats[7] + (u1 - u0));
         std::list::set(st.cache_stats, 4, st.cache_stats[4] + (u1 - u0));
     }
@@ -3955,6 +3966,7 @@ fn default_moe_data(g: gguf::GgufInfo, bf: Bufs, sh: ShaderSet) -> MoeData {
         k_kind: no_list,
         v_kind: no_list,
         expert_cache_slots: 0,
+        cache_write_mode: 0,
         cache_gate_off: no_list,
         cache_up_off: no_list,
         cache_down_off: no_list,
@@ -4100,6 +4112,7 @@ fn make_state(g: gguf::GgufInfo, meta: ModelMeta, mm: Integer, capacity: Integer
         k_kind: ld.k_kind,
         v_kind: ld.v_kind,
         expert_cache_slots: md.expert_cache_slots,
+        cache_write_mode: md.cache_write_mode,
         cache_gate_off: md.cache_gate_off,
         cache_up_off: md.cache_up_off,
         cache_down_off: md.cache_down_off,
@@ -9537,6 +9550,7 @@ struct GoState {
     up_b: List<Integer>,
     down_b: List<Integer>,
     expert_cache_slots: Integer,
+    cache_write_mode: Integer,
     cache_gate_off: List<Integer>,
     cache_up_off: List<Integer>,
     cache_down_off: List<Integer>,
@@ -10482,10 +10496,18 @@ fn go_cache_touch(st: GoState, layer: Integer, tick: Integer) -> Result<Boolean,
 
     if std::list::len(ops) > 0 {
         let u0 = std::datetime::monotonic_ns();
-        let fence = std::gpu::buffer_write_batch(ops)?;
-        std::gpu::cmd_wait(fence)?;
+        if st.cache_write_mode == 2 {
+            let oi = 0;
+            while oi + 4 < std::list::len(ops) {
+                std::gpu::buffer_write_bytes(ops[oi], ops[oi + 1], ops[oi + 2], ops[oi + 3], ops[oi + 4])?;
+                oi = oi + 5;
+            }
+        } else {
+            let fence = std::gpu::buffer_write_batch(ops)?;
+            std::gpu::cmd_wait(fence)?;
+            std::list::set(st.cache_stats, 12, st.cache_stats[12] + 1);
+        }
         let u1 = std::datetime::monotonic_ns();
-        std::list::set(st.cache_stats, 12, st.cache_stats[12] + 1);
         std::list::set(st.cache_stats, 7, st.cache_stats[7] + (u1 - u0));
         std::list::set(st.cache_stats, 4, st.cache_stats[4] + (u1 - u0));
     }
@@ -10623,7 +10645,7 @@ fn go_free_state(st: GoState) -> Result<Boolean, Text> with sys, fs {
     return Ok(true);
 }
 
-fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, slots: Integer) -> Result<GoLoaded, Text> with sys, fs {
+fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, positions: Integer, slots: Integer, cache_write: Integer) -> Result<GoLoaded, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let mm = std::bytes::from_mmap_follow(model_path)?;
     let g = gguf::parse(mm)?;
@@ -10737,7 +10759,17 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
     let cache_route_host = 0;
     let cache_stats: List<Integer> = std::list::repeat(16, 0);
     let expert_bytes_layer = ld.cache_gate_ebytes + ld.cache_up_ebytes + ld.cache_down_ebytes;
+    let cache_write_mode = 0;
     if slots > 0 {
+        if cache_write == 0 {
+            if expert_bytes_layer >= 4194304 {
+                cache_write_mode = 1;
+            } else {
+                cache_write_mode = 2;
+            }
+        } else {
+            cache_write_mode = cache_write;
+        }
         cache_total_bytes = g.n_layer * g.n_experts * expert_bytes_layer;
         cache_vram_bytes = g.n_layer * slots * expert_bytes_layer;
         cache_s2e = std::list::repeat(g.n_layer * slots, -1);
@@ -10839,6 +10871,7 @@ fn go_load(model_path: Text, label: Text, device: Integer, capacity: Integer, po
         up_b: ld.up_b,
         down_b: ld.down_b,
         expert_cache_slots: slots,
+        cache_write_mode: cache_write_mode,
         cache_gate_off: ld.cache_gate_off,
         cache_up_off: ld.cache_up_off,
         cache_down_off: ld.cache_down_off,
@@ -10986,12 +11019,16 @@ fn go_run(args: ModelArgs) -> Result<Text, Text> with sys, fs, time {
         di = di + 2;
     }
     let t_start = std::datetime::monotonic_ns();
-    let loaded = go_load(model_path, "", device, capacity, positions, slots)?;
+    let loaded = go_load(model_path, "", device, capacity, positions, slots, args.expert_cache_write)?;
     let st = loaded.st;
     let g = loaded.g;
     let fwd_cmd = loaded.fwd_cmd;
     let t_load_end = std::datetime::monotonic_ns();
     let load_ms = std::math::round((std::math::to_real(t_load_end - t_start) / 1000000.0) * 1000.0) / 1000.0;
+    if slots > 0 {
+        print(std::text::concat("expert_cache_write_requested: ", cache_write_label(args.expert_cache_write)));
+        print(std::text::concat("expert_cache_write: ", cache_write_label(st.cache_write_mode)));
+    }
 
     print(std::text::concat("ctx_capacity: ", std::text::from_int(capacity)));
     print("kv_dtype: f16");
@@ -12730,6 +12767,16 @@ fn runner_emit_token(client_id: Text, piece: Text) -> Result<Boolean, Text> with
     return Ok(true);
 }
 
+fn cache_write_label(mode: Integer) -> Text {
+    if mode == 1 {
+        return "batch";
+    }
+    if mode == 2 {
+        return "direct";
+    }
+    return "auto";
+}
+
 fn parse_args() -> Result<ModelArgs, Text> with sys {
     let model_path = "/home/cmarin78/Documents/Projects/Antigravity/light-reasoning/models/qwen2.5-0.5b-instruct-q8_0.gguf";
     let draft_path = "";
@@ -12756,6 +12803,7 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
     let no_prefix_cache = false;
     let expert_cache_slots = 0;
     let expert_cache_host_mib = 0;
+    let expert_cache_write = 0;
     let inspect_gguf = false;
     let test_new_quants = false;
     let test_qwen_path = "";
@@ -12912,6 +12960,21 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
                 case Ok(v): { expert_cache_host_mib = v; }
                 case Error(e): { return Error(std::text::concat("bad --expert-cache-host-mib: ", e)); }
             }
+        } else if a == "--expert-cache-write" {
+            i = i + 1;
+            if i >= n {
+                return Error("missing value for --expert-cache-write");
+            }
+            let wv = argv[i];
+            if wv == "auto" {
+                expert_cache_write = 0;
+            } else if wv == "batch" {
+                expert_cache_write = 1;
+            } else if wv == "direct" {
+                expert_cache_write = 2;
+            } else {
+                return Error(std::text::concat("--expert-cache-write must be auto, batch or direct: ", wv));
+            }
         } else if a == "--inspect-gguf" {
             inspect_gguf = true;
         } else if a == "--test-new-quants" {
@@ -13061,6 +13124,7 @@ fn parse_args() -> Result<ModelArgs, Text> with sys {
         no_prefix_cache: no_prefix_cache,
         expert_cache_slots: expert_cache_slots,
         expert_cache_host_mib: expert_cache_host_mib,
+        expert_cache_write: expert_cache_write,
         inspect_gguf: inspect_gguf,
         test_new_quants: test_new_quants,
         test_qwen_path: test_qwen_path,
@@ -14728,7 +14792,7 @@ fn load_model(model_path: Text, label: Text, device: Integer, capacity: Integer,
     });
 }
 
-fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integer, layer_end: Integer, with_head: Boolean, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean, cache_slots: Integer, host_budget_bytes: Integer) -> Result<LoadedModel, Text> with sys, fs {
+fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integer, layer_end: Integer, with_head: Boolean, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean, cache_slots: Integer, cache_write: Integer, host_budget_bytes: Integer) -> Result<LoadedModel, Text> with sys, fs {
     let spv_dir = spv_dir_path();
     let argmax_spv = argmax_spv_path();
     let mm = std::bytes::from_mmap_follow(model_path)?;
@@ -14809,6 +14873,7 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
     let cache_evicted: List<Integer> = [];
     let cache_scratch = 0;
     let cache_route_host = 0;
+    let cache_write_mode = 0;
     if cache_slots > 0 {
         let n_local = layer_end - layer_start;
         cache_s2e = std::list::repeat(n_local * cache_slots, -1);
@@ -14829,6 +14894,15 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
             dk = dk + 1;
         }
         let host_stride = gate_dev + gate_dev + down_max_dev;
+        if cache_write == 0 {
+            if host_stride >= 4194304 {
+                cache_write_mode = 1;
+            } else {
+                cache_write_mode = 2;
+            }
+        } else {
+            cache_write_mode = cache_write;
+        }
         let entries_needed = n_local * g.n_experts;
         let total_need = entries_needed * host_stride;
         let budget_bytes = host_budget_bytes;
@@ -14908,6 +14982,7 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
         k_kind: ld.k_kind,
         v_kind: ld.v_kind,
         expert_cache_slots: cache_slots,
+        cache_write_mode: cache_write_mode,
         cache_gate_off: ld.cache_gate_off,
         cache_up_off: ld.cache_up_off,
         cache_down_off: ld.cache_down_off,
@@ -14961,15 +15036,15 @@ fn load_shard(model_path: Text, label: Text, device: Integer, layer_start: Integ
     });
 }
 
-fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, split_device: Integer, split_layer: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean, cache_slots: Integer, host_budget_bytes: Integer, layer_total: Integer) -> Result<LoadedModel, Text> with sys, fs {
+fn load_entry(model_path: Text, label: Text, device: Integer, is_moe: Integer, split_device: Integer, split_layer: Integer, capacity: Integer, positions: Integer, kv_dtype: Integer, kv_sinks: Integer, kv_window: Integer, profile_head: Boolean, cache_slots: Integer, cache_write: Integer, host_budget_bytes: Integer, layer_total: Integer) -> Result<LoadedModel, Text> with sys, fs {
     if is_moe != 0 {
         if cache_slots > 0 {
             if split_device >= 0 {
-                return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, cache_slots, host_budget_bytes);
+                return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, cache_slots, cache_write, host_budget_bytes);
             }
-            return load_shard(model_path, label, device, 0, layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, cache_slots, host_budget_bytes);
+            return load_shard(model_path, label, device, 0, layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, cache_slots, cache_write, host_budget_bytes);
         }
-        return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, 0, 0);
+        return load_shard(model_path, label, device, 0, split_layer, false, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, 0, 0, 0);
     }
     return load_model(model_path, "", device, capacity, positions, kv_dtype, kv_sinks, kv_window, false);
 }
@@ -16604,6 +16679,7 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
     let profile_head = args.profile_head;
     let expert_cache_slots = args.expert_cache_slots;
     let expert_cache_host_mib = args.expert_cache_host_mib;
+    let expert_cache_write = args.expert_cache_write;
     let probe_g = gguf::parse_file(model_path)?;
     if probe_g.arch_gptoss != 0 {
         gguf::free_shards(probe_g)?;
@@ -16963,17 +17039,17 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
         host_budget_d0 = host_budget_total * split_layer / n_layer_total;
         host_budget_d1 = host_budget_total - host_budget_d0;
     }
-    let main = load_entry(model_path, "d0_", device, is_moe, split_device, split_layer, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, expert_cache_slots, host_budget_d0, n_layer_total)?;
+    let main = load_entry(model_path, "d0_", device, is_moe, split_device, split_layer, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, expert_cache_slots, expert_cache_write, host_budget_d0, n_layer_total)?;
     let st = main.st;
     let g = main.g;
     let fwd_cmd = main.fwd_cmd;
     let s1 = main;
     let cache_warm_cmd = 0;
     if cache_split_mode {
-        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, expert_cache_slots, host_budget_d1)?;
+        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, expert_cache_slots, expert_cache_write, host_budget_d1)?;
         cache_warm_cmd = record_moe_warm_cmd(s1.st, 4)?;
     } else if is_moe != 0 && !cache_mode {
-        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, 0, 0)?;
+        s1 = load_shard(model_path, "d1_", split_device, split_layer, n_layer_total, true, capacity, positions, kv_dtype, kv_sinks, kv_window, profile_head, 0, 0, 0)?;
     }
 
     let batch = record Batch {
@@ -17188,6 +17264,8 @@ fn run() -> Result<Text, Text> with sys, fs, time, net {
                 print("expert_cache_mode: single_gpu");
                 print(std::text::concat("expert_cache_slots: ", std::text::from_int(expert_cache_slots)));
             }
+            print(std::text::concat("expert_cache_write_requested: ", cache_write_label(args.expert_cache_write)));
+            print(std::text::concat("expert_cache_write: ", cache_write_label(st.cache_write_mode)));
         } else {
             print(std::text::concat("split_device: ", std::text::from_int(split_device)));
             print(std::text::concat("split_layer: ", std::text::from_int(split_layer)));

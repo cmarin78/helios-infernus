@@ -1,3 +1,292 @@
+# Pure Helios (`.hl`) Phase 43 — Single-GPU LRU Fine-Tuning (`gpt-oss-120b` Max Slots + Adaptive Write Path + Semantic Hit Rate)
+
+`hl/runner.hl` now selects the expert-cache upload path per model and per
+launch (`--expert-cache-write auto|batch|direct`, default `auto`), sweeps
+the maximum safe VRAM slot count on a single 16 GB `RTX 4060 Ti` for both
+`gpt-oss-120b` (`slots 28`, `15,926 MiB` peak GPU, `454 MiB` headroom) and
+`Qwen3-30B-A3B` (`slots 96`, `13,455 MiB` peak GPU, `2,925 MiB` headroom),
+and measures exact paired `auto` / `batch` / `direct` numbers plus
+steady-state semantic-locality hit rates on a `coding-269` prompt.
+
+| File | Change |
+|---|---|
+| `hl/runner.hl` | Adds `ModelArgs.expert_cache_write`, `--expert-cache-write auto|batch|direct` parsing/validation, `cache_write_mode` on `State` / `MoeData` / `GoState`, per-expert payload resolution (`>= 4 MiB` → `batch`, `< 4 MiB` → `direct`; explicit `batch`/`direct` overrides), telemetry lines `expert_cache_write_requested` / `expert_cache_write`, and the direct upload loop in both `cache_touch_layer` (qwen3moe) and `go_cache_touch` (gpt-oss). Pure LRU eviction is unchanged. |
+| `hl/README.md` | This Phase 43 section. |
+
+All `.comp` / `.spv` shaders are byte-unchanged; `hl/server.hl`,
+`hl/gguf.hl`, `shlex`, `sourcelang`, `kronos`, `light-reasoning` and
+ComfyUI were not touched. No commits/pushes were made.
+
+## Design and measured runtime facts
+
+- **Write-path selection:** every layer still builds the same flat
+  `(dst, dst_off, src, src_off, len)` op list. With `cache_write_mode == 2`
+  (`direct`), `cache_touch_layer` / `go_cache_touch` walk that list and call
+  `std::gpu::buffer_write_bytes` for each slice (no fence, no queue submit;
+  `expert_cache_batch_submits` stays `0`). Otherwise the list is submitted
+  with one `std::gpu::buffer_write_batch(ops)` + `std::gpu::cmd_wait(fence)`
+  (`expert_cache_batch_submits` counts the submits). Both paths copy the
+  exact same repacked/mmap bytes and produce byte-identical greedy IDs.
+- **`auto` rule:** resolved once at model load from the per-expert payload:
+  `host_stride = gate_dev + up_dev + down_max_dev` for `qwen3moe`, and
+  `cache_gate_ebytes + cache_up_ebytes + cache_down_ebytes` for `gpt-oss`.
+  `>= 4 MiB` selects `batch` (`gpt-oss` ≈ `12.6 MiB/miss`); `< 4 MiB` selects
+  `direct` (`qwen3moe` ≈ `2.6–3.1 MiB/miss`). `--expert-cache-write batch`
+  and `--expert-cache-write direct` force either path for clean A/B runs.
+- **Paired result on `helios` `b6e0c7de`:** on the exact current worktree
+  (`a64a606` + runtime `b6e0c7de`) and with the model page cache fully warmed
+  before every run (`dd bs=16M`), `direct` is faster than `batch` on
+  **both** models, including `gpt-oss-120b` large writes: `4.08–4.14 ms/miss`
+  (`direct`) vs `5.58–5.85 ms/miss` (`batch`) on `gpt-oss-120b`; and
+  `3.57–3.65 ms/miss` (`direct`) vs `4.62 ms/miss` (`batch`) on
+  `Qwen3-30B-A3B`. The `auto` threshold remains the requested `>= 4 MiB →
+  batch` / `< 4 MiB → direct` rule, so `gpt-oss` `auto` resolves to `batch`
+  and Qwen `auto` resolves to `direct`; pass `--expert-cache-write direct`
+  for the measured-fastest `gpt-oss` path. The earlier `7.318 ms/miss`
+  `direct` reference came from the `a2d12d5` Phase 42 baseline (old runtime
+  + zero-filled slot allocation + different cache state) and was not a
+  same-warmth paired run against `b6e0c7de`.
+- **Slot telemetry:** `expert_cache_saved_mib = total_expert_mib −
+  vram_mib`; `hit_rate = hits / (hits + misses)`; `decode_hit_rate` excludes
+  the prefill tokens. `load_ms` is printed in milliseconds for `gpt-oss` and
+  in seconds for the pre-existing `qwen3moe` path (shown as printed, with
+  seconds noted in the tables).
+- **Eviction policy:** pure exact-LRU was kept. An experimental
+  LFU+LRU tie-break (per-slot hit counter + frequency-first victim scan,
+  resetting to `1` on fill) was built and measured on both models; it
+  lowered `coding-269` hit rate on both (`gpt-oss-120b` `0.7091 → 0.6765`
+  total / `0.7298 → 0.7167` decode; `Qwen3-30B-A3B` `0.9652 → 0.9646` /
+  `0.9785 → 0.9752`) while keeping exact IDs, so it was reverted. No
+  hot-expert pinning was kept.
+
+## Verification evidence
+
+- **Allowlist:** `git status --porcelain -uall` / `git diff --name-only
+  HEAD` list only `hl/runner.hl`, `hl/README.md` (`hl/.helios` removed before
+  delivery). No shader changed. No orphan `hl-runner` processes after all
+  runs.
+- **Check/build:**
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl`
+    → `ok: hl/runner.hl (323 functions, 0 diagnostics)`
+  - `HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner`
+    → `built: target/hl-runner`
+- **CLI validation:** `--expert-cache-write bogus` → exit `1`,
+  `--expert-cache-write must be auto, batch or direct: bogus`.
+- **Exact greedy IDs:** every run below matches the `a2d12d5` /
+  `llama.cpp b12284` reference: `gpt-oss-120b` P1 16/16
+  (`12650, 13, 279, 19936, 0, 1843, 481, 679, 1062, 945, 5359, 503, 1309,
+  6544, 14647, 11`), P2 16/16 (`2550, 758, 13682, 2758, 416, 405, 271, 602,
+  5405, 3422, 198, 271, 1632, 6505, 3422, 314`), coding 64/64
+  (`2167, 1309, 316, 10635, 261, …`); `Qwen3-30B-A3B` P1 64/64
+  (`12095, 13, 576, 6722, …`), P2 64/64 (`198, 262, 421, 308, …`), coding
+  64/64 (`73594, 79, 39412, 43688, …`); `gpt-oss-20b` 32/32 (resident);
+  `Llama-3.2-1B` 16/16 (`12366, 13, 578, 6864, …`).
+
+### Paired A/B (`auto` / `batch` / `direct`) — gate 4
+
+`gpt-oss-120b-F16.gguf`, single `--device 0`, `slots 16`, warm P1 (5 prompt
+tokens, 16 greedy tokens, `dd` warm before each run):
+
+| mode | resolved | load_ms | ms/miss | upload_ms/miss | upload_calls | batch_submits | hit rate total / decode | decode tok/s | peak GPU MiB | peak RSS MiB | exact IDs |
+|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
+| `auto` | `batch` | 1,800.740 | 5.840 | 5.840 | 3,990 | 597 | 0.5382 / 0.6352 | 2.68 | 10,478 | 19,114.8 | 16/16 |
+| `batch` | `batch` | 1,795.229 | 5.854 | 5.854 | 3,990 | 597 | 0.5382 / 0.6352 | 2.60 | 10,478 | 19,114.7 | 16/16 |
+| `direct` | `direct` | 1,870.056 | **4.144** | **4.144** | 3,990 | **0** | 0.5382 / 0.6352 | **3.61** | 10,478 | 19,080.2 | 16/16 |
+
+`Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf`, single `--device 0`, `slots 64`,
+P2 (13 prompt tokens, 64 greedy tokens), default host cache (`677` slots /
+`1,983.4 MiB`), warm before each run. `load_ms` is printed seconds in this
+path (e.g. `1.384` = `1,384 ms`).
+
+| mode | resolved | load_ms (printed s) | ms/miss | upload_ms/miss | repack_ms/miss | upload_calls | batch_submits | hit rate total / decode | decode tok/s | peak GPU MiB | peak RSS MiB | exact IDs |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
+| `auto` | `direct` | 1.384 | **3.574** | **2.256** | 1.317 | 16,309 | **0** | 0.8990 / 0.9456 | **9.36** | 9,261 | 11,255.8 | 64/64 |
+| `batch` | `batch` | 1.360 | 4.622 | 3.347 | 1.273 | 16,309 | 1,478 | 0.8990 / 0.9456 | 6.63 | 9,261 | 11,249.9 | 64/64 |
+| `direct` | `direct` | 1.370 | 3.650 | 2.343 | 1.305 | 16,309 | **0** | 0.8990 / 0.9456 | 9.30 | 9,261 | 11,244.3 | 64/64 |
+
+### Best safe slot counts — P1 / P2 / `coding-269` paired A/B
+
+`gpt-oss-120b` at `slots 28` (`peak GPU 15,926 MiB` on P1/P2, `15,948 MiB`
+on coding; headroom `454 / 432 MiB` against the `16,380 MiB` card). P1/P2
+are 16 greedy tokens; coding is `266` prompt tokens (`/tmp/p30_coding_prompt.txt`,
+gpt-oss tokenizer) + 64 greedy tokens. `dd` warm before each run:
+`typical` `load_ms` 1.81–1.93 s (printed ms `1,810–1,933`).
+
+| prompt | mode | resolved | load_ms | ms/miss | upload_ms/miss | batch_submits | total hit | decode hit | decode tok/s | peak RSS MiB | exact |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| P1 | `auto` | `batch` | 1,870.739 | 5.764 | 5.764 | 569 | 0.5712 | 0.6792 | 2.99 | 19,115.6 | 16/16 |
+| P1 | `batch` | `batch` | 1,842.584 | 5.794 | 5.794 | 569 | 0.5712 | 0.6792 | 2.97 | 19,115.5 | 16/16 |
+| P1 | `direct` | `direct` | 1,815.562 | **4.097** | **4.097** | **0** | 0.5712 | 0.6792 | **4.20** | 19,082.4 | 16/16 |
+| P2 | `auto` | `batch` | 1,810.401 | 5.656 | 5.656 | 704 | 0.6416 | 0.7185 | 3.39 | 20,097.6 | 16/16 |
+| P2 | `batch` | `batch` | 1,825.786 | 5.709 | 5.709 | 704 | 0.6416 | 0.7185 | 3.28 | 20,096.9 | 16/16 |
+| P2 | `direct` | `direct` | 1,836.799 | **4.138** | **4.138** | **0** | 0.6416 | 0.7185 | **4.49** | 20,065.2 | 16/16 |
+| coding | `auto` | `batch` | 1,932.943 | 5.582 | 5.582 | 8,183 | 0.7091 | 0.7296 | 3.27 | 46,443.4 | 64/64 |
+| coding | `batch` | `batch` | 1,863.204 | 5.586 | 5.586 | 8,186 | 0.7088 | 0.7298 | 3.29 | 46,445.3 | 64/64 |
+| coding | `direct` | `direct` | 1,909.128 | **4.076** | **4.076** | **0** | 0.7091 | 0.7298 | **4.57** | 46,400.0 | 64/64 |
+
+`Qwen3-30B-A3B` at `slots 96` with
+`HELIOS_MAX_BYTES_MB=12288 --expert-cache-host-mib 8192` (`2,796` host
+slots / `8,191.41 MiB`; `peak GPU 13,455 MiB` on P1/P2, `13,479 MiB` on
+coding; `saved MiB 4,194`; headroom `2,925 / 2,901 MiB`). P1/P2 are 64
+greedy tokens; coding is `269` prompt tokens (Qwen tokenizer) + 64 greedy
+tokens. `load_ms` is printed seconds (`2.3–2.5 s`).
+
+| prompt | mode | resolved | load_ms (printed s) | ms/miss | upload_ms/miss | repack_ms/miss | batch_submits | total hit | decode hit | decode tok/s | peak RSS MiB | exact |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| P1 | `auto` | `direct` | 2.439 | **3.913** | **2.658** | 1.254 | **0** | 0.9024 | 0.9442 | **7.45** | 16,530.6 | 64/64 |
+| P1 | `batch` | `batch` | 2.403 | 4.973 | 3.748 | 1.223 | 1,053 | 0.9024 | 0.9442 | 5.93 | 16,543.1 | 64/64 |
+| P1 | `direct` | `direct` | 2.394 | 3.941 | 2.696 | 1.244 | **0** | 0.9024 | 0.9442 | 7.51 | 16,528.1 | 64/64 |
+| P2 | `auto` | `direct` | 2.347 | **3.527** | **2.274** | 1.251 | **0** | 0.9014 | 0.9485 | **9.94** | 17,452.7 | 64/64 |
+| P2 | `batch` | `batch` | 2.342 | 4.938 | 3.704 | 1.232 | 1,444 | 0.9014 | 0.9485 | 7.25 | 17,451.3 | 64/64 |
+| P2 | `direct` | `direct` | 2.366 | 3.778 | 2.512 | 1.264 | **0** | 0.9014 | 0.9485 | 9.82 | 17,451.5 | 64/64 |
+| coding | `auto` | `direct` | 2.425 | **3.356** | **2.117** | 1.238 | **0** | 0.9652 | 0.9785 | **25.88** | 21,504.5 | 64/64 |
+| coding | `batch` | `batch` | 2.433 | 4.488 | 3.251 | 1.235 | 2,498 | 0.9652 | 0.9785 | 22.20 | 21,509.3 | 64/64 |
+| coding | `direct` | `direct` | 2.448 | 3.683 | 2.430 | 1.251 | **0** | 0.9652 | 0.9785 | **25.95** | 21,501.4 | 64/64 |
+
+- `Qwen3` P1 hits/misses `23,909 / 2,587` (evictions `0` at s96), P2
+  `26,654 / 2,914`, coding `123,421 / 4,451` (evictions `139`). Coding is
+  steady-state after prefill: `97.85%` decode hit rate and `25.9 tok/s`
+  (`direct`), `25.88 tok/s` (`auto`).
+
+### Max-slots single-GPU sweep
+
+`gpt-oss-120b`, P1 warm, `--expert-cache-write auto` resolves to `batch`,
+16 greedy tokens. `peak GPU` sampled during the run; headroom uses
+`16,380 MiB` total. IDs are 16/16 exact in every row.
+
+| slots | peak GPU MiB | headroom MiB | saved MiB | hit rate total / decode | ms/miss | load_ms | decode tok/s | peak RSS MiB | exact |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| 16 | 10,478 | 5,902 | 50,830.66 | 0.5382 / 0.6352 | 5.813 | 1,764.440 | 2.65 | 19,114.1 | 16/16 |
+| 20 | 12,294 | 4,086 | 49,015.28 | 0.5542 / 0.6565 | 5.751 | 1,741.078 | 2.84 | 19,115.7 | 16/16 |
+| 24 | 14,110 | 2,270 | 47,199.90 | 0.5660 / 0.6722 | 5.921 | 1,805.339 | 2.80 | 19,112.0 | 16/16 |
+| 26 | 15,021 | 1,359 | 46,292.21 | 0.5681 / 0.6750 | 5.825 | 1,828.853 | 2.81 | 19,114.9 | 16/16 |
+| **28** | **15,926** | **454** | **45,384.52** | **0.5712 / 0.6792** | 5.857 | 1,827.798 | **2.85** | 19,114.5 | 16/16 |
+
+- `slots 28` is the max tested safe slot count leaving `>= 300 MiB`
+  headroom (`454 MiB` P1/P2, `432 MiB` on coding-269 with longer KV);
+  `slots 26` had been proposed as the fallback and leaves `1,359 MiB`.
+  The next slot (`29`) would require ~`16,381 MiB` and does not fit.
+
+`Qwen3-30B-A3B`, P1 warm, `HELIOS_MAX_BYTES_MB=12288 --expert-cache-host-mib 8192`
+(`2,796` host slots / `8,191.41 MiB`, host evictions `0`), 64 greedy tokens,
+`--expert-cache-write auto` resolves to `direct`. `load_ms` is printed
+seconds. IDs are 64/64 exact in every row.
+
+| slots | peak GPU MiB | headroom MiB | saved MiB | hit rate total / decode | ms/miss | load_ms (s) | decode tok/s | peak RSS MiB | exact |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| 64 | 9,261 | 7,119 | 8,388 | 0.9024 / 0.9442 | 4.002 | 2.407 | 7.43 | 16,533.7 | 64/64 |
+| 80 | 11,358 | 5,022 | 6,291 | 0.9024 / 0.9442 | 3.975 | 2.465 | 7.43 | 16,534.6 | 64/64 |
+| **96** | **13,455** | **2,925** | **4,194** | **0.9024 / 0.9442** | **3.956** | 2.401 | **7.47** | 16,529.1 | 64/64 |
+
+- P1's 64-token working set already saturates hit rate at `80` slots
+  (`0.9024 / 0.9442`, evictions `0` at s80/s96; s64 has `9` evictions);
+  `slots 96` is the best safe slot count of the requested sweep and
+  leaves `2,925 MiB` headroom.
+
+### `coding-269` steady-state semantic-locality hit rate
+
+| model / slots | mode | total hit rate | decode hit rate | misses | evictions | decode tok/s | exact |
+|---|---|---:|---:|---:|---:|---:|---|
+| `gpt-oss-120b` s28 | `auto` (`batch`) | 0.7091 | 0.7296 | 13,781 | 12,773 | 3.27 | 64/64 |
+| `gpt-oss-120b` s28 | `batch` | 0.7088 | 0.7298 | 13,795 | 12,787 | 3.29 | 64/64 |
+| `gpt-oss-120b` s28 | `direct` | 0.7091 | 0.7298 | 13,783 | 12,775 | 4.57 | 64/64 |
+| `Qwen3-30B-A3B` s96 | `auto` (`direct`) | 0.9652 | 0.9785 | 4,451 | 139 | 25.88 | 64/64 |
+| `Qwen3-30B-A3B` s96 | `batch` | 0.9652 | 0.9785 | 4,451 | 139 | 22.20 | 64/64 |
+| `Qwen3-30B-A3B` s96 | `direct` | 0.9652 | 0.9785 | 4,451 | 139 | 25.95 | 64/64 |
+
+### LFU+LRU experiment (reverted)
+
+Same `coding-269` prompt, `direct` upload path, exact IDs `64/64` in all
+rows; hit rate is lower with LFU+LRU on both models, so pure LRU is kept.
+
+| model | policy | total hit rate | decode hit rate | misses | evictions | exact |
+|---|---|---:|---:|---:|---:|---|
+| `gpt-oss-120b` s28 | LRU | **0.7091** | **0.7298** | 13,783 | 12,775 | 64/64 |
+| `gpt-oss-120b` s28 | LFU+LRU | 0.6765 | 0.7167 | 15,328 | 14,320 | 64/64 |
+| `Qwen3-30B-A3B` s96 | LRU | **0.9652** | **0.9785** | 4,451 | 139 | 64/64 |
+| `Qwen3-30B-A3B` s96 | LFU+LRU | 0.9646 | 0.9752 | 4,527 | 215 | 64/64 |
+
+### Regression (default paths / resident)
+
+| Check | Result |
+|---|---|
+| `gpt-oss-20b` full resident (`slots 0`) P1/P2 32 tok | 32/32 exact vs `a64a606` baseline binary on both P1 and P2; new `98.27 / 98.29 tok/s` vs baseline `93.38 / 97.29 tok/s`; load `8,307.4 / 8,896.0 ms` vs `28,366.6 / 9,166.4 ms`; peak GPU `10,838 MiB` |
+| `Llama-3.2-1B-Instruct-Q4_K_M` P1 16 tok f16 | 16/16 exact (`12366, 13, 578, 6864, …`); `303.70 tok/s`, load `1.645 ms`, peak GPU `828 MiB`, peak RSS `1,463.1 MiB` |
+| Teardown | zero orphan `hl-runner` processes; all runs rc `0`, no Vulkan errors |
+
+## Honest limits of Phase 43
+
+- **`direct` wins on both models in same-warmth paired runs**, including
+  `gpt-oss-120b`: `auto` follows the requested `>= 4 MiB → batch` rule, so
+  `gpt-oss` `auto` (`batch`) is ~`40%` slower per miss than
+  `--expert-cache-write direct` in these measurements (`5.58–5.85` vs
+  `4.08–4.14 ms/miss`). The `batch` path is kept and selectable because the
+  requested auto rule names it for large payloads; the measured-fastest
+  commands below pass `--expert-cache-write direct` for `gpt-oss`.
+- **Page-cache warmth dominates `repack_ms/miss` and `upload_ms/miss`
+  variance** on the 18.5 GB Qwen model when 65 GB of the 120b model is also
+  cached: runs without a per-run `dd` warm showed `repack_ms/miss` from
+  `1.2` to `3.4` on the identical direct path (`tok/s` `17–26` on coding).
+  All paired tables above use a `dd bs=16M` warm before each run; hit/miss/
+  eviction counts and exact IDs are invariant across warmth.
+- **`load_ms` units differ** in telemetry: `gpt-oss` prints milliseconds;
+  the pre-existing `qwen3moe` path prints seconds (`2.4` = `2,400 ms`).
+- **Prompt token counts differ by tokenizer:** `/tmp/p30_coding_prompt.txt`
+  is `269` tokens for Qwen and `266` tokens for gpt-oss.
+- **`Qwen3-30B-A3B` `saved_mib` decreases as slots grow** (`8,388 → 4,194`)
+  because `total_expert_mib` is `16,776 MiB` and the cache keeps more of it
+  in VRAM; P1 hit rate is already saturated at s80/s96 (`0.9024`, `0`
+  evictions at s80/s96 vs `9` at s64), so s96 is chosen for headroom
+  (`2,925 MiB`) and coding (`0.9652` total / `0.9785` decode, `139`
+  evictions over the 332-token sequence).
+- **LFU+LRU was measured and rejected**; no hot-expert pinning was kept.
+- **`gpt-oss-120b` `s28` headroom is tight on coding (`432 MiB`)**: safe
+  under the requested `>= 300 MiB` gate on this dedicated GPU, but
+  `slots 26` (`1,359 MiB` headroom) is the conservative alternative if
+  another process shares the 16 GB card.
+
+## Commands (optimal single-GPU launch)
+
+```sh
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios check hl/runner.hl
+HELIOS_GPU_BACKEND=vulkan ~/.helios/bin/helios build hl/runner.hl -o target/hl-runner
+
+M120=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-120b-GGUF/snapshots/*/gpt-oss-120b-F16.gguf)
+M20=$(readlink -f /home/cmarin78/.cache/huggingface/hub/models--unsloth--gpt-oss-20b-GGUF/snapshots/*/gpt-oss-20b-UD-Q4_K_XL.gguf)
+MQ=/home/cmarin78/Documents/Projects/pi/models/Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+ML=/home/cmarin78/Documents/Projects/pi/models/Llama-3.2-1B-Instruct-Q4_K_M.gguf
+
+# gpt-oss-120b: max safe slots 28, default auto (resolves batch)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
+  --expert-cache-slots 28 --prompt P1 --max-tokens 16
+# measured-fastest write path on b6e0c7de (direct; use --expert-cache-write auto for batch)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
+  --expert-cache-slots 28 --expert-cache-write direct --prompt P1 --max-tokens 16
+# coding-269 (266 gpt-oss tokens, 64 generated)
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M120" --device 0 --kv-dtype f16 \
+  --expert-cache-slots 28 --expert-cache-write direct \
+  --prompt-file /tmp/p30_coding_prompt.txt --max-tokens 64
+
+# Qwen3-30B-A3B: max sweep slots 96, 8 GiB host cache (auto resolves direct)
+HELIOS_GPU_BACKEND=vulkan HELIOS_MAX_BYTES_MB=12288 ./target/hl-runner "$MQ" \
+  --device 0 --kv-dtype f16 --no-print-prompt --expert-cache-slots 96 \
+  --expert-cache-host-mib 8192 --prompt P2 --max-tokens 64
+HELIOS_GPU_BACKEND=vulkan HELIOS_MAX_BYTES_MB=12288 ./target/hl-runner "$MQ" \
+  --device 0 --kv-dtype f16 --no-print-prompt --expert-cache-slots 96 \
+  --expert-cache-host-mib 8192 --prompt-file /tmp/p30_coding_prompt.txt --max-tokens 64
+
+# paired write-path A/B override
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$MQ" --device 0 --kv-dtype f16 \
+  --no-print-prompt --expert-cache-slots 64 --expert-cache-write batch \
+  --prompt P2 --max-tokens 64
+
+# regressions
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$M20" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 32
+HELIOS_GPU_BACKEND=vulkan ./target/hl-runner "$ML" --device 0 --kv-dtype f16 --prompt P1 --max-tokens 16
+```
+
+---
+
 # Pure Helios (`.hl`) Phase 42 — Helios v4.25.1 `buffer_write_batch`, `buffer_alloc_uninit`, `from_mmap_follow` & Large Host Cache
 
 `hl/runner.hl` now batches every layer's missing-expert uploads into one
